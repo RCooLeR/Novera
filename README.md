@@ -199,7 +199,7 @@ src/
     src/features/               One folder per feature (editor, explorer, assistant, db, bigfile, ...)
     src/components/             Shared UI used by several features
     src/api/services.ts         Facade over the generated bindings
-    src/state/store.ts          App state and async actions
+    src/state/                  App state: store.ts composes the slices in slices/
     src/lib/                    Shared helpers grouped by concern
     bindings/                   Committed generated Wails bindings
   build/                        Native build configuration and packaging assets
