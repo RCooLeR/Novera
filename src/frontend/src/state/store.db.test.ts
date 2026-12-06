@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
   buildTableQuery: vi.fn(),
 }));
 
-vi.mock("../lib/services", () => ({
+vi.mock("../api/services", () => ({
   Workspace: {},
   Settings: {},
   Git: {},
@@ -34,7 +34,7 @@ vi.mock("../lib/services", () => ({
   errMessage: (error: unknown) => (error instanceof Error ? error.message : String(error)),
 }));
 
-import type { DbProfile, DbTable } from "../lib/services";
+import type { DbProfile, DbTable } from "../api/services";
 import { useStore } from "./store";
 
 function deferred<T>() {

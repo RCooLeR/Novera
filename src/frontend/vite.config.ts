@@ -1,7 +1,7 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import wails from "@wailsio/runtime/plugins/vite";
-import { cspForVite } from "./src/lib/cspPolicy.ts";
+import { cspForVite } from "./src/lib/security/cspPolicy.ts";
 import { checkMonacoSanitizer, resolveMonacoSanitizer } from "./scripts/monaco-sanitizer.ts";
 
 // https://vitejs.dev/config/

@@ -1,8 +1,8 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Events } from "@wailsio/runtime";
 import { isUnsavedResourceTab, useStore } from "./state/store";
-import BootSplash from "./components/BootSplash";
-import { runMenuAction } from "./lib/menuActions";
+import BootSplash from "./app/BootSplash";
+import { runMenuAction } from "./app/menuActions";
 import {
   parseAgentEvent,
   parseBigFileJobEnd,
@@ -12,35 +12,30 @@ import {
   parseErrorMessage,
   parseLLMEvent,
   parseMenuAction,
-} from "./lib/bridgeEvents";
-import TitleBar from "./components/TitleBar";
-import AssistantPanel from "./components/AssistantPanel";
-import ActivityBar from "./components/ActivityBar";
-import SideBar from "./components/SideBar";
-import EditorTabs, { editorTabId } from "./components/EditorTabs";
-import Breadcrumb from "./components/Breadcrumb";
-import StatusBar from "./components/StatusBar";
-import Welcome from "./components/Welcome";
-import Panel from "./components/Panel";
-import FileContextMenu from "./components/FileContextMenu";
-import FileOpModal from "./components/FileOpModal";
-import ConfirmDeleteModal from "./components/ConfirmDeleteModal";
-import CloseTabModal from "./components/CloseTabModal";
-import CommandPalette from "./components/CommandPalette";
-import ToolsModal from "./components/ToolsModal";
-import AuditLogModal from "./components/AuditLogModal";
-import CleanDumpModal from "./components/CleanDumpModal";
-import BigToolsModal from "./components/BigToolsModal";
-import AboutModal from "./components/AboutModal";
-import { fitPanelLayout } from "./lib/layoutSizing";
-import { errMessage, Shell } from "./lib/services";
-import { handleNativeCloseRequest } from "./lib/nativeClose";
-import { isRecoverableWatchError, watchRecovery } from "./lib/watchRecovery";
+} from "./app/bridgeEvents";
+import TitleBar from "./app/TitleBar";
+import { AssistantPanel } from "./features/assistant";
+import ActivityBar from "./app/ActivityBar";
+import SideBar from "./app/SideBar";
+import { Breadcrumb, CloseTabModal, EditorTabs, editorTabId } from "./features/editor";
+import StatusBar from "./app/StatusBar";
+import Welcome from "./app/Welcome";
+import Panel from "./app/Panel";
+import { ConfirmDeleteModal, FileContextMenu, FileOpModal } from "./features/explorer";
+import { CommandPalette } from "./features/palette";
+import { CleanDumpModal, ToolsModal } from "./features/tools";
+import { AuditLogModal } from "./features/audit";
+import { BigToolsModal } from "./features/bigfile";
+import { AboutModal } from "./features/about";
+import { fitPanelLayout } from "./app/layoutSizing";
+import { errMessage, Shell } from "./api/services";
+import { handleNativeCloseRequest } from "./app/nativeClose";
+import { isRecoverableWatchError, watchRecovery } from "./lib/workspace/watchRecovery";
 
 // Monaco and its language workers are by far the largest renderer dependency.
 // Keep them out of the welcome-screen startup graph and load the editor pane
 // only after a workspace actually needs it.
-const EditorPane = lazy(() => import("./components/EditorPaneRouter"));
+const EditorPane = lazy(() => import("./features/editor/EditorPaneRouter"));
 
 // Preserve dirty-state report ordering even if the bridge executes service
 // calls concurrently. A late "dirty" report must not overwrite a newer clean

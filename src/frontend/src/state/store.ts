@@ -14,7 +14,7 @@ import {
   Shell,
   errMessage,
   STALE_MARKER,
-} from "../lib/services";
+} from "../api/services";
 import type {
   Entry,
   SettingsModel,
@@ -30,20 +30,20 @@ import type {
   AuditEntry,
   Job,
   Artifact,
-} from "../lib/services";
-import type { DbCredentialStatus } from "../lib/dbCredential";
-import { languageForPath, isTabular } from "../lib/lang";
-import { activeResourceCapabilities } from "../lib/resourceCapabilities";
-import { validateFileName } from "../lib/validate";
-import { ExclusiveOperation } from "../lib/exclusiveOperation";
+} from "../api/services";
+import type { DbCredentialStatus } from "../lib/db/dbCredential";
+import { languageForPath, isTabular } from "../lib/workspace/lang";
+import { activeResourceCapabilities } from "../lib/workspace/resourceCapabilities";
+import { validateFileName } from "../lib/workspace/validate";
+import { ExclusiveOperation } from "../lib/async/exclusiveOperation";
 import {
   reduceBigFileJobEvent,
   type ActiveBigFileJob,
   type BigFileJobEventType,
-} from "../lib/bigFileJobState";
-import { LatestRequest } from "../lib/latestRequest";
-import { watchRecovery } from "../lib/watchRecovery";
-import { stripUrlCredentials } from "../lib/urlCredentials";
+} from "../lib/bigfile/bigFileJobState";
+import { LatestRequest } from "../lib/async/latestRequest";
+import { watchRecovery } from "../lib/workspace/watchRecovery";
+import { stripUrlCredentials } from "../lib/security/urlCredentials";
 
 // Result of a Tools-menu utility, shown in the ToolsModal.
 export type ToolResult =

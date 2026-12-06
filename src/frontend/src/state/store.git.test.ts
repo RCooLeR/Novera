@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => ({
   diff: vi.fn(),
 }));
 
-vi.mock("../lib/services", () => ({
+vi.mock("../api/services", () => ({
   Workspace: {},
   Settings: {},
   Git: {
@@ -32,7 +32,7 @@ vi.mock("../lib/services", () => ({
   errMessage: (error: unknown) => (error instanceof Error ? error.message : String(error)),
 }));
 
-import type { GitStatus } from "../lib/services";
+import type { GitStatus } from "../api/services";
 import { useStore } from "./store";
 
 interface Deferred<T> {

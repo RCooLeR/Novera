@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
   watch: vi.fn(),
 }));
 
-vi.mock("../lib/services", () => ({
+vi.mock("../api/services", () => ({
   Workspace: {
     Rename: mocks.rename,
     Delete: mocks.remove,
@@ -43,7 +43,7 @@ vi.mock("../lib/services", () => ({
   errMessage: (error: unknown) => (error instanceof Error ? error.message : String(error)),
 }));
 
-import type { Entry, GitStatus } from "../lib/services";
+import type { Entry, GitStatus } from "../api/services";
 import { useStore, type Tab } from "./store";
 
 interface Deferred<T> {

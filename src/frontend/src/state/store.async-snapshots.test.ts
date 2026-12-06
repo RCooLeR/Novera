@@ -6,7 +6,7 @@ const mocks = vi.hoisted(() => ({
   auditLog: vi.fn(),
 }));
 
-vi.mock("../lib/services", () => ({
+vi.mock("../api/services", () => ({
   Workspace: {},
   Settings: {},
   Git: {},
@@ -23,7 +23,7 @@ vi.mock("../lib/services", () => ({
   errMessage: (error: unknown) => (error instanceof Error ? error.message : String(error)),
 }));
 
-import type { Artifact, AuditEntry, Job } from "../lib/services";
+import type { Artifact, AuditEntry, Job } from "../api/services";
 import { useStore } from "./store";
 
 interface Deferred<T> {

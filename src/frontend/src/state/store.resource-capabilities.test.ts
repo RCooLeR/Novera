@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => ({
   listArtifacts: vi.fn(),
 }));
 
-vi.mock("../lib/services", () => ({
+vi.mock("../api/services", () => ({
   Workspace: {
     InferTableSchema: mocks.inferTableSchema,
     AnalyzeSQLDump: mocks.analyzeSqlDump,

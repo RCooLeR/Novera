@@ -195,9 +195,12 @@ src/
     artifacts/, jobs/          Artifact lineage and background-job ledger
     netsafe/, sqlguard/        Network and read-only SQL safety boundaries
   frontend/
-    src/components/             Workbench views and panels
+    src/app/                    Workbench shell: title bar, side bar, panel, menus, bridge events
+    src/features/               One folder per feature (editor, explorer, assistant, db, bigfile, ...)
+    src/components/             Shared UI used by several features
+    src/api/services.ts         Facade over the generated bindings
     src/state/store.ts          App state and async actions
-    src/lib/                    Bindings adapters, Monaco setup, utilities
+    src/lib/                    Shared helpers grouped by concern
     bindings/                   Committed generated Wails bindings
   build/                        Native build configuration and packaging assets
 bin/                            Ignored build artifacts (still at repository root)

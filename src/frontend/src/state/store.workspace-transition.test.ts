@@ -25,7 +25,7 @@ const mocks = vi.hoisted(() => ({
 	discardBigFileEdits: vi.fn(),
 }));
 
-vi.mock("../lib/services", () => ({
+vi.mock("../api/services", () => ({
   Workspace: {
     Open: mocks.open,
     Close: mocks.close,

@@ -42,7 +42,7 @@ Features:
 - **Go to** line number, `0x` byte offset, or percent.
 - **Hex view** (automatic for binaries) and **follow-tail** for live logs.
 - **Per-line syntax highlighting** for ~45 languages plus a dedicated SQL
-  highlighter ([lineHighlight.ts](../src/frontend/src/lib/lineHighlight.ts)),
+  highlighter ([lineHighlight.ts](../src/frontend/src/features/bigfile/viewer/lineHighlight.ts)),
   tokenised per line so a collapsed/truncated long line never bleeds colour.
 
 ### Search semantics and remaining limit

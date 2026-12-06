@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
   listModels: vi.fn(),
 }));
 
-vi.mock("../lib/services", () => ({
+vi.mock("../api/services", () => ({
   Workspace: { WriteFile: mocks.writeFile, ReadFile: mocks.readFile },
   Settings: {
     Save: mocks.settingsSave,
