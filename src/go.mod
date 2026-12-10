@@ -1,13 +1,13 @@
 module novera
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/aymanbagabas/go-pty v0.2.3
 	github.com/billgraziano/dpapi v0.5.0
 	github.com/cyphar/filepath-securejoin v0.7.0
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/go-sql-driver/mysql v1.10.2
+	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jackc/pgx/v5 v5.13.0
 	// Keep the Go module, frontend runtime, and CLI aligned,
 	// and require the full native regression matrix for every runtime update.
@@ -16,7 +16,7 @@ require (
 	github.com/zalando/go-keyring v0.2.8
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0
-	modernc.org/sqlite v1.62.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (
