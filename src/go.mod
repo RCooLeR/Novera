@@ -8,14 +8,14 @@ require (
 	github.com/cyphar/filepath-securejoin v0.7.0
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/go-sql-driver/mysql v1.11.0
-	github.com/jackc/pgx/v5 v5.13.0
+	github.com/jackc/pgx/v5 v5.14.0
 	// Keep the Go module, frontend runtime, and CLI aligned,
 	// and require the full native regression matrix for every runtime update.
 	github.com/wailsapp/wails/v3 v3.1.0
 	github.com/xuri/excelize/v2 v2.11.1
-	github.com/zalando/go-keyring v0.2.8
-	golang.org/x/sys v0.50.0
-	golang.org/x/text v0.44.0
+	github.com/zalando/go-keyring v0.2.9
+	golang.org/x/sys v0.51.0
+	golang.org/x/text v0.45.0
 	modernc.org/sqlite v1.64.0
 )
 
