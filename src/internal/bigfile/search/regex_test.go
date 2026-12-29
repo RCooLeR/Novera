@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"regexp"
+	"slices"
 	"testing"
 )
 
@@ -13,6 +15,64 @@ type shortRegexReaderAt struct{ size int64 }
 func (r shortRegexReaderAt) Size() int64 { return r.size }
 func (shortRegexReaderAt) ReadAt([]byte, int64) (int, error) {
 	return 0, io.EOF
+}
+
+func TestWideRegexpReaderCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	re := regexp.MustCompile("[a-z]{1,1000}#")
+	find := regexpMatcher(ctx, re, 1001)
+	data := []byte("界abc#")
+	if got := find(data); !slices.Equal(got, []int{3, 7}) {
+		t.Fatalf("byte range = %v", got)
+	}
+	cancel()
+	if got := find(data); got != nil {
+		t.Fatalf("cancelled matcher returned %v", got)
+	}
+}
+
+func TestFoldedSearchMatchesWholeStream(t *testing.T) {
+	for _, tc := range []struct {
+		expr string
+		text string
+	}{
+		{"(?i)note-[0-9]{2,4}", "NOTE-9. NoTe-1234\xffnote-22nOtE-440"},
+		{"(?i)(alpha)(b|bc)", "ALPHAxAlphabcalphab"},
+		{"(?i)token", "toKen and TOKEN"},
+		{"(?i)issue", "iſſue ISSUE"},
+		{"(?i)ſign", "SIGN ſign"},
+		{"(?i)(?:ab|cd)-x", "cd-Xab-X"},
+		{"(?i)aaax?", "aAAaAaXaaaxAaA"},
+		{"(?i:go)-[A-Z]", "go-aGo-ZGO-A"},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			re := regexp.MustCompile(tc.expr)
+			src := memReaderAt{data: bytes.Repeat([]byte(tc.text+"!"), 3)}
+			var want []Match
+			for _, loc := range re.FindAllIndex(src.data, -1) {
+				want = append(want, Match{Offset: int64(loc[0]), Length: loc[1] - loc[0]})
+			}
+			for _, backward := range []bool{false, true} {
+				find := FindRegexp
+				if backward {
+					find = FindRegexpBackward
+					slices.Reverse(want)
+				}
+				const window = 10
+				for chunk := window; chunk <= len(src.data); chunk++ {
+					var got []Match
+					err := find(t.Context(), src, re, RegexOptions{ChunkSize: chunk, MaxMatchWindow: window}, func(m Match) error {
+						got = append(got, m)
+						return nil
+					})
+					if err != nil || !slices.Equal(got, want) {
+						t.Fatalf("backward=%t chunk %d: got %+v, err %v, want %+v", backward, chunk, got, err, want)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestFindRegexpRejectsUnexpectedShortSource(t *testing.T) {
@@ -175,6 +235,25 @@ func TestFindRegexpProgressAndMaxHits(t *testing.T) {
 	}
 	if got := progress[len(progress)-1].Matches; got != 2 {
 		t.Fatalf("progress matches = %d, want 2", got)
+	}
+}
+
+func TestForwardRegexDoesNotSplitRunes(t *testing.T) {
+	re, err := CompileRegexpForTesting([]byte(`[^\p{L}]`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("абвг漢字𐐀!\xff")
+	for chunk := 4; chunk <= len(data); chunk++ {
+		var hits []Match
+		err := FindRegexp(t.Context(), memReaderAt{data: data}, re,
+			RegexOptions{ChunkSize: chunk, MaxMatchWindow: 5}, func(m Match) error {
+				hits = append(hits, m)
+				return nil
+			})
+		if err != nil || len(hits) != 2 || hits[0].Offset != int64(len(data)-2) || hits[1].Offset != int64(len(data)-1) {
+			t.Fatalf("chunk %d: got %+v, err %v", chunk, hits, err)
+		}
 	}
 }
 

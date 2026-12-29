@@ -12,6 +12,59 @@ import (
 	"novera/internal/bigfile/encodingx"
 )
 
+func TestPrimaryWindowPreservesLongLineAndExactHit(t *testing.T) {
+	raw := strings.Repeat("abcδ", 2048) + "needle" + strings.Repeat("tail", 1024)
+	service, meta, _ := openPrimaryWindowFixture(t, []byte(raw))
+	var rebuilt strings.Builder
+	for offset := int64(0); offset < int64(len(raw)); {
+		page, err := service.GetNextWindow(meta.FileID, offset, 3072)
+		if err != nil || page.StartByte != offset || page.NextByte <= offset || len(page.LineOffsets) != 1 {
+			t.Fatalf("window at %d: %+v, err %v", offset, page, err)
+		}
+		rebuilt.WriteString(page.Text)
+		offset = page.NextByte
+	}
+	if rebuilt.String() != raw {
+		t.Fatalf("rendered %d bytes, expected %d", rebuilt.Len(), len(raw))
+	}
+	hit, err := service.GetMatchWindow(meta.FileID, int64(strings.Index(raw, "needle")), len("needle"), 4096)
+	if err != nil || !hit.Found || hit.To-hit.From != len("needle") {
+		t.Fatalf("long-line hit: %+v, err %v", hit, err)
+	}
+}
+
+func TestPrimaryWindowKeepsCRLFTogether(t *testing.T) {
+	for _, enc := range []string{"UTF-8", "UTF-16LE", "UTF-16BE"} {
+		data, err := encodingx.EncodeString(enc, "first\r\nsecond\r\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix, err := encodingx.EncodeString(enc, "first\r")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bom := encodingx.BOMBytes(enc)
+		service, meta, _ := openPrimaryWindowFixture(t, append(bom, data...))
+		page, err := service.GetWindow(meta.FileID, 0, len(bom)+len(prefix))
+		if err != nil || page.Text != "first" || page.NextByte >= int64(len(bom)+len(prefix)) {
+			t.Fatalf("%s: %+v, err %v", enc, page, err)
+		}
+		next, err := service.GetNextWindow(meta.FileID, page.NextByte, 64)
+		if err != nil || next.Text != "\nsecond" || !next.AtEOF {
+			t.Fatalf("%s: %+v, err %v", enc, next, err)
+		}
+	}
+}
+
+func TestPrimaryWindowDisplaysMalformedUTF8WithByteAccurateOffsets(t *testing.T) {
+	raw := append(bytes.Repeat([]byte("a"), defaultWindowBytes+1), []byte("b\x80\x80\xffok\nnext")...)
+	service, meta, _ := openPrimaryWindowFixture(t, raw)
+	page, err := service.GetNextWindow(meta.FileID, defaultWindowBytes+2, 64)
+	if err != nil || page.Text != "���ok\nnext" || len(page.LineOffsets) != 2 || page.LineOffsets[1] != int64(len(raw)-4) {
+		t.Fatalf("malformed UTF-8 preview: %+v, err %v", page, err)
+	}
+}
+
 func TestPrimaryWindowsDecodeSupportedEncodingsWithExactRawOffsets(t *testing.T) {
 	tests := []struct {
 		name     string

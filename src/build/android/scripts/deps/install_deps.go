@@ -104,7 +104,7 @@ func main() {
 
 	// Check Java
 	if major, ok := javaMajorVersion(); !ok || major < 17 {
-		errors = append(errors, "JDK 17 or newer is required by Android Gradle Plugin 9.4")
+		errors = append(errors, "JDK 17 or newer is required by the Android Gradle Plugin")
 	} else {
 		fmt.Printf("✓ Java %d is installed\n", major)
 	}

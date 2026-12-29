@@ -4,36 +4,29 @@ package document
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/windows"
 )
 
-// applyReadHint reopens the file with FILE_FLAG_SEQUENTIAL_SCAN so Windows uses a
-// larger read-ahead window for the front-to-back streaming passes (line index,
-// search, analyze, export). ReadAt is positional (it ignores the file offset), so
-// swapping in a fresh handle is safe. On any error it keeps the original handle.
-func applyReadHint(f *os.File, path string) *os.File {
-	p, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return f
+// regularfile.Open already requests FILE_FLAG_SEQUENTIAL_SCAN on Windows.
+func applyReadHint(f *os.File, _ string) *os.File { return f }
+
+// File indexes can repeat on remote volumes. Require a matching resolved
+// path unless the descriptor confirms a local hard link.
+func sourceAlias(f *os.File) (string, bool) {
+	path := filepath.Clean(f.Name())
+	if absolute, err := filepath.Abs(path); err == nil {
+		path = absolute
 	}
-	h, err := windows.CreateFile(
-		p,
-		windows.GENERIC_READ,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil,
-		windows.OPEN_EXISTING,
-		windows.FILE_FLAG_SEQUENTIAL_SCAN,
-		0,
-	)
-	if err != nil {
-		return f
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
 	}
-	nf := os.NewFile(uintptr(h), path)
-	if nf == nil {
-		_ = windows.CloseHandle(h)
-		return f
+	if strings.Contains(path[len(filepath.VolumeName(path)):], ":") || remoteVolume(path) {
+		return path, false
 	}
-	_ = f.Close()
-	return nf
+	var info windows.ByHandleFileInformation
+	err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info)
+	return path, err == nil && info.NumberOfLinks > 1
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 )
 
 const (
@@ -113,4 +114,31 @@ func formatBytes(n int64) string {
 	default:
 		return fmt.Sprintf("%d-byte", n)
 	}
+}
+
+// ReadErrorDetail keeps a bounded diagnostic prefix even for a declared
+// oversize response. Success bodies still require a complete bounded read.
+func ReadErrorDetail(resp *http.Response, credential string) string {
+	if resp == nil || resp.Body == nil {
+		return "no provider error response"
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxErrorResponseBytes+1))
+	if err != nil {
+		return "could not read the provider error response"
+	}
+	truncated := int64(len(data)) > MaxErrorResponseBytes
+	if truncated {
+		data = data[:MaxErrorResponseBytes]
+	}
+	detail := strings.TrimSpace(strings.ToValidUTF8(string(data), "\uFFFD"))
+	if credential != "" {
+		detail = strings.ReplaceAll(detail, credential, "[redacted]")
+	}
+	if truncated {
+		detail += "\n[provider response truncated]"
+	}
+	if detail == "" {
+		return "empty provider error response"
+	}
+	return detail
 }

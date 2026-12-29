@@ -4,7 +4,10 @@
 // only understand ordinary semicolon boundaries must reject it conservatively.
 package delimiter
 
-import "errors"
+import (
+	"bytes"
+	"errors"
+)
 
 // ErrUnsupported is returned when a mysql-client DELIMITER directive makes a
 // dump unsafe for ordinary semicolon-based analysis or transformation.
@@ -35,6 +38,38 @@ type Detector struct {
 	lineState lineState
 	keywordAt uint8
 	bomState  uint8 // 0: undecided; 1: EF; 2: EF BB; 3: resolved
+}
+
+// Scan consumes contiguous input, skipping the remainder of lines already
+// ruled out. A partial keyword, BOM or pending boundary survives the chunk.
+func (d *Detector) Scan(data []byte) bool {
+	// Search each CR-delimited span for LF without revisiting its suffix.
+	cr := bytes.IndexByte(data, '\r')
+	for i := 0; i < len(data); i++ {
+		if d.lineState == lineIgnored {
+			end := len(data)
+			if cr >= 0 {
+				end = cr
+			}
+			if lf := bytes.IndexByte(data[i:end], '\n'); lf >= 0 {
+				i += lf
+			} else if cr >= 0 {
+				i = cr
+			} else {
+				break
+			}
+		}
+		if d.Step(data[i]) {
+			return true
+		}
+		if i == cr {
+			cr = bytes.IndexByte(data[i+1:], '\r')
+			if cr >= 0 {
+				cr += i + 1
+			}
+		}
+	}
+	return false
 }
 
 // Step consumes one source byte and reports whether a directive has been
@@ -123,4 +158,15 @@ func isHorizontalSpace(c byte) bool {
 func isWordByte(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
 		(c >= '0' && c <= '9') || c == '_'
+}
+
+// IsColumnType disambiguates a client command word followed by a column type
+// inside a multiline CREATE. Keep the accepted type list deliberately narrow.
+func IsColumnType(word string) bool {
+	switch word {
+	case "int", "integer", "tinyint", "smallint", "bigint", "decimal", "numeric", "text", "longtext", "char", "character", "varchar", "nvarchar", "boolean", "bool", "timestamp", "date", "datetime", "real", "double", "float", "json", "blob":
+		return true
+	default:
+		return false
+	}
 }

@@ -3,16 +3,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   open: vi.fn(),
   close: vi.fn(),
+  current: vi.fn(),
   listDir: vi.fn(),
   readFile: vi.fn(),
   writeFile: vi.fn(),
   rememberWorkspace: vi.fn(),
   settingsLoadError: vi.fn(),
+  settingsLoad: vi.fn(),
+  llmKeyStatus: vi.fn(),
   resetConversation: vi.fn(),
   beginWorkspaceTransition: vi.fn(),
   endWorkspaceTransition: vi.fn(),
   abortWorkspaceTransition: vi.fn(),
   agentStart: vi.fn(),
+  agentStartTask: vi.fn(),
+  selectTask: vi.fn(),
   agentCancel: vi.fn(),
   agentApprove: vi.fn(),
   agentApproveIntent: vi.fn(),
@@ -22,19 +27,20 @@ const mocks = vi.hoisted(() => ({
   gitStatus: vi.fn(),
   diagnostics: vi.fn(),
   listArtifacts: vi.fn(),
-	discardBigFileEdits: vi.fn(),
+  discardBigFileEdits: vi.fn(),
 }));
 
 vi.mock("../api/services", () => ({
   Workspace: {
     Open: mocks.open,
     Close: mocks.close,
+    Current: mocks.current,
     ListDir: mocks.listDir,
     ReadFile: mocks.readFile,
     WriteFile: mocks.writeFile,
     Diagnostics: mocks.diagnostics,
   },
-  Settings: { RememberWorkspace: mocks.rememberWorkspace, LoadError: mocks.settingsLoadError },
+  Settings: { RememberWorkspace: mocks.rememberWorkspace, LoadError: mocks.settingsLoadError, Load: mocks.settingsLoad, GetLLMAPIKeyStatus: mocks.llmKeyStatus },
   Git: { Status: mocks.gitStatus },
   LLM: { Send: mocks.llmSend, Cancel: mocks.llmCancel },
   Agent: {
@@ -43,6 +49,8 @@ vi.mock("../api/services", () => ({
     EndWorkspaceTransition: mocks.endWorkspaceTransition,
     AbortWorkspaceTransition: mocks.abortWorkspaceTransition,
     Start: mocks.agentStart,
+    StartTask: mocks.agentStartTask,
+    SelectTask: mocks.selectTask,
     Cancel: mocks.agentCancel,
     Approve: mocks.agentApprove,
     ApproveIntent: mocks.agentApproveIntent,
@@ -51,7 +59,7 @@ vi.mock("../api/services", () => ({
   Watcher: { Watch: mocks.watch },
   Jobs: {},
   Artifacts: { ListArtifacts: mocks.listArtifacts },
-	BigFile: { DiscardEdits: mocks.discardBigFileEdits },
+  BigFile: { DiscardEdits: mocks.discardBigFileEdits },
   SecretService: {},
   Shell: {},
   STALE_MARKER: "file changed on disk",
@@ -98,23 +106,25 @@ function cleanTab(): Tab {
 }
 
 function dirtyLargeFileTab(): Tab {
-	return {
-		...cleanTab(),
-		instanceId: 9002,
-		path: "huge.sql",
-		name: "huge.sql",
-		tooLarge: true,
-		content: "",
-		savedContent: "",
-		largeFileSessionId: "f-large",
-		largeFileDirty: true,
-	};
+  return {
+    ...cleanTab(),
+    instanceId: 9002,
+    path: "huge.sql",
+    name: "huge.sql",
+    tooLarge: true,
+    content: "",
+    savedContent: "",
+    largeFileSessionId: "f-large",
+    largeFileDirty: true,
+  };
 }
 
 function installWorkspaceA(tab: Tab = cleanTab()) {
   useStore.setState({
     workspaceInstanceId: 100,
     workspaceTransitioning: false,
+    workspaceTrusted: true,
+    trustRequestId: null,
     root: "A",
     wsName: "A",
     isOpen: true,
@@ -134,6 +144,12 @@ afterEach(async () => {
   useStore.setState({
     workspaceInstanceId: 0,
     workspaceTransitioning: false,
+    workspaceTrusted: false,
+    restoringWorkspace: null,
+    appReady: false,
+    trustRequestId: null,
+    settings: null,
+    settingsError: null,
     root: "",
     wsName: "",
     isOpen: false,
@@ -145,6 +161,8 @@ afterEach(async () => {
     activePath: null,
     status: null,
     chat: [],
+    chatDraft: "",
+    agentMode: false,
     chatStreaming: false,
     streamReqId: null,
     streamMsgId: null,
@@ -154,18 +172,32 @@ afterEach(async () => {
     agentAttempt: 0,
     conversationResetting: false,
     conversationResetAttempt: 0,
+    clearChatReviewOpen: false,
+    taskId: "",
+    pausedTasks: [],
+    taskSwitching: false,
+    agentPlan: [],
+    sidebarDrawerOpen: false,
+    assistantVisible: true,
+    activePane: "conversation",
     artifacts: [],
     artifactsError: null,
   });
   for (const mock of Object.values(mocks)) mock.mockReset();
+  vi.unstubAllGlobals();
 });
 
 function installSuccessfulDefaults() {
   mocks.close.mockResolvedValue(undefined);
+  mocks.current.mockImplementation(async () => {
+    const state = useStore.getState();
+    return { root: state.root, name: state.wsName, isOpen: state.isOpen };
+  });
   mocks.listDir.mockResolvedValue([]);
   mocks.rememberWorkspace.mockImplementation(async (root: string) => ({ recentWorkspaces: [root] }));
   mocks.settingsLoadError.mockResolvedValue("");
   mocks.resetConversation.mockResolvedValue(undefined);
+  mocks.selectTask.mockResolvedValue(undefined);
   mocks.beginWorkspaceTransition.mockResolvedValue("transition-token");
   mocks.endWorkspaceTransition.mockResolvedValue(undefined);
   mocks.abortWorkspaceTransition.mockResolvedValue(undefined);
@@ -174,12 +206,236 @@ function installSuccessfulDefaults() {
   mocks.agentApproveIntent.mockResolvedValue(undefined);
   mocks.llmCancel.mockResolvedValue(undefined);
   mocks.watch.mockResolvedValue(undefined);
-  mocks.gitStatus.mockResolvedValue({ available: false, branch: "", head: "", aheadBehind: "", staged: [], unstaged: [], message: "" });
+  mocks.gitStatus.mockResolvedValue({ available: false, branch: "", head: "", aheadBehind: "", reviewToken: "", staged: [], unstaged: [], message: "" });
   mocks.diagnostics.mockResolvedValue({ diagnostics: [], scannedFiles: 0, truncated: false });
   mocks.listArtifacts.mockResolvedValue([]);
 }
 
+describe("workspace trust and Ask attachments", () => {
+  it("requires a fresh native confirmation before starting Git or Agent in a reopened folder", async () => {
+    installSuccessfulDefaults();
+    installWorkspaceA();
+    mocks.open.mockResolvedValue({ root: "A", name: "A" });
+    const state = useStore.getState;
+    await state().openWorkspace("A");
+    expect(state().workspaceTrusted).toBe(false);
+    await state().sendAgent("inspect files");
+    expect(mocks.agentStart).not.toHaveBeenCalled();
+    state().requestWorkspaceTrust();
+    const first = state().trustRequestId!;
+    expect(first).toBeTruthy();
+    state().requestWorkspaceTrust();
+    expect(state().trustRequestId).toBe(first);
+    await state().openWorkspace("A");
+    state().requestWorkspaceTrust();
+    const second = state().trustRequestId!;
+    expect(second).not.toBe(first);
+    state().finishWorkspaceTrust(first, "A", true);
+    state().finishWorkspaceTrust(second, "B", true);
+    expect(state().trustRequestId).toBe(second);
+    state().finishWorkspaceTrust(second, "A", false);
+    expect(state()).toMatchObject({ workspaceTrusted: false, trustRequestId: null });
+    expect(mocks.gitStatus).not.toHaveBeenCalled();
+
+    state().requestWorkspaceTrust();
+    state().finishWorkspaceTrust(state().trustRequestId!, "A", true);
+    expect(state()).toMatchObject({ workspaceTrusted: true, trustRequestId: null });
+    await vi.waitFor(() => expect(mocks.gitStatus).toHaveBeenCalledOnce());
+  });
+
+  it("sends no implicit file content and limits an explicit attachment without splitting a character", async () => {
+    installSuccessfulDefaults();
+    const prefix = "a".repeat(23_999);
+    const tab = { ...cleanTab(), content: prefix + "🌙 more" };
+    installWorkspaceA(tab);
+    useStore.setState({ workspaceTrusted: false });
+    mocks.llmSend.mockResolvedValue("ask");
+    await useStore.getState().sendChat("a question");
+    expect(mocks.llmSend.mock.calls[0][0].context).toBe("");
+    useStore.getState().cancelChat();
+    await useStore.getState().sendChat("review this", tab);
+    expect(mocks.llmSend.mock.calls[1][0].context).toBe(prefix);
+    useStore.getState().cancelChat();
+    await useStore.getState().sendChat("another question");
+    expect(mocks.llmSend.mock.calls[2][0].context).toBe("");
+  });
+
+  it("refuses a replaced tab or an unsupported file even if its path still matches", async () => {
+    installSuccessfulDefaults();
+    const tab = cleanTab();
+    installWorkspaceA({ ...tab, content: "changed" });
+    await useStore.getState().sendChat("review", tab);
+    for (const unsupported of [{ ...tab, binary: true }, { ...tab, tooLarge: true }]) {
+      installWorkspaceA(unsupported);
+      await useStore.getState().sendChat("review", unsupported);
+    }
+    expect(mocks.llmSend).not.toHaveBeenCalled();
+    expect(useStore.getState().chat).toEqual([]);
+  });
+
+  it("retains the draft after an Ask failure and retries without sending the error or duplicating the question", async () => {
+    installSuccessfulDefaults();
+    installWorkspaceA();
+    const state = useStore.getState;
+    state().setChatDraft("question");
+    mocks.llmSend.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce("retry");
+    await state().sendChat(state().chatDraft);
+    expect(state().chatDraft).toBe("question");
+    await state().sendChat(state().chatDraft);
+    expect(mocks.llmSend.mock.calls[1][0].messages).toEqual([{ role: "user", content: "question" }]);
+    state().appendDelta("retry", "answer", 1);
+    state().finishStream("retry", 2);
+    expect(state().chatDraft).toBe("");
+    expect(state().chat.at(-1)?.content).toBe("answer");
+  });
+
+  it("keeps history visible when the backend cannot reset it", async () => {
+    installSuccessfulDefaults();
+    installWorkspaceA();
+    const chat = [{ id: "before", role: "user" as const, content: "previous question" }];
+    useStore.setState({ chat });
+    mocks.resetConversation.mockRejectedValueOnce(new Error("reset failed"));
+    useStore.getState().requestClearChat();
+    expect(useStore.getState().clearChatReviewOpen).toBe(true);
+    useStore.getState().cancelClearChat();
+    expect(mocks.resetConversation).not.toHaveBeenCalled();
+    useStore.getState().requestClearChat();
+    useStore.getState().clearChat();
+    expect(useStore.getState().clearChatReviewOpen).toBe(false);
+    await vi.waitFor(() => expect(useStore.getState().conversationResetting).toBe(false));
+    expect(useStore.getState().chat).toEqual(chat);
+  });
+});
+
+describe("session tasks", () => {
+  it("parks each draft, plan and mode only after the backend accepts a switch", async () => {
+    installSuccessfulDefaults();
+    installWorkspaceA();
+    const state = useStore.getState;
+    const task = {
+      chat: [{ id: "a", role: "user" as const, content: "Current task" }],
+      agentPlan: [{ title: "Read files", status: "done" as const }],
+      chatDraft: "unsent", agentMode: true,
+    };
+    useStore.setState(task);
+    const pending = deferred<void>();
+    mocks.selectTask.mockReturnValueOnce(pending.promise);
+    const switching = state().selectTask();
+    expect(state()).toMatchObject({ ...task, taskSwitching: true });
+    await state().sendAgent("late");
+    await state().openWorkspace("B");
+    expect(mocks.agentStart).not.toHaveBeenCalled();
+    expect(mocks.open).not.toHaveBeenCalled();
+    pending.resolve();
+    await switching;
+    const id = state().taskId;
+    expect(id).toBeTruthy();
+    expect(mocks.selectTask).toHaveBeenCalledWith("", id);
+    expect(state()).toMatchObject({
+      chat: [], chatDraft: "", agentMode: false, agentPlan: [], pausedTasks: [{ ...task, taskId: "" }],
+    });
+    state().setChatDraft("another draft");
+    mocks.selectTask.mockRejectedValueOnce(new Error("busy"));
+    await state().selectTask("");
+    expect(state()).toMatchObject({ taskId: id, chatDraft: "another draft", taskSwitching: false });
+    await state().selectTask("");
+    expect(state()).toMatchObject({ ...task, taskId: "", pausedTasks: [{ taskId: id, chatDraft: "another draft" }] });
+    expect(mocks.resetConversation).not.toHaveBeenCalled();
+  });
+
+  it("binds runs to the selected task and excludes Agent messages from Ask", async () => {
+    installSuccessfulDefaults();
+    installWorkspaceA();
+    const state = useStore.getState;
+    state().setChatDraft("original");
+    await state().selectTask();
+    const taskId = state().taskId;
+    mocks.agentStartTask.mockResolvedValueOnce("run");
+    await state().sendAgent("private instruction");
+    expect(mocks.agentStartTask).toHaveBeenCalledWith(taskId, "private instruction");
+    await state().selectTask("");
+    expect(mocks.selectTask).toHaveBeenCalledTimes(1);
+    state().handleAgentEvent({ type: "done", runId: "run", taskId: "", seq: 1 });
+    expect(state().chatStreaming).toBe(true);
+    state().handleAgentEvent({ type: "assistant_text", text: "response", runId: "run", taskId, seq: 1 });
+    state().handleAgentEvent({ type: "done", runId: "run", taskId, seq: 2 });
+    expect(state().chat.at(-1)?.content).toBe("response");
+    mocks.llmSend.mockResolvedValueOnce("ask");
+    await state().sendChat("question");
+    expect(mocks.llmSend.mock.calls[0][0].messages).toEqual([{ role: "user", content: "question" }]);
+  });
+
+  it("ignores the previous folder's delayed reset after a workspace switch", async () => {
+    installSuccessfulDefaults();
+    installWorkspaceA();
+    const reset = deferred<void>();
+    mocks.resetConversation.mockReturnValueOnce(reset.promise);
+    mocks.open.mockResolvedValue({ root: "B", name: "B" });
+    const state = useStore.getState;
+    useStore.setState({ chatDraft: "draft A" });
+    state().requestClearChat();
+    state().clearChat();
+    expect(state().conversationResetting).toBe(true);
+    await state().openWorkspace("B");
+    expect(state()).toMatchObject({ root: "B", chatDraft: "", conversationResetting: false });
+    const next = { chat: [{ id: "b", role: "user" as const, content: "Task B" }], chatDraft: "draft B" };
+    useStore.setState(next);
+    reset.resolve();
+    await reset.promise;
+    expect(state()).toMatchObject(next);
+  });
+});
+
 describe("workspace transition identity", () => {
+  it("chooses the host's current folder before the saved recent folder on a renderer reload", async () => {
+    installSuccessfulDefaults();
+    vi.stubGlobal("document", { documentElement: { style: { setProperty: vi.fn() } } });
+    mocks.settingsLoad.mockResolvedValue({ lastWorkspace: "previous folder", recentWorkspaces: [], uiFontSize: 13, llm: { provider: "custom", baseURL: "" } });
+    mocks.llmKeyStatus.mockResolvedValue({ state: "missing", message: "" });
+    const hosted = { root: "host folder", name: "host folder", isOpen: true };
+    mocks.current.mockResolvedValueOnce(hosted);
+    mocks.open.mockResolvedValueOnce(hosted);
+
+    await useStore.getState().init();
+    await vi.waitFor(() => expect(useStore.getState()).toMatchObject({ root: hosted.root, isOpen: true, workspaceTransitioning: false }));
+    expect(mocks.open).toHaveBeenCalledExactlyOnceWith(hosted.root);
+    expect(useStore.getState().restoringWorkspace).toBeNull();
+  });
+
+  it("dismisses the splash while restoring a folder and accepts a newer folder selection", async () => {
+    installSuccessfulDefaults();
+    vi.stubGlobal("document", { documentElement: { style: { setProperty: vi.fn() } } });
+    mocks.settingsLoad.mockResolvedValue({ lastWorkspace: "saved folder", recentWorkspaces: [], uiFontSize: 13, llm: { provider: "custom", baseURL: "" } });
+    mocks.llmKeyStatus.mockResolvedValue({ state: "missing", message: "" });
+    const saved = deferred<{ root: string; name: string; isOpen: boolean }>();
+    mocks.open.mockReturnValueOnce(saved.promise).mockResolvedValueOnce({ root: "new folder", name: "new folder", isOpen: true });
+
+    await useStore.getState().init();
+    await vi.waitFor(() => expect(mocks.open).toHaveBeenCalledWith("saved folder"));
+    expect(useStore.getState()).toMatchObject({ appReady: true, restoringWorkspace: "saved folder", workspaceTransitioning: true });
+
+    const newer = useStore.getState().requestFolderChange("new folder");
+    expect(useStore.getState().restoringWorkspace).toBeNull();
+    expect(mocks.open).toHaveBeenCalledTimes(1);
+    saved.resolve({ root: "saved folder", name: "saved folder", isOpen: true });
+    await newer;
+    expect(useStore.getState()).toMatchObject({ root: "new folder", isOpen: true, workspaceTransitioning: false });
+    expect(mocks.rememberWorkspace).toHaveBeenCalledExactlyOnceWith("new folder");
+  });
+
+  it("identifies an unavailable startup folder after the splash has closed", async () => {
+    installSuccessfulDefaults();
+    vi.stubGlobal("document", { documentElement: { style: { setProperty: vi.fn() } } });
+    mocks.settingsLoad.mockResolvedValue({ lastWorkspace: "offline folder", recentWorkspaces: [], uiFontSize: 13, llm: { provider: "custom", baseURL: "" } });
+    mocks.llmKeyStatus.mockResolvedValue({ state: "missing", message: "" });
+    mocks.open.mockRejectedValueOnce(new Error("folder unavailable"));
+
+    await useStore.getState().init();
+    await vi.waitFor(() => expect(useStore.getState().restoringWorkspace).toBeNull());
+    expect(useStore.getState()).toMatchObject({ appReady: true, isOpen: false, workspaceTransitioning: false });
+    expect(useStore.getState().status?.message).toContain("Could not reopen offline folder");
+  });
+
   it("does not hold the Agent/root barrier while RememberWorkspace is pending", async () => {
     installSuccessfulDefaults();
     installWorkspaceA();
@@ -351,7 +607,7 @@ describe("workspace transition identity", () => {
       args: `{"path":"a.txt","content":"complete-tail"}`,
       intent: `{"tool":"write_file","args":{"path":"a.txt","content":"complete-tail"}}`,
       intentDigest: "a".repeat(64),
-      expiresAt: "2030-01-01T00:00:00Z",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
     });
 
     const card = useStore.getState().chat.find((message) => message.callId === "run-intent-tool-1");
@@ -361,6 +617,16 @@ describe("workspace transition identity", () => {
     expect(mocks.agentApproveIntent).toHaveBeenCalledWith("run-intent-tool-1", "a".repeat(64), true);
     expect(mocks.agentApprove).not.toHaveBeenCalled();
 
+    await useStore.getState().approveAgent("run-intent-tool-1", true, card?.intentDigest);
+    expect(mocks.agentApproveIntent).toHaveBeenCalledTimes(1);
+    useStore.getState().handleAgentEvent({
+      runId: "run-intent", seq: 2, type: "tool_result", tool: "write_file", result: "",
+      callId: "run-intent-tool-1", outcome: "timed_out",
+    });
+    expect(useStore.getState().chat.at(-1)).toMatchObject({ result: "", outcome: "timed_out" });
+    useStore.getState().handleAgentEvent({
+      runId: "run-intent", seq: 3, type: "continue_request", text: "50", callId: "run-intent-continue-1",
+    });
     await useStore.getState().approveAgent("run-intent-continue-1", false);
     expect(mocks.agentApprove).toHaveBeenCalledWith("run-intent-continue-1", false);
   });
@@ -538,14 +804,14 @@ describe("workspace transition identity", () => {
     const transitionC = useStore.getState().openWorkspace("C");
 
     expect(useStore.getState()).toMatchObject({ root: "A", workspaceTransitioning: true });
-		expect(useStore.getState().tabs[0].content).toBe("A on disk");
+    expect(useStore.getState().tabs[0].content).toBe("A on disk");
 
     openB.resolve({ root: "B", name: "B", isOpen: true });
     await vi.waitFor(() => expect(mocks.open).toHaveBeenCalledTimes(2));
     expect(mocks.open).toHaveBeenNthCalledWith(2, "C");
     // B completed, but its stale response never replaced A's in-memory buffers.
     expect(useStore.getState().root).toBe("A");
-		expect(useStore.getState().tabs[0].content).toBe("A on disk");
+    expect(useStore.getState().tabs[0].content).toBe("A on disk");
 
     openC.resolve({ root: "C", name: "C", isOpen: true });
     await Promise.all([transitionB, transitionC]);
@@ -554,6 +820,91 @@ describe("workspace transition identity", () => {
     expect(useStore.getState().tabs).toEqual([]);
     expect(mocks.rememberWorkspace).toHaveBeenCalledTimes(1);
     expect(mocks.rememberWorkspace).toHaveBeenCalledWith("C");
+  });
+
+  it("detaches old tabs if a superseded open changed the backend root and the successor cannot stop watching", async () => {
+    installSuccessfulDefaults();
+    const tab = cleanTab();
+    installWorkspaceA(tab);
+    const openB = deferred<{ root: string; name: string; isOpen: boolean }>();
+    mocks.open.mockReturnValueOnce(openB.promise);
+    mocks.watch.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("watcher stop failed"));
+    mocks.current.mockResolvedValueOnce({ root: "B", name: "B", isOpen: true });
+
+    const openingB = useStore.getState().openWorkspace("B");
+    await vi.waitFor(() => expect(mocks.open).toHaveBeenCalledWith("B"));
+    const openingC = useStore.getState().openWorkspace("C");
+    const failure = expect(openingC).rejects.toThrow("backend switched folders");
+    openB.resolve({ root: "B", name: "B", isOpen: true });
+    await openingB;
+    await failure;
+
+    expect(mocks.open).toHaveBeenCalledExactlyOnceWith("B");
+    expect(useStore.getState()).toMatchObject({ root: "", isOpen: false, workspaceTrusted: false, workspaceTransitioning: false, tabs: [tab] });
+    await expect(useStore.getState().saveTab(tab.path)).resolves.toMatchObject({ ok: false });
+    expect(mocks.writeFile).not.toHaveBeenCalled();
+  });
+
+  it("checks for newly staged edits after asynchronous watcher shutdown", async () => {
+    installSuccessfulDefaults();
+    const tab = { ...dirtyLargeFileTab(), largeFileDirty: false };
+    installWorkspaceA(tab);
+    const stopping = deferred<void>();
+    mocks.watch.mockReturnValueOnce(stopping.promise);
+
+    const opening = useStore.getState().openWorkspace("B");
+    const failure = expect(opening).rejects.toThrow("New edits need to be saved");
+    await vi.waitFor(() => expect(mocks.watch).toHaveBeenCalledWith([]));
+    useStore.getState().setLargeFileState(tab.path, { dirty: true });
+    stopping.resolve();
+    await failure;
+
+    expect(mocks.open).not.toHaveBeenCalled();
+    expect(useStore.getState()).toMatchObject({ root: "A", isOpen: true, workspaceTransitioning: false, tabs: [{ largeFileDirty: true }] });
+  });
+
+  it("reattaches the folder and preserves staged edits that arrive while Close is in flight", async () => {
+    installSuccessfulDefaults();
+    const tab = { ...dirtyLargeFileTab(), largeFileDirty: false };
+    installWorkspaceA(tab);
+    const closing = deferred<void>();
+    mocks.close.mockReturnValueOnce(closing.promise);
+    mocks.open.mockResolvedValueOnce({ root: "A", name: "A", isOpen: true });
+
+    useStore.getState().closeWorkspace();
+    await vi.waitFor(() => expect(mocks.close).toHaveBeenCalledOnce());
+    useStore.getState().setLargeFileState(tab.path, { dirty: true });
+    closing.resolve();
+    await vi.waitFor(() => expect(useStore.getState().workspaceTransitioning).toBe(false));
+
+    expect(mocks.open).toHaveBeenCalledExactlyOnceWith("A");
+    expect(mocks.rememberWorkspace).not.toHaveBeenCalled();
+    expect(useStore.getState()).toMatchObject({ root: "A", isOpen: true, workspaceTrusted: false, tabs: [{ largeFileDirty: true }] });
+    expect(useStore.getState().status?.message).toContain("New edits need to be saved");
+  });
+
+  it("updates the workspace only for a successful Agent file mutation or rollback", async () => {
+    installSuccessfulDefaults();
+    installWorkspaceA();
+    useStore.setState({ agentRunId: "run-mutations", chatStreaming: true, allFiles: ["notes.txt"] });
+    const handle = useStore.getState().handleAgentEvent;
+    const event = { runId: "run-mutations", type: "tool_result" };
+    const file = { binary: false, tooLarge: false, encoding: "utf-8" };
+    mocks.readFile.mockResolvedValueOnce({ ...file, content: "updated", revision: "updated" })
+      .mockResolvedValueOnce({ ...file, content: "A on disk", revision: "rev-a" });
+    handle({ ...event, seq: 1, tool: "apply_edit", outcome: "denied" });
+    handle({ ...event, seq: 2, tool: "read_file", outcome: "success" });
+    expect(mocks.readFile).not.toHaveBeenCalled();
+
+    handle({ ...event, seq: 3, tool: "apply_edit", outcome: "success" });
+    await vi.waitFor(() => expect(useStore.getState().tabs[0].content).toBe("updated"));
+    await vi.waitFor(() => expect(mocks.gitStatus).toHaveBeenCalled());
+    expect(mocks.listDir).toHaveBeenCalledWith("");
+    expect(useStore.getState().allFiles).toEqual([]);
+
+    handle({ ...event, seq: 4, tool: "rollback_file_mutation", outcome: "success" });
+    await vi.waitFor(() => expect(useStore.getState().tabs[0].content).toBe("A on disk"));
+    expect(mocks.readFile).toHaveBeenCalledTimes(2);
   });
 
   it("clears renderer history when a newer intent supersedes an already-committed backend reset", async () => {
@@ -630,62 +981,62 @@ describe("workspace transition identity", () => {
     expect(useStore.getState().status?.message).toContain("unsaved editor and large-file changes");
   });
 
-	it("blocks workspace close while an editor is dirty", () => {
-		installSuccessfulDefaults();
-		installWorkspaceA(dirtyTab());
+  it("blocks workspace close while an editor is dirty", () => {
+    installSuccessfulDefaults();
+    installWorkspaceA(dirtyTab());
 
-		useStore.getState().closeWorkspace();
+    useStore.getState().closeWorkspace();
 
-		expect(mocks.beginWorkspaceTransition).not.toHaveBeenCalled();
-		expect(mocks.close).not.toHaveBeenCalled();
-		expect(useStore.getState()).toMatchObject({ root: "A", isOpen: true, workspaceTransitioning: false });
-		expect(useStore.getState().status?.message).toContain("unsaved editor and large-file changes");
-	});
+    expect(mocks.beginWorkspaceTransition).not.toHaveBeenCalled();
+    expect(mocks.close).not.toHaveBeenCalled();
+    expect(useStore.getState()).toMatchObject({ root: "A", isOpen: true, workspaceTransitioning: false });
+    expect(useStore.getState().status?.message).toContain("unsaved editor and large-file changes");
+  });
 
-	it("requires an explicit backend discard before closing a staged large-file tab", async () => {
-		installSuccessfulDefaults();
-		const tab = dirtyLargeFileTab();
-		installWorkspaceA(tab);
-		mocks.discardBigFileEdits.mockResolvedValue({ editCount: 0 });
+  it("requires an explicit backend discard before closing a staged large-file tab", async () => {
+    installSuccessfulDefaults();
+    const tab = dirtyLargeFileTab();
+    installWorkspaceA(tab);
+    mocks.discardBigFileEdits.mockResolvedValue({ editCount: 0 });
 
-		useStore.getState().requestCloseTab(tab.path);
-		expect(useStore.getState().pendingTabClose).toBe(tab.path);
-		expect(useStore.getState().tabs).toContainEqual(tab);
+    useStore.getState().requestCloseTab(tab.path);
+    expect(useStore.getState().pendingTabClose).toBe(tab.path);
+    expect(useStore.getState().tabs).toContainEqual(tab);
 
-		await useStore.getState().confirmCloseTab(false);
+    await useStore.getState().confirmCloseTab(false);
 
-		expect(mocks.discardBigFileEdits).toHaveBeenCalledWith("f-large");
-		expect(useStore.getState().tabs).toEqual([]);
-		expect(useStore.getState().pendingTabClose).toBeNull();
-	});
+    expect(mocks.discardBigFileEdits).toHaveBeenCalledWith("f-large");
+    expect(useStore.getState().tabs).toEqual([]);
+    expect(useStore.getState().pendingTabClose).toBeNull();
+  });
 
-	it("keeps destructive large-file close ownership while discard is in flight", async () => {
-		installSuccessfulDefaults();
-		const tab = dirtyLargeFileTab();
-		installWorkspaceA(tab);
-		const discard = deferred<{ editCount: number }>();
-		mocks.discardBigFileEdits.mockReturnValue(discard.promise);
+  it("keeps destructive large-file close ownership while discard is in flight", async () => {
+    installSuccessfulDefaults();
+    const tab = dirtyLargeFileTab();
+    installWorkspaceA(tab);
+    const discard = deferred<{ editCount: number }>();
+    mocks.discardBigFileEdits.mockReturnValue(discard.promise);
 
-		useStore.getState().requestCloseTab(tab.path);
-		const closing = useStore.getState().confirmCloseTab(false);
-		await vi.waitFor(() => expect(useStore.getState().pendingTabCloseSaving).toBe(true));
+    useStore.getState().requestCloseTab(tab.path);
+    const closing = useStore.getState().confirmCloseTab(false);
+    await vi.waitFor(() => expect(useStore.getState().pendingTabCloseSaving).toBe(true));
 
-		useStore.getState().cancelCloseTab();
-		expect(useStore.getState()).toMatchObject({
-			pendingTabClose: tab.path,
-			pendingTabCloseSaving: true,
-		});
-		expect(useStore.getState().tabs).toContainEqual(tab);
+    useStore.getState().cancelCloseTab();
+    expect(useStore.getState()).toMatchObject({
+      pendingTabClose: tab.path,
+      pendingTabCloseSaving: true,
+    });
+    expect(useStore.getState().tabs).toContainEqual(tab);
 
-		discard.resolve({ editCount: 0 });
-		await closing;
+    discard.resolve({ editCount: 0 });
+    await closing;
 
-		expect(useStore.getState().tabs).toEqual([]);
-		expect(useStore.getState()).toMatchObject({
-			pendingTabClose: null,
-			pendingTabCloseSaving: false,
-		});
-	});
+    expect(useStore.getState().tabs).toEqual([]);
+    expect(useStore.getState()).toMatchObject({
+      pendingTabClose: null,
+      pendingTabCloseSaving: false,
+    });
+  });
 
   it("does not let an older deferred Abort cancel a newer Open intent", async () => {
     installSuccessfulDefaults();
@@ -790,6 +1141,7 @@ describe("workspace transition identity", () => {
     watcherStop.resolve();
     await vi.waitFor(() => expect(mocks.close).toHaveBeenCalledOnce());
     await vi.waitFor(() => expect(useStore.getState()).toMatchObject({ root: "", isOpen: false, workspaceTransitioning: false }));
+    expect(mocks.rememberWorkspace).toHaveBeenCalledWith("");
     expect(mocks.watch.mock.invocationCallOrder[0]).toBeLessThan(mocks.close.mock.invocationCallOrder[0]);
   });
 
@@ -981,10 +1333,10 @@ describe("workspace transition identity", () => {
     expect(useStore.getState().root).toBe("A");
 
     writeA.resolve({ path: "notes.txt", revision: "rev-saved-a" });
-		await expect(savingA).resolves.toMatchObject({ ok: true, outcome: "saved" });
-		expect(useStore.getState().tabs[0]).toMatchObject({ savedContent: "unsaved A edit", revision: "rev-saved-a" });
+    await expect(savingA).resolves.toMatchObject({ ok: true, outcome: "saved" });
+    expect(useStore.getState().tabs[0]).toMatchObject({ savedContent: "unsaved A edit", revision: "rev-saved-a" });
 
-		const transitionB = useStore.getState().openWorkspace("B");
+    const transitionB = useStore.getState().openWorkspace("B");
     openB.resolve({ root: "B", name: "B", isOpen: true });
     await transitionB;
     expect(useStore.getState()).toMatchObject({ root: "B", workspaceTransitioning: false });

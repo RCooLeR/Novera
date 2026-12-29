@@ -5,6 +5,22 @@ import (
 	"testing"
 )
 
+func TestInspectReaderKeepsAmbiguousFirstRecordsAsData(t *testing.T) {
+	for _, sample := range []string{
+		"1,Alice,555-1234\n2,Bob,555-9876\n3,Chris,555-4321\n",
+		"Alice,30\nBob,25\nCarol,40\n",
+		"true,first\nfalse,second\nfalse,third\n",
+		"word,other\n1,foo\nbar,2\n",
+		"word,other\n1,foo\ntrue,bar\n",
+		"name,age\nAlice,30\n",
+	} {
+		got, err := InspectReader(strings.NewReader(sample), InspectOptions{})
+		if err != nil || got.HasHeader {
+			t.Fatalf("sample %q: header %t, err %v", sample, got.HasHeader, err)
+		}
+	}
+}
+
 func TestInspectReaderDetectsCommaCSVWithHeader(t *testing.T) {
 	report, err := InspectReader(strings.NewReader("id,name,active\n1,Ada,true\n2,Linus,false\n3,Grace,true\n"), InspectOptions{})
 	if err != nil {

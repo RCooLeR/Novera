@@ -506,6 +506,7 @@ const (
 	reshapeClientLineLeading reshapeClientLineState = iota
 	reshapeClientLineToken
 	reshapeClientLineAfterSet
+	reshapeClientLineColumnType
 	reshapeClientLineTermToken
 	reshapeClientLineSlash
 	reshapeClientLineSlashTrailing
@@ -519,6 +520,7 @@ const (
 // live SQL so command-looking text inside quotes and comments remains payload.
 // Only two constant-sized tokens are retained (the optional second one is TERM).
 type reshapeClientCommandDetector struct {
+	createStatement       bool
 	state                 reshapeClientLineState
 	token                 [16]byte
 	tokenLen              uint8
@@ -603,6 +605,18 @@ func (d *reshapeClientCommandDetector) Step(c byte, live, statementHasContent, c
 			return reshapeClientNoCommand
 		}
 		return d.finishFirstToken(c)
+	case reshapeClientLineColumnType:
+		if d.tokenLen == 0 && isHorizontalSpace(c) {
+			return reshapeClientNoCommand
+		}
+		if reshapeASCIIWord(c) {
+			d.appendToken(c)
+			return reshapeClientNoCommand
+		}
+		if !sqldelimiter.IsColumnType(d.tokenString()) {
+			return reshapeClientBatchCommand
+		}
+		d.state = reshapeClientLineIgnored
 	case reshapeClientLineAfterSet:
 		if isHorizontalSpace(c) {
 			return reshapeClientNoCommand
@@ -652,12 +666,18 @@ func (d *reshapeClientCommandDetector) Step(c byte, live, statementHasContent, c
 func (d *reshapeClientCommandDetector) finishFirstToken(boundary byte) reshapeClientHazard {
 	token := d.tokenString()
 	if d.capturingStarter {
+		d.createStatement = token == "create"
 		if reshapeKnownServerStatementStarter(token) {
 			d.statementStarter = reshapeStatementStarterServerSQL
 		} else {
 			d.statementStarter = reshapeStatementStarterUnknown
 		}
 		d.capturingStarter = false
+	}
+	if reshapeAlwaysClientToken(token) && d.createStatement && d.continuedStatement && isHorizontalSpace(boundary) {
+		d.state = reshapeClientLineColumnType
+		d.clearToken()
+		return reshapeClientNoCommand
 	}
 	if reshapeAlwaysClientToken(token) || (!d.continuedStatement && reshapeTopLevelClientToken(token)) {
 		// These file, shell, buffer, and script commands are owned by SQL
@@ -706,6 +726,10 @@ func reshapeKnownServerStatementStarter(token string) bool {
 func (d *reshapeClientCommandDetector) finishStatementSegment(statementHasContent bool) reshapeClientHazard {
 	var hazard reshapeClientHazard
 	switch d.state {
+	case reshapeClientLineColumnType:
+		if !sqldelimiter.IsColumnType(d.tokenString()) {
+			return reshapeClientBatchCommand
+		}
 	case reshapeClientLineToken:
 		hazard = d.finishFirstToken(';')
 	case reshapeClientLineTermToken:
@@ -719,6 +743,7 @@ func (d *reshapeClientCommandDetector) finishStatementSegment(statementHasConten
 	if statementHasContent {
 		d.ambiguousSameLine = d.ambiguousSameLine || d.statementStarter == reshapeStatementStarterUnknown
 	}
+	d.createStatement = false
 	d.statementStarter = reshapeStatementStarterUndecided
 	d.resetSegment()
 	return reshapeClientNoCommand
@@ -764,6 +789,10 @@ func reshapeUnsafeContinuationStarter(token string) bool {
 
 func (d *reshapeClientCommandDetector) finishLine() reshapeClientHazard {
 	switch d.state {
+	case reshapeClientLineColumnType:
+		if !sqldelimiter.IsColumnType(d.tokenString()) {
+			return reshapeClientBatchCommand
+		}
 	case reshapeClientLineToken:
 		if reshapeAlwaysClientToken(d.tokenString()) ||
 			(!d.continuedStatement && reshapeTopLevelClientToken(d.tokenString())) {

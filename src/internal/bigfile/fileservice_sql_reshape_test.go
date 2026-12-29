@@ -45,14 +45,21 @@ func TestSqlReshapeRejectsUnsupportedInsertWithoutReplacingDestination(t *testin
 	}
 	t.Cleanup(func() { _ = service.CloseFile(meta.FileID) })
 	installSQLSaveDialog(t, func(string, string) (string, error) { return outputPath, nil })
-
+	_, err = service.SqlReshapeInsertsViaDialog(meta.FileID, "single", 100)
+	if err == nil {
+		t.Fatal("existing destination accepted")
+	}
+	assertBigFileBytes(t, outputPath, existing)
+	outputPath = filepath.Join(dir, "fresh.sql")
 	_, err = service.SqlReshapeInsertsViaDialog(meta.FileID, "single", 100)
 	if !errors.Is(err, sqlreshape.ErrUnsupportedInsert) {
 		t.Fatalf("error = %v, want ErrUnsupportedInsert", err)
 	}
 	assertBigFileBytes(t, sourcePath, source)
-	assertBigFileBytes(t, outputPath, existing)
-	temps, globErr := filepath.Glob(filepath.Join(dir, ".novera-bigfile-*.tmp"))
+	if _, err := os.Lstat(outputPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("published invalid SQL: %v", err)
+	}
+	temps, globErr := filepath.Glob(filepath.Join(dir, ".fresh.sql.novera-*"))
 	if globErr != nil {
 		t.Fatal(globErr)
 	}

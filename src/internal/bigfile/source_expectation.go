@@ -20,6 +20,7 @@ const (
 )
 
 var ErrOutputSourceVerificationLimit = errors.New("big-file source exceeds the exact verification limit")
+var errViewerEncodingOverride = errors.New("the selected encoding is for reading only. Restore automatic detection before editing or using Data Tools")
 
 type documentSourceExpectation struct {
 	path         string
@@ -38,6 +39,9 @@ type documentSourceExpectation struct {
 func captureDocumentSourceExpectation(ctx context.Context, doc *document.FileDocument, path string, progress func(int64, int64)) (*documentSourceExpectation, error) {
 	if doc == nil {
 		return nil, errors.New("source document is required")
+	}
+	if doc.Metadata().EncodingOverride != "" {
+		return nil, errViewerEncodingOverride
 	}
 	if ctx == nil {
 		ctx = context.Background()

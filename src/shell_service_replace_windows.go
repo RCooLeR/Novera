@@ -4,8 +4,16 @@ package main
 
 import "golang.org/x/sys/windows"
 
-func replaceExportFile(oldPath, newPath string) error {
-	return windows.Rename(oldPath, newPath)
+func publishNewExport(oldPath, newPath string) error {
+	source, err := windows.UTF16PtrFromString(oldPath)
+	if err != nil {
+		return err
+	}
+	dest, err := windows.UTF16PtrFromString(newPath)
+	if err != nil {
+		return err
+	}
+	return windows.MoveFileEx(source, dest, windows.MOVEFILE_WRITE_THROUGH)
 }
 
 // Windows does not provide the same portable directory-fsync contract as Unix.

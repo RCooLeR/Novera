@@ -57,15 +57,25 @@ function gitStatus(head: string): GitStatus {
     branch: "main",
     head,
     aheadBehind: "",
+    reviewToken: "",
     staged: [],
     unstaged: [],
     message: "",
   } as GitStatus;
 }
 
+function stagedStatus(head: string, path = "notes.txt", reviewed = `${head}:${path}`): GitStatus {
+  return {
+    ...gitStatus(head),
+    reviewToken: reviewed,
+    staged: [{ path, oldPath: "", index: "M", worktree: " ", summary: "modified", staged: true }],
+  };
+}
+
 function installWorkspace(workspaceInstanceId = 501, status = gitStatus("initial")) {
   useStore.setState({
     workspaceInstanceId,
+    workspaceTrusted: true,
     workspaceTransitioning: false,
     root: `workspace-${workspaceInstanceId}`,
     wsName: `workspace-${workspaceInstanceId}`,
@@ -80,6 +90,7 @@ afterEach(() => {
   useStore.getState().dismissStatus();
   useStore.setState({
     workspaceInstanceId: 0,
+    workspaceTrusted: false,
     workspaceTransitioning: false,
     root: "",
     wsName: "",
@@ -92,6 +103,32 @@ afterEach(() => {
 });
 
 describe("serialized Git operations", () => {
+  it("skips automatic refreshes and mutations while a workspace is restricted", async () => {
+    installWorkspace();
+    useStore.setState({ workspaceTrusted: false });
+    await useStore.getState().loadGitStatus();
+    await useStore.getState().stageFile("notes.txt");
+    expect(mocks.status).not.toHaveBeenCalled();
+    expect(mocks.stage).not.toHaveBeenCalled();
+    expect(useStore.getState().gitBusy).toBe(false);
+  });
+
+  it("passes the reviewed token into Commit and keeps the draft on a same-path index race", async () => {
+    const reviewed = stagedStatus("initial", "notes.txt", "reviewed-blob");
+    const restaged = stagedStatus("initial", "notes.txt", "different-blob");
+    installWorkspace(501, reviewed);
+    const state = useStore.getState();
+    state.setGitCommitDraft(state.root, "Draft subject");
+    mocks.status.mockResolvedValueOnce(reviewed).mockResolvedValueOnce(restaged);
+    mocks.commit.mockResolvedValueOnce({ committed: false, message: "The branch or staged content changed. Review Source Control before committing." });
+
+    await expect(state.commit("Draft subject", "")).resolves.toBe(false);
+
+    expect(mocks.commit).toHaveBeenCalledExactlyOnceWith("Draft subject", "", "reviewed-blob");
+    expect(useStore.getState().gitStatus?.reviewToken).toBe("different-blob");
+    expect(useStore.getState().gitCommitDrafts[state.root]).toBe("Draft subject");
+  });
+
   it("finishes an older status read before dispatching a newer stage and commits the authoritative post-stage refresh", async () => {
     installWorkspace();
     const oldRead = deferred<GitStatus>();
@@ -119,7 +156,8 @@ describe("serialized Git operations", () => {
   });
 
   it("keeps commit and a store-level stage caller in one busy queue without dropping the later mutation", async () => {
-    installWorkspace();
+    const reviewed = stagedStatus("initial");
+    installWorkspace(501, reviewed);
     const commitBridge = deferred<{
       hash: string;
       shortHash: string;
@@ -131,7 +169,7 @@ describe("serialized Git operations", () => {
     }>();
     const stageBridge = deferred<GitStatus>();
     mocks.commit.mockReturnValueOnce(commitBridge.promise);
-    mocks.status.mockResolvedValueOnce(gitStatus("after-commit")).mockResolvedValueOnce(gitStatus("after-stage"));
+    mocks.status.mockResolvedValueOnce(reviewed).mockResolvedValueOnce(gitStatus("after-commit")).mockResolvedValueOnce(gitStatus("after-stage"));
     mocks.stage.mockReturnValueOnce(stageBridge.promise);
 
     const committing = useStore.getState().commit("subject", "body");
@@ -156,9 +194,31 @@ describe("serialized Git operations", () => {
     await expect(committing).resolves.toBe(true);
     await staging;
 
-    expect(mocks.status).toHaveBeenCalledTimes(2);
+    expect(mocks.status).toHaveBeenCalledTimes(3);
     expect(useStore.getState().gitStatus?.head).toBe("after-stage");
     expect(useStore.getState().gitBusy).toBe(false);
+  });
+
+  it("refreshes the staged list and preserves the draft when reviewed paths changed", async () => {
+    installWorkspace(501, stagedStatus("initial"));
+    const state = useStore.getState();
+    state.setGitCommitDraft(state.root, "Draft subject");
+    const current = stagedStatus("initial", "different.txt");
+    mocks.status.mockResolvedValueOnce(current);
+
+    await expect(state.commit("Draft subject", "")).resolves.toBe(false);
+
+    expect(mocks.commit).not.toHaveBeenCalled();
+    expect(useStore.getState().gitStatus).toBe(current);
+    expect(useStore.getState().gitCommitDrafts[state.root]).toBe("Draft subject");
+  });
+
+  it("surfaces the backend explanation instead of opening an empty diff", async () => {
+    installWorkspace();
+    mocks.diff.mockResolvedValueOnce({ message: "File too large to diff." });
+    await useStore.getState().openDiff("large.log");
+    expect(useStore.getState().status?.message).toBe("File too large to diff.");
+    expect(useStore.getState().tabs).toHaveLength(0);
   });
 
   it("drops an in-flight read and its queued mutation after the workspace identity changes", async () => {

@@ -279,7 +279,7 @@ func (h *boundedToolCallHistory) observe(name, arguments string) int {
 		return 1
 	}
 	signature := toolCallDigest(name, arguments)
-	if count := h.counts[signature]; count > 0 {
+	if count, exists := h.counts[signature]; exists {
 		if count < 2 {
 			count++
 			h.counts[signature] = count
@@ -295,6 +295,13 @@ func (h *boundedToolCallHistory) observe(name, arguments string) int {
 	}
 	h.counts[signature] = 1
 	return 1
+}
+
+func (h *boundedToolCallHistory) allowRetry(name, arguments string) {
+	signature := toolCallDigest(name, arguments)
+	if _, exists := h.counts[signature]; exists {
+		h.counts[signature] = 0
+	}
 }
 
 func toolCallDigest(name, arguments string) [sha256.Size]byte {

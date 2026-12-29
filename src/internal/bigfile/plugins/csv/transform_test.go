@@ -114,13 +114,12 @@ func TestDedupeRaggedRowsNotCollapsed(t *testing.T) {
 		t.Fatalf("dedupe: %v", err)
 	}
 	got := readAll(t, dst)
-	// header + a@x.com + short1 + short2 + first empty-key row (4,) — the second
-	// empty-key row (5,) is a real duplicate key "" so it is dropped.
+	// Missing and empty keys do not establish that two records are duplicates.
 	if !strings.Contains(got, "short1") || !strings.Contains(got, "short2") {
 		t.Fatalf("distinct short rows were collapsed: %q", got)
 	}
-	if sum.RecordsWritten != 5 {
-		t.Fatalf("written = %d, want 5\n%s", sum.RecordsWritten, got)
+	if sum.RecordsWritten != 6 || !strings.Contains(got, "4,\n5,\n") {
+		t.Fatalf("written = %d, want 6\n%s", sum.RecordsWritten, got)
 	}
 }
 

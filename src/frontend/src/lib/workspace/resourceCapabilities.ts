@@ -2,9 +2,11 @@ export type ResourceKind = "file" | "diff" | "db" | "table";
 
 export interface ResourceDescriptor {
   path: string;
+  rel?: string;
   kind: ResourceKind;
   binary: boolean;
   tooLarge: boolean;
+  recovery?: { originalPath: string };
 }
 
 export interface ResourceCapabilities<T extends ResourceDescriptor = ResourceDescriptor> {
@@ -35,7 +37,7 @@ export interface ResourceCommandEligibility {
 }
 
 function isWorkspaceRelativeFilePath(path: string): boolean {
-  if (!path || path.includes("\0")) return false;
+  if (!path || path.includes("\0") || path.includes(":")) return false;
   const normalized = path.replace(/\\/g, "/");
   if (normalized.startsWith("/") || normalized.endsWith("/") || /^[a-zA-Z]:/.test(normalized)) return false;
   const segments = normalized.split("/");
@@ -52,7 +54,11 @@ export function resourceCapabilities<T extends ResourceDescriptor>(
 ): ResourceCapabilities<T> {
   const item = resource ?? null;
   const realFile = item?.kind === "file" && isWorkspaceRelativeFilePath(item.path);
-  const path = realFile ? item.path : null;
+  // The table grid has its own display key. Only its backend file reference
+  // may be used for CSV operations, never for a normal editor save.
+  const tableSource = item?.kind === "table" && !item.binary && item.rel &&
+    isWorkspaceRelativeFilePath(item.rel) && /\.(csv|tsv)$/i.test(item.rel) ? item.rel : null;
+  const path = realFile ? item.path : tableSource;
   const binary = realFile && item.binary;
   const largeFile = realFile && item.tooLarge;
   const dataFile = realFile && !binary;
@@ -62,8 +68,8 @@ export function resourceCapabilities<T extends ResourceDescriptor>(
     kind: item?.kind ?? null,
     path,
     realFile,
-    editable: realFile && !binary && !largeFile,
-    csv: dataFile && /\.(csv|tsv)$/i.test(path ?? ""),
+    editable: realFile && !binary && !largeFile || item?.kind === "file" && Boolean(item.recovery),
+    csv: tableSource !== null || dataFile && /\.(csv|tsv)$/i.test(path ?? ""),
     dump: dataFile && /\.(sql|dump)$/i.test(path ?? ""),
     diff: item?.kind === "diff",
     database: item?.kind === "db",
@@ -86,13 +92,14 @@ export function resourceCommandEligibility(
   toolBusy: boolean,
 ): ResourceCommandEligibility {
   return {
-    save: resource.editable,
+    save: resource.editable && resource.realFile,
     formatDocument: resource.editable,
     inferCsvSchema: resource.csv && !toolBusy,
     csvToSql: resource.csv && !toolBusy,
     analyzeDump: resource.dump && !toolBusy,
     cleanDump: resource.dump && !toolBusy,
-    dataTools: resource.csv || resource.dump,
+    dataTools: resource.csv || resource.dump ||
+      (resource.realFile && !resource.binary && /\.(txt|text)$/i.test(resource.path ?? "")),
     saveArtifact: resource.realFile,
   };
 }

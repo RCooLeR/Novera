@@ -1,8 +1,11 @@
-// Monaco bootstrap: bundle the workers (offline desktop — no CDN), register a
-// Novera dark theme matching our tokens, and point @monaco-editor/react at this
+// Monaco bootstrap: bundle the workers (offline desktop — no CDN), register
+// both Daylight themes, and point @monaco-editor/react at this
 // local instance via loader.config so it never fetches Monaco from the network.
 import * as monaco from "monaco-editor";
 import { loader } from "@monaco-editor/react";
+import { errMessage, Shell } from "../../api/services";
+import { useStore } from "../../state/store";
+import { monacoThemes } from "./monacoThemes";
 
 // Monaco 0.56 exposes worker entry points through package exports. Import the
 // public subpaths so Vite/Rolldown does not depend on the package's disk layout.
@@ -34,33 +37,31 @@ import tsWorker from "monaco-editor/language/typescript/ts.worker.js?worker";
   },
 };
 
-monaco.editor.defineTheme("novera-dark", {
-  base: "vs-dark",
-  inherit: true,
-  rules: [
-    { token: "comment", foreground: "6e7681", fontStyle: "italic" },
-    { token: "keyword", foreground: "ff7b72" },
-    { token: "string", foreground: "a5d6ff" },
-    { token: "number", foreground: "79c0ff" },
-    { token: "type", foreground: "ffa657" },
-    { token: "function", foreground: "d2a8ff" },
-    { token: "variable", foreground: "c9d1d9" },
-  ],
-  colors: {
-    "editor.background": "#0d1117",
-    "editor.foreground": "#c9d1d9",
-    "editorLineNumber.foreground": "#484f58",
-    "editorLineNumber.activeForeground": "#8b949e",
-    "editor.selectionBackground": "#264f78",
-    "editor.lineHighlightBackground": "#161b22",
-    "editorCursor.foreground": "#4c8dff",
-    "editorWidget.background": "#161b22",
-    "editorWidget.border": "#30363d",
-    "editorGutter.background": "#0d1117",
-    "editorIndentGuide.background1": "#1c222b",
-    "scrollbarSlider.background": "#2d334080",
+for (const [theme, data] of Object.entries(monacoThemes)) {
+  monaco.editor.defineTheme(`novera-${theme}`, data);
+}
+
+monaco.editor.registerLinkOpener({
+  async open(resource) {
+    if (resource.scheme === "file" && monaco.editor.getModel(resource)) return false;
+    if (!["http", "https", "mailto"].includes(resource.scheme.toLowerCase())) return true;
+    const target = resource.toString(true);
+    if (resource.authority.includes("@")) return true;
+    try {
+      await Shell.OpenExternal(target);
+    } catch (error) {
+      useStore.getState().setStatus(errMessage(error), "error");
+    }
+    return true;
   },
 });
+
+// This editor opens individual documents without a TypeScript project graph.
+// Keep syntax markers while suppressing semantic errors from unresolved imports.
+for (const defaults of [monaco.typescript.typescriptDefaults, monaco.typescript.javascriptDefaults]) {
+  defaults.setDiagnosticsOptions({ noSemanticValidation: true, noSuggestionDiagnostics: true });
+  defaults.setCompilerOptions({ ...defaults.getCompilerOptions(), jsx: monaco.typescript.JsxEmit.Preserve });
+}
 
 loader.config({ monaco });
 

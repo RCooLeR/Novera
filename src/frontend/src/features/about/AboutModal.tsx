@@ -35,10 +35,10 @@ export default function AboutModal() {
 
   if (!open) return null;
 
-  const openDocumentation = async () => {
+  const openDocumentation = async (page = "#readme") => {
     setError("");
     try {
-      await Shell.OpenExternal(`${REPO_URL}#readme`);
+      await Shell.OpenExternal(`${REPO_URL}${page}`);
     } catch (cause) {
       setError(`Could not open documentation: ${errMessage(cause)}`);
     }
@@ -67,6 +67,10 @@ export default function AboutModal() {
           bridge, with line numbers, in-file search, hex view, follow-tail, syntax highlighting, guarded editing, and
           CSV/SQL tools. Actual limits depend on file structure, operation, storage, memory, and available disk space.
         </p>
+        <p className="about__meta">
+          Review AI suggestions before using them. Your model provider receives prompts, attachments and Agent tool results.
+          Check release notes for updates. This build has no automatic updater.
+        </p>
         <p className="about__meta">{build ? buildIdentityText(build) : "Loading build identity…"}</p>
         {build && (
           <p className="about__meta">
@@ -79,6 +83,8 @@ export default function AboutModal() {
           </div>
         )}
         <div className="modal__actions">
+          <button className="btn" onClick={() => void openDocumentation("/releases")}>Releases</button>
+          <button className="btn" onClick={() => void openDocumentation("/security/advisories/new")}>Report privately</button>
           <button className="btn" onClick={() => void openDocumentation()}>
             Documentation
           </button>

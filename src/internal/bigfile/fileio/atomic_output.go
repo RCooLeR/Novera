@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+
+	"novera/internal/persistfile"
 )
 
 var (
@@ -21,20 +24,38 @@ var (
 type PublicationBoundary func(publish func() error) error
 
 type publicationBoundaryContextKey struct{}
+type intermediatePublicationContextKey struct{}
+
+// WithIntermediatePublication marks a retained part of a multi-file job.
+// Each part still publishes under the same cancellation lock as the final
+// manifest, but only the manifest completes the job.
+func WithIntermediatePublication(ctx context.Context) context.Context {
+	return context.WithValue(ctx, intermediatePublicationContextKey{}, true)
+}
+
+type publicationBoundaries struct {
+	final, part PublicationBoundary
+}
 
 // WithPublicationBoundary installs the first authoritative publication
 // boundary. Nested engines cannot replace an outer owner with a weaker one.
 func WithPublicationBoundary(ctx context.Context, boundary PublicationBoundary) context.Context {
+	return WithPublicationBoundaries(ctx, boundary, boundary)
+}
+
+// WithPublicationBoundaries installs the owner for both final outputs and
+// retained intermediate files. Nested engines cannot replace either boundary.
+func WithPublicationBoundaries(ctx context.Context, final, part PublicationBoundary) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if boundary == nil {
+	if final == nil || part == nil {
 		return ctx
 	}
-	if existing, _ := ctx.Value(publicationBoundaryContextKey{}).(PublicationBoundary); existing != nil {
+	if _, ok := ctx.Value(publicationBoundaryContextKey{}).(publicationBoundaries); ok {
 		return ctx
 	}
-	return context.WithValue(ctx, publicationBoundaryContextKey{}, boundary)
+	return context.WithValue(ctx, publicationBoundaryContextKey{}, publicationBoundaries{final: final, part: part})
 }
 
 func publishWithinBoundary(ctx context.Context, publish func() error) error {
@@ -44,11 +65,14 @@ func publishWithinBoundary(ctx context.Context, publish func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	boundary, _ := ctx.Value(publicationBoundaryContextKey{}).(PublicationBoundary)
-	if boundary == nil {
+	boundaries, ok := ctx.Value(publicationBoundaryContextKey{}).(publicationBoundaries)
+	if !ok {
 		return publish()
 	}
-	return boundary(publish)
+	if part, _ := ctx.Value(intermediatePublicationContextKey{}).(bool); part {
+		return boundaries.part(publish)
+	}
+	return boundaries.final(publish)
 }
 
 // InvalidExactPathError reports an output spelling that filepath.Clean would
@@ -101,9 +125,8 @@ func (e *PublicationError) Unwrap() error { return e.Err }
 var beforeAtomicOutputPublish = func() {}
 
 // AtomicOutput writes to an operation-owned, same-directory temporary file.
-// Commit publishes the complete file with an atomic hard-link operation, which
-// refuses an existing destination. Filesystems that cannot create hard links
-// fail closed and leave no partial file at the final name.
+// Commit publishes the complete file atomically without replacing an existing
+// destination, using a no-replace move or an exclusive hard link.
 //
 // This compact compatibility primitive is path-bound, unlike Quarry's
 // platform-specific handle-relative implementation. It verifies the retained
@@ -206,7 +229,7 @@ func OpenAtomicOutput(finalPath string, sourcePaths []string, mode os.FileMode) 
 	if dir == "" {
 		dir = "."
 	}
-	file, err := os.CreateTemp(dir, "."+base+".novera-*")
+	file, err := persistfile.CreateStage(dir, "."+base+".novera-*")
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +343,7 @@ func (o *AtomicOutput) commitContext(ctx context.Context, validate func(context.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := os.Link(o.tempPath, o.finalPath); err != nil {
+		if err := o.publishExclusive(); err != nil {
 			if errors.Is(err, os.ErrExist) {
 				return fmt.Errorf("%w: %s", ErrExists, o.finalPath)
 			}
@@ -362,7 +385,12 @@ func (o *AtomicOutput) verifyOwnedTemp() error {
 	if o == nil || o.tempPath == "" || o.ownedInfo == nil {
 		return nil
 	}
-	info, err := os.Stat(o.tempPath)
+	// A Windows stage is held exclusively and pending deletion until
+	// publication. publishExclusive verifies its name after disarming it.
+	if runtime.GOOS == "windows" && o.file != nil {
+		return nil
+	}
+	info, err := os.Lstat(o.tempPath)
 	if err != nil {
 		return err
 	}

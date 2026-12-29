@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"novera/internal/bigfile/asciifold"
+	"novera/internal/bigfile/encodingx"
 )
 
 // Match is a search result at a byte offset.
@@ -41,12 +41,15 @@ type ReaderAtSize interface {
 
 // PlainOptions controls chunked plain-text search.
 type PlainOptions struct {
-	ChunkSize       int
-	MaxHits         int
+	ChunkSize int
+	MaxHits   int
+	// OnExtraMatch lets collection report truncation without retaining an extra preview.
+	OnExtraMatch    func()
 	StartOffset     int64
 	Backward        bool
 	CaseInsensitive bool
 	WholeWord       bool
+	PreviewEncoding string
 	// ByteAlignment restricts candidate starts to source-code-unit boundaries.
 	// Use 2 for UTF-16LE/BE and 1 (the default) for UTF-8/single-byte data.
 	ByteAlignment int
@@ -65,12 +68,20 @@ func CollectPlain(ctx context.Context, r ReaderAtSize, pattern []byte, opts Plai
 		return nil, err
 	}
 	var results []Result
+	limit := opts.MaxHits
+	if opts.OnExtraMatch != nil {
+		opts.MaxHits++
+	}
 	find := FindPlain
 	if opts.Backward {
 		find = FindPlainBackward
 	}
 	err := find(ctx, r, pattern, opts, func(m Match) error {
-		preview, start, err := previewAt(r, m.Offset, m.Length, previewBytes)
+		if len(results) == limit {
+			opts.OnExtraMatch()
+			return nil
+		}
+		preview, start, err := previewAt(r, m.Offset, m.Length, previewBytes, opts.PreviewEncoding)
 		if err != nil {
 			return err
 		}
@@ -117,7 +128,6 @@ func FindPlain(ctx context.Context, r ReaderAtSize, pattern []byte, opts PlainOp
 	if startOffset > size {
 		startOffset = size
 	}
-	buf := make([]byte, opts.ChunkSize)
 	keepSize := len(pattern) - 1
 	if opts.WholeWord {
 		// A boundary rune may occupy four UTF-8 bytes. Retain a complete rune
@@ -125,8 +135,8 @@ func FindPlain(ctx context.Context, r ReaderAtSize, pattern []byte, opts PlainOp
 		// boundary merely because DecodeRune sees an incomplete sequence.
 		keepSize = len(pattern) + 2*utf8.UTFMax
 	}
-	carry := make([]byte, 0, keepSize)
-	window := make([]byte, 0, opts.ChunkSize+keepSize)
+	// Retain only the suffix needed by the next read, in the same buffer.
+	window := make([]byte, 0, min(size, int64(opts.ChunkSize+keepSize)))
 	needle := pattern
 	if opts.CaseInsensitive {
 		needle = asciifold.Fold(pattern)
@@ -151,7 +161,10 @@ func FindPlain(ctx context.Context, r ReaderAtSize, pattern []byte, opts PlainOp
 			want = int(remaining)
 		}
 
-		n, err := r.ReadAt(buf[:want], off)
+		windowStart := off - int64(len(window))
+		carry := len(window)
+		window = window[:carry+want]
+		n, err := r.ReadAt(window[carry:], off)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
@@ -162,10 +175,6 @@ func FindPlain(ctx context.Context, r ReaderAtSize, pattern []byte, opts PlainOp
 			break
 		}
 
-		windowStart := off - int64(len(carry))
-		window = window[:0]
-		window = append(window, carry...)
-		window = append(window, buf[:n]...)
 		// Emit matches that either start in the current chunk or start in the
 		// previous carry but finish in the current chunk. Matches that ended at
 		// or before 'off' were already discoverable in the previous iteration.
@@ -208,7 +217,8 @@ func FindPlain(ctx context.Context, r ReaderAtSize, pattern []byte, opts PlainOp
 		if keep > len(window) {
 			keep = len(window)
 		}
-		carry = append(carry[:0], window[len(window)-keep:]...)
+		copy(window, window[len(window)-keep:])
+		window = window[:keep]
 
 		off += int64(n)
 		if opts.Progress != nil {
@@ -397,7 +407,11 @@ func wordBoundaryOK(window []byte, pos int, length int, windowStart int64, size 
 		afterOK = !isWordRuneAt(window[after:])
 	}
 
-	return beforeOK && afterOK
+	// Punctuation already separates the match from an adjacent word.
+	// Keep these edge rules in sync with replace.replaceWordBoundaryOK.
+	match := window[pos:after]
+	return (beforeOK || !isWordRuneAt(match)) &&
+		(afterOK || !isWordRuneBefore(match))
 }
 
 func isWordRuneBefore(data []byte) bool {
@@ -431,7 +445,7 @@ func isWordRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) || r == '_'
 }
 
-func previewAt(r ReaderAtSize, offset int64, length int, radius int) (string, int64, error) {
+func previewAt(r ReaderAtSize, offset int64, length int, radius int, encoding string) (string, int64, error) {
 	if radius < 0 {
 		return "", 0, searchLimit("preview bytes must not be negative")
 	}
@@ -455,16 +469,17 @@ func previewAt(r ReaderAtSize, offset int64, length int, radius int) (string, in
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", start, err
 	}
-	return cleanPreview(buf[:n]), start, nil
+	if encoding == "" {
+		encoding = "UTF-8"
+	}
+	decoded := encodingx.DecodeBytesBestEffort(encoding, buf[:n])
+	return cleanPreview(decoded), start, nil
 }
 
-func cleanPreview(buf []byte) string {
-	if !utf8.Valid(buf) {
-		return fmt.Sprintf("[%d preview bytes]", len(buf))
-	}
+func cleanPreview(buf string) string {
 	var out strings.Builder
 	out.Grow(len(buf))
-	for field := range strings.FieldsSeq(string(buf)) {
+	for field := range strings.FieldsSeq(buf) {
 		if out.Len() > 0 {
 			out.WriteByte(' ')
 		}

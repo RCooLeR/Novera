@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   rename: vi.fn(),
   remove: vi.fn(),
+  prepareDelete: vi.fn(),
   createFile: vi.fn(),
   createDir: vi.fn(),
   listDir: vi.fn(),
@@ -19,6 +20,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("../api/services", () => ({
   Workspace: {
     Rename: mocks.rename,
+    PrepareDelete: mocks.prepareDelete,
     Delete: mocks.remove,
     CreateFile: mocks.createFile,
     CreateDir: mocks.createDir,
@@ -130,6 +132,7 @@ function gitStatus(paths: string[] = []): GitStatus {
     branch: "main",
     head: "abc",
     aheadBehind: "",
+    reviewToken: "",
     staged: paths.map((path) => ({ path, oldPath: "", index: "M", worktree: " ", summary: "modified", staged: true })),
     unstaged: paths.map((path) => ({ path, oldPath: "", index: " ", worktree: "M", summary: "modified", staged: false })),
     message: "",
@@ -139,6 +142,7 @@ function gitStatus(paths: string[] = []): GitStatus {
 function installWorkspace(tabs: Tab[], workspaceInstanceId = 700) {
   useStore.setState({
     workspaceInstanceId,
+    workspaceTrusted: true,
     workspaceTransitioning: false,
     root: `root-${workspaceInstanceId}`,
     wsName: `workspace-${workspaceInstanceId}`,
@@ -177,6 +181,7 @@ function installWorkspace(tabs: Tab[], workspaceInstanceId = 700) {
 beforeEach(() => {
   mocks.rename.mockResolvedValue(undefined);
   mocks.remove.mockResolvedValue(undefined);
+  mocks.prepareDelete.mockResolvedValue("review");
   mocks.createFile.mockResolvedValue(entry("new.txt"));
   mocks.createDir.mockResolvedValue(entry("new", true));
   mocks.listDir.mockResolvedValue([]);
@@ -193,7 +198,52 @@ afterEach(async () => {
   for (const mock of Object.values(mocks)) mock.mockReset();
 });
 
+describe("watch recovery", () => {
+  it("rechecks clean, dirty and table tabs after a partial watch failure", async () => {
+    installWorkspace([fileTab("clean.txt"), fileTab("gone/draft.txt", "draft", "original"), tableTab("data.csv")]);
+    mocks.watch.mockRejectedValueOnce(new Error("partial failure"));
+    mocks.readFile.mockResolvedValueOnce({ revision: "new", content: "updated" }).mockRejectedValueOnce(new Error("missing"));
+
+    expect(await useStore.getState().recoverWatches()).toBe(false);
+
+    expect(useStore.getState().tabs).toMatchObject([
+      { content: "updated", savedContent: "updated", revision: "new" },
+      { content: "draft", savedContent: "original", staleOnDisk: true },
+      { sourceVersion: 1 },
+    ]);
+    expect(useStore.getState().status?.message).toContain("partial failure");
+  });
+});
+
 describe("resource-aware explorer rename reconciliation", () => {
+  it("keeps a failed rename dialog open for correction and closes it on success", async () => {
+    installWorkspace([fileTab("notes.txt")]);
+    mocks.rename.mockRejectedValueOnce(new Error("destination already exists")).mockResolvedValueOnce(undefined);
+    const state = useStore.getState();
+    state.startRename("notes.txt", "notes.txt");
+
+    await state.submitFileOp("existing.txt");
+    expect(useStore.getState()).toMatchObject({
+      pendingFileOp: { type: "rename", targetRel: "notes.txt" },
+      submittingFileOp: null,
+      fileOpError: { message: "destination already exists" },
+    });
+
+    await state.submitFileOp("available.txt");
+    expect(useStore.getState()).toMatchObject({ pendingFileOp: null, submittingFileOp: null, fileOpError: null });
+  });
+
+  it("preserves a leading space and refuses an ambiguous trailing space", async () => {
+    installWorkspace([]);
+    useStore.getState().startRename("notes.txt", "notes.txt");
+    await useStore.getState().submitFileOp("renamed.txt ");
+    expect(mocks.rename).not.toHaveBeenCalled();
+    expect(useStore.getState().status?.message).toContain("space or dot");
+    useStore.getState().startRename("notes.txt", "notes.txt");
+    await useStore.getState().submitFileOp(" notes.txt");
+    expect(mocks.rename).toHaveBeenCalledWith("notes.txt", " notes.txt");
+  });
+
   it("renames a dirty file and both diff identities without losing content, then watches the new path", async () => {
     const dirty = fileTab("src/old.txt", "unsaved edit", "saved base");
     const unstaged = diffTab("src/old.txt", false);
@@ -333,6 +383,33 @@ describe("resource-aware explorer rename reconciliation", () => {
 });
 
 describe("resource-aware explorer delete reconciliation", () => {
+  it("cannot confirm while checking an entry or reopen a cancelled review", async () => {
+    installWorkspace([]);
+    const check = deferred<string>();
+    mocks.prepareDelete.mockReturnValueOnce(check.promise);
+    const pending = useStore.getState().requestDelete("item", "item", false);
+    expect(mocks.prepareDelete).toHaveBeenCalledWith("item", false);
+    await useStore.getState().confirmDelete();
+    expect(mocks.remove).not.toHaveBeenCalled();
+    useStore.getState().cancelDelete();
+    check.resolve("old");
+    await pending;
+    expect(useStore.getState().pendingDelete).toBeNull();
+  });
+
+  it("does not use a late identity check in a replacement workspace", async () => {
+    installWorkspace([], 100);
+    const check = deferred<string>();
+    mocks.prepareDelete.mockReturnValueOnce(check.promise);
+    const pending = useStore.getState().requestDelete("item", "item", true);
+    installWorkspace([], 101);
+    await useStore.getState().requestDelete("item", "item", true);
+    check.resolve("old");
+    await pending;
+    expect(useStore.getState().pendingDelete?.review).toBe("review");
+    expect(mocks.remove).not.toHaveBeenCalled();
+  });
+
   it("removes directory descendants and synthetic diff/table tabs, then drops deleted watcher paths", async () => {
     const keep = fileTab("keep.txt");
     const deletedFile = fileTab("gone/a.txt");
@@ -369,12 +446,12 @@ describe("resource-aware explorer delete reconciliation", () => {
       cleanDump: { rel: "gone/a.txt" },
       dataTools: { rel: "gone/data.csv" },
       toolResult: { kind: "schema", title: "schema", rel: "gone/data.csv", schema: {} as never },
-      pendingDelete: { rel: "gone", name: "gone" },
+      pendingDelete: { review: "review", rel: "gone", name: "gone", isDir: true },
     });
 
     await useStore.getState().confirmDelete();
 
-    expect(mocks.remove).toHaveBeenCalledWith("gone");
+    expect(mocks.remove).toHaveBeenCalledWith("gone", "review");
     expect(useStore.getState().tabs).toEqual([keep]);
     expect(useStore.getState().activePath).toBe("keep.txt");
     expect(useStore.getState().selectedPath).toBe("");
@@ -391,7 +468,7 @@ describe("resource-aware explorer delete reconciliation", () => {
   it("refuses to delete a directory containing an already-dirty editor", async () => {
     const dirty = fileTab("gone/sub/notes.txt", "unsaved", "saved");
     installWorkspace([dirty]);
-    useStore.setState({ pendingDelete: { rel: "gone", name: "gone" } });
+    useStore.setState({ pendingDelete: { review: "review", rel: "gone", name: "gone", isDir: true } });
 
     await useStore.getState().confirmDelete();
 
@@ -409,10 +486,10 @@ describe("resource-aware explorer delete reconciliation", () => {
     const deletion = deferred<void>();
     mocks.remove.mockReturnValue(deletion.promise);
     mocks.listDir.mockResolvedValue([]);
-    useStore.setState({ pendingDelete: { rel: "notes.txt", name: "notes.txt" } });
+    useStore.setState({ pendingDelete: { review: "review", rel: "notes.txt", name: "notes.txt", isDir: false } });
 
     const deleting = useStore.getState().confirmDelete();
-    await vi.waitFor(() => expect(mocks.remove).toHaveBeenCalledWith("notes.txt"));
+    await vi.waitFor(() => expect(mocks.remove).toHaveBeenCalledWith("notes.txt", "review"));
     useStore.getState().updateContent("notes.txt", "typed during delete");
     deletion.resolve();
     await deleting;
@@ -481,10 +558,10 @@ describe("file-operation ordering and generation safety", () => {
     installWorkspace([fileTab("old/a.txt")], 811);
     const deletion = deferred<void>();
     mocks.remove.mockReturnValue(deletion.promise);
-    useStore.setState({ pendingDelete: { rel: "old", name: "old" } });
+    useStore.setState({ pendingDelete: { review: "review", rel: "old", name: "old", isDir: true } });
 
     const deleting = useStore.getState().confirmDelete();
-    await vi.waitFor(() => expect(mocks.remove).toHaveBeenCalledWith("old"));
+    await vi.waitFor(() => expect(mocks.remove).toHaveBeenCalledWith("old", "review"));
     const newTab = fileTab("workspace-b.txt", "B", "B");
     installWorkspace([newTab], 812);
     deletion.resolve();
@@ -587,9 +664,64 @@ describe("file-operation ordering and generation safety", () => {
     expect(useStore.getState().searching).toBe(false);
   });
 
-  it("watches table resources and invalidates their window and derived indexes on change", async () => {
-    const table = tableTab("data/items.csv");
-    installWorkspace([table]);
+  it("stops active scans and ignores late completions without clearing the query", async () => {
+    installWorkspace([fileTab("notes.txt")]);
+    const state = useStore.getState();
+    const calls = [mocks.search, mocks.diagnostics, mocks.listAllFiles].map((mock) => {
+      const pending = deferred<unknown>();
+      const cancel = vi.fn();
+      mock.mockReturnValueOnce(Object.assign(pending.promise, { cancel }));
+      return { pending, cancel };
+    });
+    const requests = [state.runSearch("needle"), state.runDiagnostics()];
+    state.openPalette("files");
+    state.cancelSearch();
+    state.cancelDiagnostics();
+    state.closePalette();
+    for (const { pending, cancel } of calls) {
+      expect(cancel).toHaveBeenCalledOnce();
+      pending.reject(new Error("late cancellation"));
+    }
+    await Promise.all(requests);
+    expect(useStore.getState()).toMatchObject({
+      searching: false, searchQuery: "needle", searchError: null, searchResults: null,
+      loadingDiagnostics: false, diagnosticsError: "Scan stopped.", diagnostics: null,
+      paletteOpen: false, loadingAllFiles: false, allFilesError: null,
+    });
+  });
+
+  it("reruns a query in match-case mode and exposes a failure with no actionable results", async () => {
+    installWorkspace([fileTab("notes.txt")]);
+    mocks.search.mockResolvedValueOnce({
+      matches: [{ path: "notes.txt", line: 1, column: 1, text: "needle" }], fileCount: 1, truncated: false,
+    }).mockRejectedValueOnce(new Error("search unavailable"));
+
+    const state = useStore.getState();
+    await state.runSearch("Needle");
+    state.toggleSearchCase();
+    await vi.waitFor(() => expect(useStore.getState().searching).toBe(false));
+
+    expect(mocks.search.mock.calls).toEqual([["Needle", false], ["Needle", true]]);
+    expect(useStore.getState()).toMatchObject({ searchResults: null, searchError: "search unavailable" });
+    useStore.setState({ searchCaseSensitive: false });
+  });
+
+  it("replaces only the selected delimited table with a large-file viewer", async () => {
+    installWorkspace([]);
+    await useStore.getState().openFile("data/items.csv", "items.csv");
+    await useStore.getState().openFile("book.xlsx", "book.xlsx");
+    useStore.getState().openTableInViewer("data/items.csv");
+    useStore.getState().openTableInViewer("book.xlsx");
+    expect(useStore.getState().tabs.map((tab) => tab.kind)).toEqual(["table", "table"]);
+    useStore.getState().setActive("data/items.csv");
+    useStore.getState().openTableInViewer("data/items.csv");
+    expect(useStore.getState().tabs[0]).toMatchObject({ path: "data/items.csv", kind: "file", tooLarge: true });
+    expect(mocks.readFile).not.toHaveBeenCalled();
+  });
+
+  it("watches a newly opened table and refreshes its view without clearing completed scans", async () => {
+    installWorkspace([]);
+    await useStore.getState().openFile("data/items.csv", "items.csv");
     useStore.setState({
       allFiles: ["data/items.csv"],
       searchResults: {
@@ -604,12 +736,55 @@ describe("file-operation ordering and generation safety", () => {
       },
     });
 
-    useStore.getState().syncWatches();
     await vi.waitFor(() => expect(mocks.watch).toHaveBeenLastCalledWith(["data/items.csv"]));
     await useStore.getState().reloadIfChanged("data/items.csv");
 
     expect(useStore.getState().tabs[0].sourceVersion).toBe(1);
-    expect(useStore.getState()).toMatchObject({ allFiles: [], searchResults: null, diagnostics: null });
+    expect(useStore.getState()).toMatchObject({ allFiles: ["data/items.csv"], searchResults: { fileCount: 1 }, diagnostics: { fileCount: 1 } });
     expect(mocks.readFile).not.toHaveBeenCalled();
+  });
+
+  it("coalesces repeated watcher events and ignores a partial read that finishes after a newer event", async () => {
+    const tab = fileTab("notes.txt", "original", "original");
+    installWorkspace([tab]);
+    type File = { content: string; revision: string; binary: boolean; tooLarge: boolean; encoding: string };
+    const first = deferred<File>();
+    const second = deferred<File>();
+    mocks.readFile.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+
+    const observing = useStore.getState().reloadIfChanged(tab.path);
+    await vi.waitFor(() => expect(mocks.readFile).toHaveBeenCalledTimes(1));
+    const events = [useStore.getState().reloadIfChanged(tab.path), useStore.getState().reloadIfChanged(tab.path)];
+    expect(mocks.readFile).toHaveBeenCalledTimes(1);
+    const flags = { binary: false, tooLarge: false, encoding: "utf-8" };
+    first.resolve({ ...flags, content: "partial", revision: "partial" });
+    await vi.waitFor(() => expect(mocks.readFile).toHaveBeenCalledTimes(2));
+    expect(useStore.getState().tabs[0].content).toBe("original");
+
+    second.resolve({ ...flags, content: "complete", revision: "complete" });
+    await Promise.all([observing, ...events]);
+    expect(mocks.readFile).toHaveBeenCalledTimes(2);
+    expect(useStore.getState().tabs[0]).toMatchObject({ content: "complete", revision: "complete" });
+  });
+
+  it("ignores a watcher read that started before the editor's current save", async () => {
+    const tab = fileTab("notes.txt", "draft", "original");
+    installWorkspace([tab]);
+    const read = deferred<{ content: string; revision: string; binary: boolean; tooLarge: boolean; encoding: string }>();
+    const write = deferred<{ revision: string }>();
+    mocks.readFile.mockReturnValueOnce(read.promise);
+    mocks.writeFile.mockReturnValueOnce(write.promise);
+
+    const observing = useStore.getState().reloadIfChanged(tab.path);
+    await vi.waitFor(() => expect(mocks.readFile).toHaveBeenCalledOnce());
+    const saving = useStore.getState().saveTab(tab.path);
+    await vi.waitFor(() => expect(mocks.writeFile).toHaveBeenCalledOnce());
+    read.resolve({ content: "older disk read", revision: "older", binary: false, tooLarge: false, encoding: "utf-8" });
+    await observing;
+    expect(useStore.getState().tabs[0].staleOnDisk).toBeFalsy();
+
+    write.resolve({ revision: "saved-rev" });
+    await expect(saving).resolves.toMatchObject({ ok: true });
+    expect(useStore.getState().tabs[0]).toMatchObject({ content: "draft", savedContent: "draft", revision: "saved-rev" });
   });
 });

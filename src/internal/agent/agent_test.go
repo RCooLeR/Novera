@@ -29,6 +29,20 @@ func waitRegistered(t *testing.T, s *Service, callID string) {
 	t.Fatalf("gate %q never registered", callID)
 }
 
+func TestEmptyToolResultIsPresentOnWire(t *testing.T) {
+	data, err := json.Marshal(toolResultEvent("run", "call", "read_file", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var event map[string]any
+	if err := json.Unmarshal(data, &event); err != nil {
+		t.Fatal(err)
+	}
+	if event["type"] != "tool_result" || event["result"] != "" {
+		t.Fatalf("missing empty tool result: %s", data)
+	}
+}
+
 func TestWindowMessages(t *testing.T) {
 	asst := func(id string) wireMsg {
 		return wireMsg{Role: "assistant", ToolCalls: []wireToolCall{{ID: id, Type: "function", Function: wireFunc{Name: "read_file", Arguments: "{}"}}}}

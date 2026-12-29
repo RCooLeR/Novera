@@ -18,7 +18,11 @@ func replaceWordBoundaryOK(window []byte, pos int, length int, windowStart int64
 	if after < len(window) {
 		afterOK = !replaceIsWordRuneAt(window[after:])
 	}
-	return beforeOK && afterOK
+	// Punctuation already separates the match from an adjacent word.
+	// Keep these edge rules in sync with search.wordBoundaryOK.
+	match := window[pos:after]
+	return (beforeOK || !replaceIsWordRuneAt(match)) &&
+		(afterOK || !replaceIsWordRuneBefore(match))
 }
 
 func replaceIsWordRuneBefore(data []byte) bool {

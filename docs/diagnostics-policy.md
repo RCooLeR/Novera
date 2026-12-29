@@ -29,6 +29,12 @@ they enter a diagnostic record.
 
 ## Crash and renderer containment
 
+When the desktop host reports a fatal failure it attempts to replace
+`Novera/last-desktop-error.txt` under the user configuration directory.
+This file contains a timestamp and a fixed error category. It omits panic
+text, stack traces, document paths and provider payloads. A forced process
+termination may leave no record.
+
 The production application should provide a top-level renderer error boundary,
 global error/rejected-promise capture, and a startup failure surface that can
 show a sanitized error code and the diagnostic location. Event-schema rejection

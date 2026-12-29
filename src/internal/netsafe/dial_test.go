@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type scriptedResolver struct {
@@ -147,5 +148,32 @@ func TestNewTransportDisablesAmbientProxyResolution(t *testing.T) {
 	}
 	if message := unsafeCredentialTransportMessage; !strings.Contains(message, "https://") {
 		t.Fatal("credential guidance no longer explains the secure transport requirement")
+	}
+}
+
+func TestPolicyRejectsTransitionDestinations(t *testing.T) {
+	for _, host := range []string{"::10.0.0.1", "64:ff9b::a00:1", "64:ff9b:1::1", "2001:0::1", "2002:a00:1::"} {
+		if ValidateEndpoint("https://["+host+"]") == nil {
+			t.Errorf("accepted transition address %s", host)
+		}
+	}
+}
+
+func TestPolicyDialSharesDeadlineAcrossVettedRoutes(t *testing.T) {
+	resolver := &scriptedResolver{answers: [][]netip.Addr{{netip.MustParseAddr("2606:4700:4700::1111"), netip.MustParseAddr("1.1.1.1")}}}
+	var deadlines []time.Time
+	dial := PolicyDialContext(resolver, func(ctx context.Context, _, _ string) (net.Conn, error) {
+		d, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("missing dial deadline")
+		}
+		deadlines = append(deadlines, d)
+		return nil, context.DeadlineExceeded
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	_, err := dial(ctx, "tcp", "provider.example:443")
+	if err == nil || len(deadlines) != 2 || deadlines[1].Sub(deadlines[0]) < time.Second {
+		t.Fatalf("unexpected route deadlines %v, err %v", deadlines, err)
 	}
 }

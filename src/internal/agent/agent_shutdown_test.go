@@ -21,7 +21,7 @@ func TestServiceShutdownWaitsForPendingStartAndPermanentlyClosesAdmission(t *tes
 		entered: entered,
 		release: release,
 	}
-	service := newLifecycleService(agentRoundTripFunc(func(*http.Request) (*http.Response, error) {
+	service := newLifecycleService(t, agentRoundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("provider must not be called")
 	}))
 	service.settings = blocking
@@ -59,7 +59,7 @@ func TestServiceShutdownCancelsAndAwaitsApprovalWait(t *testing.T) {
 	transport := agentRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return agentJSONResponse(req, `{"choices":[{"message":{"tool_calls":[{"id":"provider-call","type":"function","function":{"name":"shutdown_approval_tool","arguments":"{}"}}]}}]}`), nil
 	})
-	service := newLifecycleService(transport)
+	service := newLifecycleService(t, transport)
 	toolRan := false
 	service.toolset[toolName] = tool{
 		description: "shutdown approval test",

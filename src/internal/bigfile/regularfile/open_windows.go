@@ -3,12 +3,20 @@
 package regularfile
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/windows"
 )
+
+// Windows exposes offline or recall-on-access files both with and without
+// reparse tags. Avoid opening a data handle for any known placeholder.
+const recallMask = windows.FILE_ATTRIBUTE_OFFLINE | 0x00040000 | 0x00400000
+
+var errPlaceholder = errors.New("this cloud file is not available locally. Make it available offline before opening it")
 
 func openRegular(path string, noFollow bool, afterPreflight func() error) (*os.File, error) {
 	statPath := os.Stat
@@ -18,6 +26,9 @@ func openRegular(path string, noFollow bool, afterPreflight func() error) (*os.F
 	preflight, err := statPath(path)
 	if err != nil {
 		return nil, err
+	}
+	if data, ok := preflight.Sys().(*syscall.Win32FileAttributeData); ok && data.FileAttributes&recallMask != 0 {
+		return nil, &os.PathError{Op: "open", Path: path, Err: errPlaceholder}
 	}
 	if err := rejectPreflight(path, preflight); err != nil {
 		return nil, err
@@ -73,6 +84,10 @@ func openRegular(path string, noFollow bool, afterPreflight func() error) (*os.F
 		(noFollow && handleInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0) {
 		_ = windows.CloseHandle(handle)
 		return nil, &os.PathError{Op: "open", Path: path, Err: ErrNotRegular}
+	}
+	if handleInfo.FileAttributes&recallMask != 0 {
+		_ = windows.CloseHandle(handle)
+		return nil, &os.PathError{Op: "open", Path: path, Err: errPlaceholder}
 	}
 
 	file := os.NewFile(uintptr(handle), path)

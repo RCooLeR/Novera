@@ -20,6 +20,9 @@ const DISPLAY_STRING_FIELDS = [
   "method",
   "body",
   "content",
+  "from",
+  "to",
+  "patch",
   "oldText",
   "newText",
 ] as const;
@@ -54,11 +57,19 @@ function textArgument(args: ToolArguments, name: string): string | undefined {
 export function toolCardPresentation(toolName: string, rawArgs: string | undefined): ToolCardPresentation {
   const { args, error: argumentError } = parseToolArguments(rawArgs);
   const argument = (name: string) => textArgument(args, name);
-  const query = argument("query");
-  const summary =
-    ["url", "command", "path", "outPath", "connectionId", "table", "sql"]
-      .map(argument)
-      .find((value) => value !== undefined) ?? (query ? `"${query}"` : "");
+  const summary = (() => {
+    switch (toolName) {
+      case "http_request": return argument("url");
+      case "run_command": return argument("command");
+      case "db_query": return argument("connectionId") || argument("sql");
+      case "db_list_tables": return argument("connectionId");
+      case "search_workspace": return argument("query");
+      case "move_file":
+      case "copy_file": return [argument("from"), argument("to")].join(" → ");
+      case "rollback_file_mutation": return argument("id");
+      default: return [argument("path"), argument("outPath")].filter(Boolean).join(" → ");
+    }
+  })() ?? "";
 
   let prompt = "Allow this action?";
   let detail: string | null = null;
@@ -77,6 +88,12 @@ export function toolCardPresentation(toolName: string, rawArgs: string | undefin
     prompt = `Create or overwrite ${argument("path") ?? "this file"}?`;
     const content = argument("content") ?? "";
     detail = `${content.length.toLocaleString()} characters (shown in full below)`;
+  } else if (toolName === "apply_patch") {
+    prompt = "Apply this patch?";
+  } else if (toolName === "delete_file") {
+    prompt = "Delete this file?";
+  } else if (toolName === "append_file") {
+    prompt = "Append this text?";
   } else if (toolName === "apply_edit") {
     prompt = `Apply this edit to ${argument("path") ?? "this file"}?`;
     const oldText = argument("oldText") ?? "";

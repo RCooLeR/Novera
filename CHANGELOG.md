@@ -11,6 +11,9 @@ Versioning once public releases begin.
 
 ### Security
 
+- Updated Go to 1.27.5 and pinned DOMPurify to 3.5.1, including the sanitizer
+  used by Monaco.
+
 - Updated ESLint and TypeScript ESLint, with scoped minimatch 11.0.4 overrides
   for their remaining 10.x dependencies, to bound glob preprocessing expansion
   (CVE-2026-118764).
@@ -62,7 +65,7 @@ Versioning once public releases begin.
   TypeScript stays on the linter-supported line, SQLite keeps its required libc
   version, and the experimental Android host retains NDK 29 pending native
   compiler validation.
-- Linux CI now runs the Go race detector; frontend tests use Vitest's persistent
+- Linux and Windows CI run the Go race detector. Frontend tests use Vitest's persistent
   transform cache and include mounted-component grid/table regressions.
 - Application sources, the Go module, frontend, and native build assets now
   live under `src/`. Root Task entry points and root `bin/` outputs are retained;

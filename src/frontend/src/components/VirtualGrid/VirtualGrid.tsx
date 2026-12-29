@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { sortIndicator, type Sort } from "../../lib/table/grid";
 import { virtualRange } from "../../lib/table/virtualRange";
+import { useDialogFocus } from "../../hooks/useDialogFocus";
 
 // A windowed, sortable result grid: only the rows in (and near) the viewport are
 // in the DOM, with spacer rows preserving scroll height — so a 5000-row result
@@ -16,18 +17,21 @@ const WIDTH_SAMPLE = 1000; // rows scanned for width (kept stable thereafter)
 
 // Rainbow-CSV palette (ported from Quarry): each column gets its own colour so a
 // delimited file's fields are visually separable. Cycled past 8 columns.
-const CSV_PALETTE = ["#e06c75", "#d19a66", "#e5c07b", "#98c379", "#56b6c2", "#61afef", "#c678dd", "#b48ead"];
+const CSV_PALETTE = ["var(--accent)", "var(--amber)", "var(--purple)", "var(--cyan)", "var(--green)", "var(--text-strong)"];
 
 export default function VirtualGrid({
   columns,
   rows,
   nulls,
+  binary,
+  clipped,
   sort,
   onSort,
   onNearEnd,
   loadingMore,
   totalRows,
   windowStart,
+  rowOffset = 0,
   onVisibleRange,
   rainbow,
 }: {
@@ -37,6 +41,8 @@ export default function VirtualGrid({
   // is keyed off identity rather than the literal text "NULL" (which a real value
   // could also be). Omitted for non-DB grids (CSV/XLSX), which have no NULLs.
   nulls?: boolean[][];
+  binary?: boolean[][];
+  clipped?: boolean[][];
   sort: Sort;
   onSort: (col: number) => void;
   // Fired when the rendered window reaches the end of the loaded rows, so the
@@ -50,6 +56,7 @@ export default function VirtualGrid({
   // [start,end) so the parent can fetch the covering window.
   totalRows?: number;
   windowStart?: number;
+  rowOffset?: number; // absolute numbering in explicit page mode
   onVisibleRange?: (start: number, end: number) => void;
   // Colour each column with the rainbow-CSV palette (CSV/TSV grids only).
   rainbow?: boolean;
@@ -61,6 +68,8 @@ export default function VirtualGrid({
   const [viewportH, setViewportH] = useState(480);
   const [rowH, setRowH] = useState(25);
   const [headerH, setHeaderH] = useState(25);
+  const [detail, setDetail] = useState<{ title: string; value: string } | null>(null);
+  const dialog = useDialogFocus(Boolean(detail), () => setDetail(null));
 
   const colWidths = useMemo(() => {
     const chars = columns.map((c) => c.length);
@@ -78,7 +87,7 @@ export default function VirtualGrid({
   const windowed = totalRows != null;
   const ws = windowStart ?? 0;
   const total = windowed ? totalRows : rows.length;
-  const rownumW = Math.max(40, String(total).length * 9 + 16);
+  const rownumW = Math.max(40, String(total + rowOffset).length * 9 + 16);
   const totalW = rownumW + colWidths.reduce((a, b) => a + b, 0);
 
   // Observe container changes independently of React renders (window resizing
@@ -130,7 +139,7 @@ export default function VirtualGrid({
   }, [onVisibleRange, windowed, start, end]);
 
   return (
-    <div className="vgrid" ref={scrollRef} onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
+    <div className="vgrid" ref={scrollRef} tabIndex={0} aria-label="Result rows" onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
       <table className="dbq__table vgrid__table" style={{ width: totalW }}>
         <colgroup>
           <col style={{ width: rownumW }} />
@@ -168,15 +177,22 @@ export default function VirtualGrid({
             const row = li >= 0 && li < rows.length ? rows[li] : null;
             return (
               <tr key={ri} ref={vi === 0 ? rowRef : undefined} style={{ height: rowH }}>
-                <td className="dbq__rownum">{ri + 1}</td>
+                <td className="dbq__rownum">{ri + rowOffset + 1}</td>
                 {row
                   ? row.map((cell, ci) => (
                       <td
                         key={ci}
-                        className={nulls?.[li]?.[ci] ? "dbq__null" : ""}
+                        className={nulls?.[li]?.[ci] ? "dbq__null" : binary?.[li]?.[ci] ? "dbq__binary" : ""}
                         style={rainbow ? { color: CSV_PALETTE[ci % CSV_PALETTE.length] } : undefined}
                       >
-                        {cell}
+                        {binary?.[li]?.[ci] || clipped?.[li]?.[ci] || cell.length > MAX_COL || /[\n\r\t]/.test(cell) ? (
+                          <button className="vgrid__inspect" title={clipped?.[li]?.[ci] ? "View clipped cell" : "View full cell"} onClick={() => setDetail({
+                            title: `Row ${ri + rowOffset + 1} · ${columns[ci]}${binary?.[li]?.[ci] ? " · Binary (hex)" : ""}${clipped?.[li]?.[ci] ? " · Clipped value" : ""}`,
+                            value: cell,
+                          })}>
+                            {binary?.[li]?.[ci] && <span>BIN </span>}{cell.slice(0, MAX_COL)}{(cell.length > MAX_COL || clipped?.[li]?.[ci]) && "…"}
+                          </button>
+                        ) : cell}
                       </td>
                     ))
                   : columns.map((_, ci) => (
@@ -208,6 +224,15 @@ export default function VirtualGrid({
           )}
         </tbody>
       </table>
+      {detail && (
+        <div className="modal-overlay" onMouseDown={() => setDetail(null)}>
+          <div className="modal" ref={dialog} role="dialog" aria-modal="true" aria-label={detail.title} onMouseDown={(e) => e.stopPropagation()}>
+            <div className="modal__title">{detail.title}</div>
+            <pre className="dbq__preview">{detail.value}</pre>
+            <div className="modal__actions"><button className="btn" onClick={() => setDetail(null)}>Close</button></div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

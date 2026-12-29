@@ -5,9 +5,14 @@ OpenAI-compatible chat/completions endpoint and a curated set of backend tools.
 
 ## How Tool Selection Works
 
-The frontend sends the current user request plus a small recent chat context to
-the backend. The context exists only to resolve vague follow-ups such as
-`do it`, `that`, or `write this`.
+The renderer sends the current prompt with the selected task identity. Go
+keeps a separate, bounded Agent transcript for each task in the current
+folder. Ask history, Agent transcripts and other tasks have separate provider
+contexts. The provider window preserves the current user request while
+dropping older assistant and tool groups together. The configured window
+limits the number of groups, and the local transcript has a separate byte
+and message budget. Starting a new task keeps previous tasks available in
+the sidebar until you close or replace the folder or leave the app.
 
 The backend starts with a smaller active tool set, then lets it grow as the task
 needs it:
@@ -31,6 +36,13 @@ expand on demand — approval gating, not tool hiding, is the safety boundary.
 
 ## Approval and Denial
 
+Check the provider and the requested operation before approving a change.
+The approval shows the reviewed workspace and affected resources. Inspect
+the complete request, including all pages. The renderer verifies its digest.
+A decision expires and applies only to the matching call. A changed resource
+can invalidate the review. Expanding a tool outcome shows the bounded reply.
+An empty reply can be a successful result.
+
 Read-only workspace inspection runs automatically. The following actions are
 approval-gated:
 
@@ -45,9 +57,10 @@ automatically. It accepts only explicit headers, rejects URL-embedded
 credentials and unsafe schemes, blocks cross-host redirects, caps request and
 response sizes, and returns text bodies only when they look textual/UTF-8.
 
-If the user denies an approval, the agent stops the run and logs a clear message
-instead of trying a fallback write tool. This prevents loops such as
-`write_file denied, trying append_file`.
+Denying an approval stops the run. Later actions in the same tool batch
+receive skipped results without executing. After a change the Agent may
+repeat a previous inspection or test. A failed command can also change files,
+so it invalidates previous results.
 
 ## Provider Transport and Run Lifecycle
 
@@ -99,6 +112,10 @@ run ID, then applies only a contiguous sequence. Ask-mode stream events use the
 same per-request ordering contract. Canceling while Start or Send is still
 awaiting its ID invalidates the UI attempt; if the backend ID arrives later, it
 is immediately canceled and cannot resurrect the old stream.
+
+The configured provider timeout covers the whole Ask request, including
+streaming. A heartbeat does not start a shorter idle timer. A partial
+response followed by a timeout is reported as incomplete.
 
 ## Visible Output Filtering
 
@@ -155,8 +172,10 @@ next startup removes both `agent-debug.jsonl` and `agent-debug.jsonl.1`, which
 also clears raw-response logs left by older versions.
 
 The always-on Agent action audit is separate from provider diagnostics. It
-stores structured operation metadata and outcome sizes, not command text, SQL,
-search queries, request bodies/headers, tool output, or error text. On startup,
+keeps a short workspace fingerprint, bounded targets such as the source
+and destination of a move, decisions and result sizes. A target can still
+reveal a project or file name. The log omits command text, SQL, search
+queries, request bodies and headers, tool output and error text. On startup,
 older free-form JSONL entries are atomically rewritten to omit their payloads;
 malformed and oversized entries are dropped. The journal compacts to the newest
 4 MiB at startup and whenever its live size would exceed 8 MiB. Its directory

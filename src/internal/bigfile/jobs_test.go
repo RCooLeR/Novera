@@ -46,6 +46,38 @@ func activeBigFileJobID(t *testing.T, service *FileService) string {
 	return manager.active.id
 }
 
+func TestJobSnapshotSurvivesRendererReloadAndOrdersIdleEvents(t *testing.T) {
+	service := NewFileService()
+	installBigFileJobRecorder(service)
+	if got := service.GetJobSnapshot(); got.Sequence != 0 || got.Active != nil {
+		t.Fatalf("unexpected initial snapshot: %+v", got)
+	}
+
+	manager := service.jobs()
+	job, err := manager.begin(jobSpec{Title: "Analyze SQL", Kind: "sql-analysis", FileID: "f1", Total: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.report(job.id, 42, 100, "Reading")
+	got := service.GetJobSnapshot()
+	if got.Sequence != 1 || got.Active["id"] != job.id || got.Active["fileId"] != "f1" ||
+		got.Active["completed"] != int64(42) || got.Active["note"] != "Reading" {
+		t.Fatalf("unexpected recovered job: %+v", got)
+	}
+
+	got.Active["note"] = "modified"
+	if service.GetJobSnapshot().Active["note"] != "Reading" {
+		t.Fatal("snapshot exposed shared state")
+	}
+	if err := service.CancelJob(job.id); err != nil {
+		t.Fatal(err)
+	}
+	manager.finish(job, "cancelled")
+	if got := service.GetJobSnapshot(); got.Sequence != 1 || got.Active != nil {
+		t.Fatalf("idle snapshot lost its sequence: %+v", got)
+	}
+}
+
 func TestWithJobResultCancelUsesExactActiveIDAndClearsOwnership(t *testing.T) {
 	service := NewFileService()
 	started := make(chan struct{})

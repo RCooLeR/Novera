@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"regexp/syntax"
 	"slices"
+	"unicode"
+	"unicode/utf8"
 
+	"novera/internal/bigfile/asciifold"
 	"novera/internal/bigfile/regexutil"
 )
 
@@ -17,8 +21,10 @@ const maxRegexChunkSize = MaxChunkBytes
 
 // RegexOptions controls chunked regex search.
 type RegexOptions struct {
-	ChunkSize       int
-	MaxHits         int
+	ChunkSize int
+	MaxHits   int
+	// OnExtraMatch lets collection report truncation without retaining an extra preview.
+	OnExtraMatch    func()
 	StartOffset     int64
 	Backward        bool
 	CaseInsensitive bool
@@ -47,12 +53,20 @@ func CollectRegexp(ctx context.Context, r ReaderAtSize, pattern []byte, opts Reg
 	}
 
 	var results []Result
+	limit := opts.MaxHits
+	if opts.OnExtraMatch != nil {
+		opts.MaxHits++
+	}
 	find := FindRegexp
 	if opts.Backward {
 		find = FindRegexpBackward
 	}
 	err = find(ctx, r, re, opts, func(m Match) error {
-		preview, start, err := previewAt(r, m.Offset, m.Length, previewBytes)
+		if len(results) == limit {
+			opts.OnExtraMatch()
+			return nil
+		}
+		preview, start, err := previewAt(r, m.Offset, m.Length, previewBytes, "UTF-8")
 		if err != nil {
 			return err
 		}
@@ -79,9 +93,12 @@ func FindRegexp(ctx context.Context, r ReaderAtSize, re *regexp.Regexp, opts Reg
 		return err
 	}
 	opts = normalizeRegexOptions(opts)
-	if err := regexutil.ValidateCompiledBounded(re, opts.MaxMatchWindow); err != nil {
+	width, err := regexutil.CompiledMatchWindow(re, opts.MaxMatchWindow)
+	if err != nil {
 		return err
 	}
+	prefix := foldedRegexpPrefix(re)
+	findIndex := regexpMatcher(ctx, re, width)
 	size := r.Size()
 	if size < 0 {
 		return errors.New("source size must not be negative")
@@ -98,18 +115,12 @@ func FindRegexp(ctx context.Context, r ReaderAtSize, re *regexp.Regexp, opts Reg
 		default:
 		}
 
-		primaryEnd := off + int64(opts.ChunkSize)
-		if primaryEnd > size {
-			primaryEnd = size
-		}
+		primaryEnd := off + min(int64(opts.ChunkSize), size-off)
 		// Boundary assertions are rejected by ValidateCompiledBounded, so no
 		// left context is needed. Restarting in a left overlap can choose a
 		// different non-overlapping match alignment in repetitive input.
 		windowStart := off
-		windowEnd := primaryEnd + int64(opts.MaxMatchWindow)
-		if windowEnd > size {
-			windowEnd = size
-		}
+		windowEnd := primaryEnd + min(int64(width), size-primaryEnd)
 		need := windowEnd - windowStart
 		if int64(cap(window)) < need {
 			window = make([]byte, need)
@@ -130,6 +141,22 @@ func FindRegexp(ctx context.Context, r ReaderAtSize, re *regexp.Regexp, opts Reg
 		if primaryEnd <= off {
 			break
 		}
+		// A continuation byte at the start of the next regexp slice would
+		// appear as an artificial U+FFFD. Keep the whole source rune together,
+		// including when the configured chunk is smaller than that rune.
+		edge := int(primaryEnd - windowStart)
+		if edge < len(window) && !utf8.RuneStart(window[edge]) {
+			start := edge
+			for start > 0 && edge-start < utf8.UTFMax-1 && !utf8.RuneStart(window[start]) {
+				start--
+			}
+			if _, n := utf8.DecodeRune(window[start:]); start+n > edge {
+				if start == 0 {
+					start = n
+				}
+				primaryEnd = windowStart + int64(start)
+			}
+		}
 
 		// Moving cursor instead of FindAllIndex(window, -1): stop as soon as we hit
 		// MaxHits (FindNext uses MaxHits=1) instead of finding every match in the
@@ -139,7 +166,17 @@ func FindRegexp(ctx context.Context, r ReaderAtSize, re *regexp.Regexp, opts Reg
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			loc := re.FindIndex(window[pos:])
+			if len(prefix) > 0 {
+				next := asciifold.IndexFolded(window[pos:], prefix)
+				if next < 0 || pos+next >= int(primaryEnd-windowStart) {
+					break
+				}
+				pos += next
+			}
+			loc := findIndex(window[pos:])
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if loc == nil {
 				break
 			}
@@ -196,9 +233,12 @@ func FindRegexpBackward(ctx context.Context, r ReaderAtSize, re *regexp.Regexp, 
 		return err
 	}
 	opts = normalizeRegexOptions(opts)
-	if err := regexutil.ValidateCompiledBounded(re, opts.MaxMatchWindow); err != nil {
+	width, err := regexutil.CompiledMatchWindow(re, opts.MaxMatchWindow)
+	if err != nil {
 		return err
 	}
+	prefix := foldedRegexpPrefix(re)
+	findIndex := regexpMatcher(ctx, re, width)
 	if opts.MaxHits > maxBackwardRegexHits {
 		return errors.New("maximum hits exceeds the backward-search safety limit")
 	}
@@ -226,14 +266,13 @@ func FindRegexpBackward(ctx context.Context, r ReaderAtSize, re *regexp.Regexp, 
 		if chunkStart < 0 {
 			chunkStart = 0
 		}
+		// Keep the original left overlap: restarting an earlier match at a
+		// different byte can change which non-overlapping starts survive.
 		windowStart := chunkStart - int64(opts.MaxMatchWindow)
 		if windowStart < 0 {
 			windowStart = 0
 		}
-		windowEnd := end + int64(opts.MaxMatchWindow)
-		if windowEnd > endOffset {
-			windowEnd = endOffset
-		}
+		windowEnd := end + min(int64(width), endOffset-end)
 		need := windowEnd - windowStart
 		if int64(cap(window)) < need {
 			window = make([]byte, need)
@@ -257,7 +296,17 @@ func FindRegexpBackward(ctx context.Context, r ReaderAtSize, re *regexp.Regexp, 
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			loc := re.FindIndex(window[pos:])
+			if len(prefix) > 0 {
+				next := asciifold.IndexFolded(window[pos:], prefix)
+				if next < 0 || pos+next >= int(end-windowStart) {
+					break
+				}
+				pos += next
+			}
+			loc := findIndex(window[pos:])
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if loc == nil {
 				break
 			}
@@ -316,6 +365,40 @@ func FindRegexpBackward(ctx context.Context, r ReaderAtSize, re *regexp.Regexp, 
 	}
 
 	return nil
+}
+
+// foldedRegexpPrefix returns a mandatory prefix only while every possible
+// spelling is byte-stable ASCII. Stop before Unicode folds like K/K or S/ſ.
+// Go already accelerates ordinary case-sensitive literal prefixes.
+func foldedRegexpPrefix(re *regexp.Regexp) []byte {
+	if prefix, _ := re.LiteralPrefix(); prefix != "" {
+		return nil
+	}
+	node, err := syntax.Parse(re.String(), syntax.Perl)
+	if err != nil {
+		return nil
+	}
+	for node.Op == syntax.OpCapture || node.Op == syntax.OpConcat {
+		node = node.Sub[0]
+	}
+	if node.Op != syntax.OpLiteral || node.Flags&syntax.FoldCase == 0 {
+		return nil
+	}
+	var prefix []byte
+	for _, r := range node.Rune {
+		fold := unicode.SimpleFold(r)
+		if r >= utf8.RuneSelf || fold >= utf8.RuneSelf || unicode.SimpleFold(fold) != r {
+			break
+		}
+		prefix = append(prefix, asciifold.Lower(byte(r)))
+		if len(prefix) == 32 {
+			break
+		}
+	}
+	if len(prefix) < 2 {
+		return nil
+	}
+	return prefix
 }
 
 func compileRegexp(pattern []byte, caseInsensitive bool) (*regexp.Regexp, error) {

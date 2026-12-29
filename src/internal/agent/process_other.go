@@ -5,11 +5,15 @@ package agent
 import (
 	"errors"
 	"os/exec"
+	"strings"
 	"syscall"
 )
 
-func hideCmd(cmd *exec.Cmd) {
+func newShellCommand(root, command string) (*exec.Cmd, error) {
+	cmd := exec.Command("sh", "-c", command)
+	cmd.Dir = root
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd, nil
 }
 
 type commandTree struct {
@@ -39,4 +43,8 @@ func (tree *commandTree) kill() error {
 // Novera process group.
 func (tree *commandTree) close() error {
 	return tree.kill()
+}
+
+func decodeCommandOutput(data []byte) string {
+	return strings.ToValidUTF8(string(data), "\uFFFD")
 }

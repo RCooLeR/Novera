@@ -10,12 +10,27 @@
 // @ts-ignore: Unused imports
 import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Create } from "@wailsio/runtime";
 
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as $models from "./models.js";
+
 /**
- * Close terminates a session (UI-initiated). No exit event is emitted — the UI
- * already knows it closed the panel.
+ * Close terminates a session (UI-initiated). The UI already knows it closed
+ * the panel and can cancel its outstanding Read.
  */
 export function Close(id: string): $CancellablePromise<void> {
     return $Call.ByID(1125763888, id);
+}
+
+/**
+ * Read waits for a bounded output batch or an exit. The renderer asks for
+ * the next batch only after xterm consumes this one. No output is queued in
+ * Wails events, and a slow renderer applies backpressure all the way to the PTY.
+ */
+export function Read(id: string): $CancellablePromise<$models.Output> {
+    return $Call.ByID(240886368, id).then(($result: any) => {
+        return $$createType0($result);
+    });
 }
 
 /**
@@ -27,7 +42,7 @@ export function Resize(id: string, cols: number, rows: number): $CancellableProm
 
 /**
  * Start launches a shell on a new pseudo-terminal sized to cols×rows and returns
- * the session id. Output arrives via the "term:data" event.
+ * the session id. Read returns output for that session.
  */
 export function Start(cols: number, rows: number): $CancellablePromise<string> {
     return $Call.ByID(1362006304, cols, rows);
@@ -41,3 +56,6 @@ export function Start(cols: number, rows: number): $CancellablePromise<string> {
 export function Write(id: string, data: string): $CancellablePromise<void> {
     return $Call.ByID(4177553243, id, data);
 }
+
+// Private type creation functions
+const $$createType0 = $models.Output.createFrom;

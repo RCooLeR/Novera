@@ -7,8 +7,8 @@ import (
 	"os"
 )
 
-func replaceExportFile(oldPath, newPath string) error {
-	return os.Rename(oldPath, newPath)
+func publishNewExport(oldPath, newPath string) error {
+	return os.Link(oldPath, newPath)
 }
 
 func syncExportDirectory(dir, publishedPath string) error {

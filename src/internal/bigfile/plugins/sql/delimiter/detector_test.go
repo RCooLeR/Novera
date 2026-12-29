@@ -5,6 +5,52 @@ import (
 	"testing"
 )
 
+func FuzzScanMatchesStep(f *testing.F) {
+	f.Add([]byte("x\ry\nz\r\n\tDELIMITER //\n"), byte(4))
+	f.Add([]byte("\xef\xbb\xbfDelimiterX\n \rDELIMITER"), byte(2))
+	f.Fuzz(func(t *testing.T, data []byte, stride byte) {
+		var batch, single Detector
+		for len(data) > 0 {
+			n := min(len(data), int(stride)+1)
+			found := batch.Scan(data[:n])
+			var want bool
+			for _, c := range data[:n] {
+				if single.Step(c) {
+					want = true
+					break
+				}
+			}
+			if found != want || batch != single {
+				t.Fatalf("scan = %t, %+v, step = %t, %+v", found, batch, want, single)
+			}
+			if found {
+				return
+			}
+			data = data[n:]
+		}
+	})
+}
+
+func TestScanPreservesLineAndKeywordStateAcrossChunks(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"\xef\xbb\xbf  DeLiMiTeR //", true},
+		{"INSERT INTO t VALUES ('DELIMITER');\r\n\tDELIMITER", true},
+		{"ignored\r DELIMITER $$", true},
+		{"DELIMITER_name\nprefix delimiter //\nDELIMITE", false},
+	} {
+		for seam := 0; seam <= len(tc.text); seam++ {
+			var d Detector
+			got := d.Scan([]byte(tc.text[:seam])) || d.Scan([]byte(tc.text[seam:])) || d.Finish()
+			if got != tc.want {
+				t.Fatalf("seam %d in %q: detected %t, want %t", seam, tc.text, got, tc.want)
+			}
+		}
+	}
+}
+
 func TestDetectorStreaming(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -94,6 +140,13 @@ func TestDetectorStreaming(t *testing.T) {
 			matched = matched || detector.Finish()
 			if matched != tt.want {
 				t.Fatalf("matched = %v, want %v", matched, tt.want)
+			}
+			data := []byte(tt.input)
+			for seam := 0; seam <= len(data); seam++ {
+				var bulk Detector
+				if got := bulk.Scan(data[:seam]) || bulk.Scan(data[seam:]) || bulk.Finish(); got != tt.want {
+					t.Fatalf("Scan at seam %d = %v, want %v", seam, got, tt.want)
+				}
 			}
 		})
 	}

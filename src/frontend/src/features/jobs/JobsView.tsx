@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, CircleSlash, Loader2, Square, Trash2, XCircle } from "lucide-react";
 import { useStore } from "../../state/store";
 import { Jobs } from "../../api/services";
+import DataToolsJob from "./DataToolsJob";
+import "./jobs.css";
 import { durationAt, visibleJobLog } from "./jobsViewState";
 import type { JobLogState } from "./jobsViewState";
 
@@ -22,6 +24,7 @@ function StatusIcon({ status }: { status: string }) {
 
 export default function JobsView() {
   const jobs = useStore((s) => s.jobs);
+  const dataJob = useStore((s) => s.bigFileJob);
   const loadJobs = useStore((s) => s.loadJobs);
   const cancelJob = useStore((s) => s.cancelJob);
   const clearFinishedJobs = useStore((s) => s.clearFinishedJobs);
@@ -82,6 +85,8 @@ export default function JobsView() {
     return () => window.clearInterval(timer);
   }, [hasRunning]);
 
+  const dataCount = dataJob ? 1 : 0;
+  const runningCount = jobs.filter((job) => job.status === "running").length + dataCount;
   const hasFinished = jobs.some((j) => j.status !== "running");
   const selectedLog = openId ? visibleJobLog(openId, logState) : null;
   const requestCancel = async (jobId: string) => {
@@ -100,22 +105,23 @@ export default function JobsView() {
     <div className="jobs">
       <div className="jobs__bar">
         <span className="jobs__count" role="status" aria-live="polite">
-          {jobs.filter((j) => j.status === "running").length} running · {jobs.length} total
+          {runningCount} running · {jobs.length + dataCount} total
         </span>
         <span style={{ flex: 1 }} />
         <button type="button" className="icon-btn" aria-label="Clear finished jobs" title="Clear finished" disabled={!hasFinished || workspaceTransitioning} onClick={() => void clearFinishedJobs()}>
           <Trash2 size={13} />
         </button>
       </div>
-      {jobs.length === 0 ? (
-        <div className="jobs__empty">No background jobs yet. Agent runs appear here.</div>
+      {jobs.length === 0 && !dataJob ? (
+        <div className="jobs__empty">No background jobs yet. Agent runs and active Data Tools jobs appear here.</div>
       ) : (
         <div className="jobs__list">
+          {dataJob && <DataToolsJob key={dataJob.id} job={dataJob} />}
           {jobs.map((j) => (
             <div key={j.id} className="jobs__item">
               <button
                 type="button"
-                className="jobs__row"
+                className={j.status === "running" ? "jobs__row jobs__row--running" : "jobs__row"}
                 onClick={() => setOpenId((id) => (id === j.id ? null : j.id))}
                 title="Show log"
                 aria-expanded={openId === j.id}

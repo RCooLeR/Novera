@@ -40,18 +40,21 @@ const (
 )
 
 type colAcc struct {
-	counts  map[string]int
-	capped  bool
-	nonNull int
-	null    int
-	kind    schemaKind
-	min     string
-	max     string
-	hasMM   bool
+	counts     map[string]int
+	capped     bool
+	nonNull    int
+	null       int
+	kind       schemaKind
+	min        string
+	max        string
+	hasMM      bool
+	numericMin string
+	numericMax string
+	hasNumbers bool
 }
 
 // ProfileColumns scans a bounded sample and returns per-column stats: null %,
-// distinct estimate, lexicographic min/max, and top values вЂ” plus a ragged-row
+// distinct estimate, typed min/max, and top values plus a ragged-row
 // count for the dump linter.
 func ProfileColumns(ctx context.Context, r io.Reader, opts SchemaOptions) (ProfileReport, error) {
 	if r == nil {
@@ -81,7 +84,7 @@ func ProfileColumns(ctx context.Context, r io.Reader, opts SchemaOptions) (Profi
 
 	reader, err := newBoundedCSVReader(ctx, bytes.NewReader(data), csvReaderConfig{
 		Delimiter: opts.Delimiter, MaxRecordBytes: opts.MaxRecordBytes,
-		FieldsPerRecord: -1, LazyQuotes: false,
+		FieldsPerRecord: -1, LazyQuotes: false, StrictLines: true,
 	})
 	if err != nil {
 		return report, err
@@ -143,6 +146,21 @@ func ProfileColumns(ctx context.Context, r io.Reader, opts SchemaOptions) (Profi
 			}
 			a.nonNull++
 			a.kind = promoteSchemaKind(a.kind, classifySchemaValue(value))
+			if a.kind == schemaInt || a.kind == schemaFloat {
+				if !a.hasNumbers {
+					a.numericMin, a.numericMax, a.hasNumbers = value, value, true
+				} else {
+					n, _ := parseDecimal(value)
+					low, _ := parseDecimal(a.numericMin)
+					high, _ := parseDecimal(a.numericMax)
+					if n.compare(low) < 0 {
+						a.numericMin = value
+					}
+					if n.compare(high) > 0 {
+						a.numericMax = value
+					}
+				}
+			}
 			if !a.hasMM {
 				a.min, a.max, a.hasMM = value, value, true
 			} else {
@@ -170,6 +188,10 @@ func ProfileColumns(ctx context.Context, r io.Reader, opts SchemaOptions) (Profi
 		}
 	}
 
+	if report.RecordsScanned == opts.MaxRows && reader.source.absoluteBytes < int64(len(data)) {
+		report.TruncatedSample = true
+		report.Warnings = append(report.Warnings, fmt.Sprintf("profile limited to %d records", opts.MaxRows))
+	}
 	report.Columns = make([]ColumnProfile, len(accs))
 	for i, a := range accs {
 		name := ""
@@ -188,6 +210,9 @@ func ProfileColumns(ctx context.Context, r io.Reader, opts SchemaOptions) (Profi
 		})
 		if len(top) > 10 {
 			top = top[:10]
+		}
+		if a.kind == schemaInt || a.kind == schemaFloat {
+			a.min, a.max = a.numericMin, a.numericMax
 		}
 		report.Columns[i] = ColumnProfile{
 			Name:           name,

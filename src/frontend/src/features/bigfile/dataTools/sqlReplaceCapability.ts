@@ -1,3 +1,11 @@
+export function sqlReplacementIssue(find: string, replacement: string): string {
+  if (find && !find.trim()) return "Enter a search term with at least one non-space character.";
+  if (replacement.includes("\\") || replacement.includes("\0") || replacement.includes("\x1a")) {
+    return "Replacement text cannot include backslashes, NUL or Control-Z.";
+  }
+  return "";
+}
+
 export interface SQLReplaceSourceMeta {
   binary: boolean;
   encoding: string;

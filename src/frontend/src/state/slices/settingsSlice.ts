@@ -1,8 +1,17 @@
+import { hasConversation } from "./taskSlice";
 import type { StateCreator } from "zustand";
 import { Settings, SecretService, errMessage, type SettingsModel, type EditorSettings } from "../../api/services";
-import { stripUrlCredentials } from "../../lib/security/urlCredentials";
-import type { LLMConfig, AgentConfig, LLMCredentialState, State } from "../storeTypes";
+import type { ThemePreference } from "../../lib/theme";
+import type { AgentConfig, LLMCredentialState, LLMConfig, State } from "../storeTypes";
 import { latestSettingsMutation, claimSettingsMutation, enqueueSettingsMutation } from "../operations";
+import {
+  llmConfigError,
+  mergeLLMConfig,
+  REMOVE_KEY_BEFORE_SWITCH,
+  sameLLMCredentialScope,
+  sameLLMEndpoint,
+  type LLMConfigPatch,
+} from "../llmProviderSettings";
 import {
   loadAuthoritativeSettingsState,
   API_KEY_REF,
@@ -17,11 +26,41 @@ export interface SettingsSlice {
   llmAPIKeyStatus: LLMCredentialState;
   llmAPIKeyStatusMessage: string;
   llmAPIKeyAvailable: boolean;
-  saveLLMConfig: (patch: Partial<LLMConfig>) => Promise<void>;
+  credentialResetAvailable: boolean;
+  resetUnreadableCredentials: () => Promise<string>;
+  llmConfigSaving: boolean;
+  saveLLMConfig: (patch: LLMConfigPatch) => Promise<LLMConfigSaveResult>;
   saveAgentConfig: (patch: Partial<AgentConfig>) => Promise<void>;
+  clearRecentFolders: () => Promise<void>;
   saveEditorConfig: (patch: Partial<EditorSettings>) => Promise<void>;
   setUIFontSize: (n: number) => Promise<void>;
+  savePreference: (patch: { theme: ThemePreference } | { uiFontSize: number } | { disableIndexCache: boolean }) => Promise<void>;
+  retrySettings: () => Promise<void>;
   setApiKey: (value: string) => Promise<boolean>;
+}
+
+type LLMConfigSaveResult = { ok: true } | { ok: false; message: string };
+
+const LLM_CONFIG_BUSY = "Wait for the current assistant request or workspace change to finish before saving AI settings.";
+const CLEAR_CHAT_BEFORE_SWITCH = "Clear the assistant conversation before changing the provider or base URL.";
+
+function llmConfigBusy(state: State): boolean {
+  return state.taskSwitching || state.workspaceTransitioning || state.chatStreaming || state.conversationResetting;
+}
+
+function llmSettingsPatch(state: State, loaded: Awaited<ReturnType<typeof loadAuthoritativeSettingsState>>, mutation: number) {
+  // Other settings controls may have a newer optimistic value. Their writes
+  // were queued behind ours, so publish the committed LLM domain separately.
+  const isLatest = mutation === latestSettingsMutation;
+  return {
+    ...loaded,
+    settings: isLatest || !state.settings ? loaded.settings : { ...state.settings, llm: loaded.settings.llm },
+    ...(isLatest ? { recents: loaded.settings.recentWorkspaces ?? [] } : {}),
+  };
+}
+
+function credentialWouldChange(current: LLMConfig, candidate: LLMConfig, storedKey: boolean): boolean {
+  return storedKey && !sameLLMCredentialScope(current, candidate);
 }
 
 export const createSettingsSlice: StateCreator<State, [], [], SettingsSlice> = (set, get) => ({
@@ -30,61 +69,96 @@ export const createSettingsSlice: StateCreator<State, [], [], SettingsSlice> = (
   llmAPIKeyStatus: "missing",
   llmAPIKeyStatusMessage: "",
   llmAPIKeyAvailable: false,
+  credentialResetAvailable: false,
+  llmConfigSaving: false,
 
-  saveLLMConfig: async (patch: Partial<LLMConfig>) => {
-    const cur = get().settings;
-    if (!cur) return;
-    if (get().settingsError) {
-      get().setStatus(get().settingsError!, "error");
+  retrySettings: async () => {
+    const state = get();
+    if (!state.settingsError || state.llmConfigSaving || llmConfigBusy(state)) return;
+    if (hasConversation(state)) {
+      state.setStatus("Clear the conversation before reloading provider settings.", "error");
       return;
     }
-    const normalizedPatch = { ...patch };
-    if (normalizedPatch.baseURL !== undefined) normalizedPatch.baseURL = stripUrlCredentials(normalizedPatch.baseURL);
-    const next = { ...cur, llm: { ...cur.llm, ...normalizedPatch } };
     const mutation = claimSettingsMutation();
-    set({ settings: next });
+    set({ llmConfigSaving: true });
     try {
       const loaded = await enqueueSettingsMutation(async () => {
-        // Merge this domain patch into the state that actually precedes it in
-        // the backend queue. This preserves recents and other domains changed
-        // while the optimistic renderer update was in flight.
-        const base = await Settings.Load();
-        const candidate = { ...base, llm: { ...base.llm, ...normalizedPatch } };
-        await Settings.Save(candidate);
+        await Settings.RetryLoad();
         return loadAuthoritativeSettingsState();
       });
-      if (mutation === latestSettingsMutation) {
-        set({
-          settings: loaded.settings,
-          settingsError: loaded.settingsError,
-          llmAPIKeyStatus: loaded.llmAPIKeyStatus,
-          llmAPIKeyStatusMessage: loaded.llmAPIKeyStatusMessage,
-          llmAPIKeyAvailable: loaded.llmAPIKeyAvailable,
-          recents: loaded.settings.recentWorkspaces ?? [],
-        });
-        if (loaded.settingsError) get().setStatus(loaded.settingsError, "error");
-      }
-    } catch (e) {
-      if (mutation === latestSettingsMutation) {
-        // Restore the backend-authoritative snapshot on rejection so controls
-        // never keep displaying a value that was not persisted.
+      if (mutation !== latestSettingsMutation) return;
+      get().invalidateModels();
+      set({ ...loaded, recents: loaded.settings.recentWorkspaces ?? [] });
+      applyUIFont(loaded.settings.uiFontSize);
+      if (!loaded.settingsError) get().setStatus("Settings reloaded.", "success");
+    } catch (error) {
+      if (mutation === latestSettingsMutation) set({ settingsError: errMessage(error) });
+    } finally {
+      set({ llmConfigSaving: false });
+    }
+  },
+
+  saveLLMConfig: async (patch) => {
+    const requested = get();
+    const current = requested.settings?.llm;
+    const reportError = (message: string) => {
+      get().setStatus(message, "error");
+      return { ok: false as const, message };
+    };
+    if (requested.settingsError) return reportError(requested.settingsError);
+    if (!current) return reportError("Wait for settings to load before saving AI settings.");
+    if (requested.llmConfigSaving) return reportError("AI settings are being saved.");
+    if (llmConfigBusy(requested)) return reportError(LLM_CONFIG_BUSY);
+
+    const candidate = mergeLLMConfig(current, patch);
+    const validation = llmConfigError(candidate);
+    if (validation) return reportError(validation);
+    const changedEndpoint = !sameLLMEndpoint(current, candidate);
+    if (changedEndpoint && hasConversation(requested)) return reportError(CLEAR_CHAT_BEFORE_SWITCH);
+    if (credentialWouldChange(current, candidate, Boolean(current.apiKeyRef) || requested.llmAPIKeyAvailable)) {
+      return reportError(REMOVE_KEY_BEFORE_SWITCH);
+    }
+
+    const mutation = claimSettingsMutation();
+    set({ llmConfigSaving: true });
+    if (changedEndpoint) get().invalidateModels();
+    try {
+      return await enqueueSettingsMutation(async () => {
         try {
-          const loaded = await enqueueSettingsMutation(loadAuthoritativeSettingsState);
-          if (mutation === latestSettingsMutation) {
-            set({
-              settings: loaded.settings,
-              settingsError: loaded.settingsError,
-              llmAPIKeyStatus: loaded.llmAPIKeyStatus,
-              llmAPIKeyStatusMessage: loaded.llmAPIKeyStatusMessage,
-              llmAPIKeyAvailable: loaded.llmAPIKeyAvailable,
-              recents: loaded.settings.recentWorkspaces ?? [],
-            });
+          const base = await Settings.Load();
+          if (!sameLLMEndpoint(base.llm, current)) {
+            throw new Error("The saved endpoint changed. Review it before saving AI settings.");
           }
-        } catch {
-          if (get().settings === next) set({ settings: cur });
+          const next = mergeLLMConfig(base.llm, patch);
+          const latest = get();
+          if (llmConfigBusy(latest)) return reportError(LLM_CONFIG_BUSY);
+          if (changedEndpoint && hasConversation(latest)) return reportError(CLEAR_CHAT_BEFORE_SWITCH);
+          if (credentialWouldChange(base.llm, next, Boolean(base.llm.apiKeyRef))) {
+            throw new Error(REMOVE_KEY_BEFORE_SWITCH);
+          }
+          await Settings.Save({ ...base, llm: next });
+          const loaded = await loadAuthoritativeSettingsState();
+          set((state) => llmSettingsPatch(state, loaded, mutation));
+          if (loaded.settingsError) return reportError(loaded.settingsError);
+          get().setStatus("AI settings saved", "success");
+          return { ok: true as const };
+        } catch (e) {
+          try {
+            const loaded = await loadAuthoritativeSettingsState();
+            if (!sameLLMEndpoint(current, loaded.settings.llm) || current.apiKeyRef !== loaded.settings.llm.apiKeyRef) {
+              get().invalidateModels();
+            }
+            set((state) => llmSettingsPatch(state, loaded, mutation));
+          } catch {
+            // A failed readback can leave the renderer and backend pointing at
+            // different endpoints. Keep sends blocked until settings reload.
+            set({ settingsError: "The saved AI endpoint could not be verified. Restart Novera to reload settings." });
+          }
+          return reportError(errMessage(e));
         }
-        get().setStatus(errMessage(e), "error");
-      }
+      });
+    } finally {
+      set({ llmConfigSaving: false });
     }
   },
 
@@ -112,11 +186,7 @@ export const createSettingsSlice: StateCreator<State, [], [], SettingsSlice> = (
       });
       if (mutation === latestSettingsMutation) {
         set({
-          settings: loaded.settings,
-          settingsError: loaded.settingsError,
-          llmAPIKeyStatus: loaded.llmAPIKeyStatus,
-          llmAPIKeyStatusMessage: loaded.llmAPIKeyStatusMessage,
-          llmAPIKeyAvailable: loaded.llmAPIKeyAvailable,
+          ...loaded,
           recents: loaded.settings.recentWorkspaces ?? [],
         });
       }
@@ -126,11 +196,7 @@ export const createSettingsSlice: StateCreator<State, [], [], SettingsSlice> = (
           const loaded = await enqueueSettingsMutation(loadAuthoritativeSettingsState);
           if (mutation === latestSettingsMutation) {
             set({
-              settings: loaded.settings,
-              settingsError: loaded.settingsError,
-              llmAPIKeyStatus: loaded.llmAPIKeyStatus,
-              llmAPIKeyStatusMessage: loaded.llmAPIKeyStatusMessage,
-              llmAPIKeyAvailable: loaded.llmAPIKeyAvailable,
+              ...loaded,
               recents: loaded.settings.recentWorkspaces ?? [],
             });
           }
@@ -139,6 +205,23 @@ export const createSettingsSlice: StateCreator<State, [], [], SettingsSlice> = (
         }
         get().setStatus(errMessage(e), "error");
       }
+    }
+  },
+
+  clearRecentFolders: async () => {
+    const state = get();
+    if (state.isOpen || state.workspaceTransitioning || !state.settings || state.settingsError) return;
+    const mutation = claimSettingsMutation();
+    try {
+      await enqueueSettingsMutation(async () => {
+        const current = await Settings.Load();
+        if (get().isOpen || get().workspaceTransitioning || mutation !== latestSettingsMutation) return;
+        const saved = { ...current, lastWorkspace: "", recentWorkspaces: [] };
+        await Settings.Save(saved);
+        if (mutation === latestSettingsMutation) set({ settings: saved, recents: [] });
+      });
+    } catch (error) {
+      get().setStatus(errMessage(error), "error");
     }
   },
 
@@ -166,11 +249,7 @@ export const createSettingsSlice: StateCreator<State, [], [], SettingsSlice> = (
       });
       if (mutation === latestSettingsMutation) {
         set({
-          settings: loaded.settings,
-          settingsError: loaded.settingsError,
-          llmAPIKeyStatus: loaded.llmAPIKeyStatus,
-          llmAPIKeyStatusMessage: loaded.llmAPIKeyStatusMessage,
-          llmAPIKeyAvailable: loaded.llmAPIKeyAvailable,
+          ...loaded,
           recents: loaded.settings.recentWorkspaces ?? [],
         });
       }
@@ -180,11 +259,7 @@ export const createSettingsSlice: StateCreator<State, [], [], SettingsSlice> = (
           const loaded = await enqueueSettingsMutation(loadAuthoritativeSettingsState);
           if (mutation === latestSettingsMutation) {
             set({
-              settings: loaded.settings,
-              settingsError: loaded.settingsError,
-              llmAPIKeyStatus: loaded.llmAPIKeyStatus,
-              llmAPIKeyStatusMessage: loaded.llmAPIKeyStatusMessage,
-              llmAPIKeyAvailable: loaded.llmAPIKeyAvailable,
+              ...loaded,
               recents: loaded.settings.recentWorkspaces ?? [],
             });
           }
@@ -196,31 +271,28 @@ export const createSettingsSlice: StateCreator<State, [], [], SettingsSlice> = (
     }
   },
 
-  setUIFontSize: async (n: number) => {
-    const size = Math.max(10, Math.min(20, Math.round(n)));
+  setUIFontSize: (n) => get().savePreference({ uiFontSize: Math.max(10, Math.min(20, Math.round(n))) }),
+
+  savePreference: async (patch) => {
     const cur = get().settings;
     if (!cur) return;
     if (get().settingsError) {
       get().setStatus(get().settingsError!, "error");
       return;
     }
-    const next = { ...cur, uiFontSize: size };
+    const next = { ...cur, ...patch };
     const mutation = claimSettingsMutation();
     set({ settings: next });
-    applyUIFont(size);
+    if ("uiFontSize" in patch) applyUIFont(patch.uiFontSize);
     try {
       const loaded = await enqueueSettingsMutation(async () => {
         const base = await Settings.Load();
-        await Settings.Save({ ...base, uiFontSize: size });
+        await Settings.Save({ ...base, ...patch });
         return loadAuthoritativeSettingsState();
       });
       if (mutation === latestSettingsMutation) {
         set({
-          settings: loaded.settings,
-          settingsError: loaded.settingsError,
-          llmAPIKeyStatus: loaded.llmAPIKeyStatus,
-          llmAPIKeyStatusMessage: loaded.llmAPIKeyStatusMessage,
-          llmAPIKeyAvailable: loaded.llmAPIKeyAvailable,
+          ...loaded,
           recents: loaded.settings.recentWorkspaces ?? [],
         });
         applyUIFont(loaded.settings.uiFontSize);
@@ -231,11 +303,7 @@ export const createSettingsSlice: StateCreator<State, [], [], SettingsSlice> = (
           const loaded = await enqueueSettingsMutation(loadAuthoritativeSettingsState);
           if (mutation === latestSettingsMutation) {
             set({
-              settings: loaded.settings,
-              settingsError: loaded.settingsError,
-              llmAPIKeyStatus: loaded.llmAPIKeyStatus,
-              llmAPIKeyStatusMessage: loaded.llmAPIKeyStatusMessage,
-              llmAPIKeyAvailable: loaded.llmAPIKeyAvailable,
+              ...loaded,
               recents: loaded.settings.recentWorkspaces ?? [],
             });
             applyUIFont(loaded.settings.uiFontSize);
@@ -251,50 +319,79 @@ export const createSettingsSlice: StateCreator<State, [], [], SettingsSlice> = (
     }
   },
 
+  resetUnreadableCredentials: async () => {
+    const ready = () => {
+      const state = get();
+      return state.credentialResetAvailable && !state.settingsError && !llmConfigBusy(state);
+    };
+    if (get().llmConfigSaving || !ready()) throw new Error("Credential recovery is currently unavailable.");
+    const mutation = claimSettingsMutation();
+    set({ llmConfigSaving: true });
+    get().invalidateModels();
+    try {
+      return await enqueueSettingsMutation(async () => {
+        if (!ready()) throw new Error("Credential recovery is currently unavailable.");
+        const backup = await Settings.ResetUnreadableCredentials();
+        try {
+          const loaded = await loadAuthoritativeSettingsState();
+          set((state) => llmSettingsPatch(state, loaded, mutation));
+          await get().loadDbProfiles();
+        } catch {
+          set({ settingsError: "Credentials were backed up. Restart Novera to reload settings." });
+        }
+        return backup;
+      });
+    } finally {
+      set({ llmConfigSaving: false });
+    }
+  },
+
   setApiKey: async (value: string) => {
-    if (get().settingsError) {
-      get().setStatus(get().settingsError!, "error");
+    const requested = get();
+    const current = requested.settings?.llm;
+    if (requested.settingsError) {
+      get().setStatus(requested.settingsError, "error");
+      return false;
+    }
+    if (!current || requested.llmConfigSaving) return false;
+    if (llmConfigBusy(requested)) {
+      get().setStatus(LLM_CONFIG_BUSY, "error");
       return false;
     }
     const mutation = claimSettingsMutation();
+    set({ llmConfigSaving: true });
+    get().invalidateModels();
     try {
-      const loaded = await enqueueSettingsMutation(async () => {
-        if (value.trim()) await SecretService.SetKey(API_KEY_REF, value);
-        else await SecretService.DeleteKey(API_KEY_REF);
-        return loadAuthoritativeSettingsState();
-      });
-      if (mutation === latestSettingsMutation) {
-        set({
-          settings: loaded.settings,
-          settingsError: loaded.settingsError,
-          llmAPIKeyStatus: loaded.llmAPIKeyStatus,
-          llmAPIKeyStatusMessage: loaded.llmAPIKeyStatusMessage,
-          llmAPIKeyAvailable: loaded.llmAPIKeyAvailable,
-          recents: loaded.settings.recentWorkspaces ?? [],
-        });
-        get().setStatus(value.trim() ? "API key saved" : "Stored API key removed", "success");
-      }
-      return true;
-    } catch (e) {
-      if (mutation === latestSettingsMutation) {
+      return await enqueueSettingsMutation(async () => {
         try {
-          const loaded = await enqueueSettingsMutation(loadAuthoritativeSettingsState);
-          if (mutation === latestSettingsMutation) {
-            set({
-              settings: loaded.settings,
-              settingsError: loaded.settingsError,
-              llmAPIKeyStatus: loaded.llmAPIKeyStatus,
-              llmAPIKeyStatusMessage: loaded.llmAPIKeyStatusMessage,
-              llmAPIKeyAvailable: loaded.llmAPIKeyAvailable,
-              recents: loaded.settings.recentWorkspaces ?? [],
-            });
+          const base = await Settings.Load();
+          if (!sameLLMEndpoint(current, base.llm)) {
+            throw new Error("The saved endpoint changed. Review it before changing its API key.");
           }
-        } catch {
-          // Keep the prior renderer state; the mutation error is still surfaced.
+          if (llmConfigBusy(get())) throw new Error(LLM_CONFIG_BUSY);
+          if (value.trim()) await SecretService.SetKey(API_KEY_REF, value);
+          else await SecretService.DeleteKey(API_KEY_REF);
+          const loaded = await loadAuthoritativeSettingsState();
+          set((state) => llmSettingsPatch(state, loaded, mutation));
+          if (loaded.settingsError) {
+            get().setStatus(loaded.settingsError, "error");
+            return false;
+          }
+          get().setStatus(value.trim() ? "API key saved" : "Stored API key removed", "success");
+          return true;
+        } catch (e) {
+          try {
+            const loaded = await loadAuthoritativeSettingsState();
+            set((state) => llmSettingsPatch(state, loaded, mutation));
+          } catch {
+            set({ settingsError: "The saved AI endpoint and API key could not be verified. Restart Novera to reload settings." });
+          }
+          get().setStatus(errMessage(e), "error");
+          return false;
         }
-        get().setStatus(errMessage(e), "error");
-      }
-      return false;
+      });
+    } finally {
+      set({ llmConfigSaving: false });
     }
   },
 });

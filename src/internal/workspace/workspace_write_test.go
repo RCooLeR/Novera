@@ -135,6 +135,53 @@ func TestWriteFileEmptyRevisionCreatesStillAbsentFile(t *testing.T) {
 	}
 }
 
+func TestWriteFileEmptyRevisionRejectsLateDestination(t *testing.T) {
+	root := t.TempDir()
+	s := openTransformTestWorkspace(t, root)
+	notifier := &blockingSelfWriteNotifier{entered: make(chan struct{}), release: make(chan struct{})}
+	WireSelfWriteNotifier(s, notifier)
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.WriteFile("draft.txt", "local", "", "utf-8")
+		done <- err
+	}()
+	defer func() {
+		select {
+		case <-notifier.release:
+		default:
+			close(notifier.release)
+		}
+	}()
+	select {
+	case <-notifier.entered:
+	case <-time.After(time.Second):
+		t.Fatal("create did not reach its pre-publication check")
+	}
+	path := filepath.Join(root, "draft.txt")
+	if err := os.WriteFile(path, []byte("late arrival"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	close(notifier.release)
+	if err := <-done; !errors.Is(err, ErrStale) {
+		t.Fatalf("create error = %v, want ErrStale", err)
+	}
+	assertTransformFileContent(t, path, "late arrival")
+}
+
+func TestWriteFileEmptyRevisionRejectsDanglingDestinationAlias(t *testing.T) {
+	root := t.TempDir()
+	s := openTransformTestWorkspace(t, root)
+	if err := os.Symlink("other.txt", filepath.Join(root, "draft.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := s.WriteFile("draft.txt", "local", "", "utf-8"); !errors.Is(err, ErrStale) {
+		t.Fatalf("create error = %v, want ErrStale", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "other.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("alias target was created: %v", err)
+	}
+}
+
 func TestQueuedWriteNeverResolvesAgainstNewWorkspace(t *testing.T) {
 	rootA := t.TempDir()
 	rootB := t.TempDir()

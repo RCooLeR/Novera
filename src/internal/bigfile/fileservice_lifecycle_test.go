@@ -156,6 +156,107 @@ func TestServiceShutdownIsIdempotentBlocksAdmissionAndDrainsLease(t *testing.T) 
 	}
 }
 
+func TestShutdownDeadlineLeavesHeldLeaseForBackgroundDrain(t *testing.T) {
+	service := NewFileService()
+	meta, err := service.OpenFile(writeTempFile(t, "held.txt", []byte("source")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, ok := service.reg.Get(meta.FileID)
+	if !ok {
+		t.Fatal("missing held lease")
+	}
+	defer held.Release()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+	defer cancel()
+	if err := service.shutdownContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown error = %v", err)
+	}
+	if _, err := held.Doc.ReadRange(0, 1); err != nil {
+		t.Fatalf("closed a leased descriptor: %v", err)
+	}
+	held.Release()
+	if err := service.ServiceShutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := held.Doc.ReadRange(0, 1); err == nil {
+		t.Fatal("shutdown left a released descriptor open")
+	}
+}
+
+func TestClosingToolsPreservesViewerAndStagedEdits(t *testing.T) {
+	service := NewFileService()
+	t.Cleanup(func() { _ = service.ServiceShutdown() })
+	path := writeTempFile(t, "dump.sql", []byte("SELECT 1;\n"))
+	viewer, err := service.OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareEditSessionForTest(t, service, viewer.FileID)
+	if _, err := service.StageEdit(viewer.FileID, 7, 1, "2"); err != nil {
+		t.Fatal(err)
+	}
+	tools, err := service.OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.CloseFile(tools.FileID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.GetWindow(viewer.FileID, 0, 0); err != nil {
+		t.Fatalf("viewer lost its source: %v", err)
+	}
+	if window, err := service.GetEditWindow(viewer.FileID, 0, 0); err != nil || window.Text != "SELECT 2;\n" {
+		t.Fatalf("staged window after tools close = %q, %v", window.Text, err)
+	}
+	if _, err := service.StageEdit(viewer.FileID, 7, 1, "3"); err != nil {
+		t.Fatalf("viewer lost its edit reservation: %v", err)
+	}
+	if _, err := service.DiscardEdits(viewer.FileID); err != nil {
+		t.Fatalf("confirmed discard failed: %v", err)
+	}
+	if err := service.CloseFile(viewer.FileID); err != nil {
+		t.Fatal(err)
+	}
+	if paths := service.reg.Paths(); len(paths) != 0 {
+		t.Fatalf("final close retained %v", paths)
+	}
+}
+
+func TestSharedOpenRefreshAndRemountBalanceOwners(t *testing.T) {
+	service := NewFileService()
+	t.Cleanup(func() { _ = service.ServiceShutdown() })
+	path := writeTempFile(t, "shared.sql", []byte("SELECT 1;\n"))
+	open := func() FileMeta {
+		t.Helper()
+		meta, err := service.OpenFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return meta
+	}
+	stale, viewer, tools := open(), open(), open()
+	// A stale mount can finish opening after its replacement has mounted.
+	if err := service.CloseFile(stale.FileID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RefreshFile(viewer.FileID); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.CloseFile(viewer.FileID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.GetWindow(tools.FileID, 0, 0); err != nil {
+		t.Fatalf("tools lost the refreshed session: %v", err)
+	}
+	if err := service.CloseFile(tools.FileID); err != nil {
+		t.Fatal(err)
+	}
+	if paths := service.reg.Paths(); len(paths) != 0 {
+		t.Fatalf("refresh or remount leaked owners: %v", paths)
+	}
+}
+
 func TestCloseSecondaryOwnerCancelsAndDrainsTwoFileJob(t *testing.T) {
 	service := NewFileService()
 	first, err := service.OpenFile(writeTempFile(t, "two-file-close-a.txt", []byte("alpha\n")))
@@ -594,7 +695,10 @@ func TestSaveCopyDialogApprovalRejectsChangedOrRepreparedSession(t *testing.T) {
 			entered := make(chan struct{})
 			release := make(chan struct{})
 			previous := saveCopySaveDialog
-			saveCopySaveDialog = func() (string, error) {
+			saveCopySaveDialog = func(name string) (string, error) {
+				if name != "dialog-approval-edited.txt" {
+					t.Errorf("save-copy suggestion = %q", name)
+				}
 				close(entered)
 				<-release
 				return output, nil

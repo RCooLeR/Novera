@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	stdcsv "encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 )
 
 type ProjectOptions struct {
+	StrictLines       bool
 	Delimiter         rune
 	Columns           []int
 	AllowShortRecords bool
@@ -78,16 +78,19 @@ func ProjectColumns(ctx context.Context, r io.Reader, w io.Writer, opts ProjectO
 		return ProjectSummary{}, err
 	}
 	counting := &countingReader{r: br}
-	reader, err := newBoundedCSVReader(ctx, counting, csvReaderConfig{
+	reader, err := newBoundedCSVReader(ctx, bufio.NewReaderSize(counting, 128*1024), csvReaderConfig{
 		Delimiter: opts.Delimiter, MaxRecordBytes: opts.MaxRecordBytes,
-		FieldsPerRecord: -1, LazyQuotes: false,
+		FieldsPerRecord: -1, ReuseRecord: true, StrictLines: opts.StrictLines,
 	})
 	if err != nil {
 		return ProjectSummary{}, err
 	}
 
-	writer := stdcsv.NewWriter(w)
-	writer.Comma = opts.Delimiter
+	// Both paths write to the same buffer, in input order.
+	output := bufio.NewWriter(w)
+	writer := NewRecordWriter(output, opts.Delimiter)
+	projected := make([]string, len(opts.Columns))
+	var buffered bufferedProjection
 
 	summary := ProjectSummary{
 		ColumnsWritten: len(opts.Columns),
@@ -99,26 +102,39 @@ func ProjectColumns(ctx context.Context, r io.Reader, w io.Writer, opts ProjectO
 			return summary, err
 		}
 
-		record, err := reader.Read()
-		if errors.Is(err, io.EOF) {
-			break
+		done, err := buffered.writeRecord(reader.source, opts.Columns, output)
+		if done {
+			summary.RecordsRead++
+		} else {
+			record, readErr := reader.Read()
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			if readErr != nil {
+				summary.BytesRead = counting.n
+				return summary, buffered.adjustLineNumbers(readErr)
+			}
+			summary.RecordsRead++
+			if buffered.expected == 0 {
+				buffered.expected = len(record)
+			}
+			if err := projectRecord(record, opts, projected); err != nil {
+				summary.BytesRead = counting.n
+				return summary, fmt.Errorf("record %d: %w", summary.RecordsRead, err)
+			}
+			if err := checkProjectionWidth(len(record), buffered.expected, opts.AllowShortRecords); err != nil {
+				return summary, fmt.Errorf("record %d: %w", summary.RecordsRead, err)
+			}
+			// A run of shrinking records must not pin earlier rows.
+			clear(record)
+			if err := validateCSVOutputRecordSize("projected CSV record", projected, opts.Delimiter); err != nil {
+				summary.BytesRead = counting.n
+				return summary, fmt.Errorf("record %d: %w", summary.RecordsRead, err)
+			}
+			err = writer.Write(projected)
+			clear(projected)
 		}
 		if err != nil {
-			summary.BytesRead = counting.n
-			return summary, err
-		}
-		summary.RecordsRead++
-
-		projected, err := projectRecord(record, opts)
-		if err != nil {
-			summary.BytesRead = counting.n
-			return summary, fmt.Errorf("record %d: %w", summary.RecordsRead, err)
-		}
-		if err := validateCSVOutputRecordSize("projected CSV record", projected, opts.Delimiter); err != nil {
-			summary.BytesRead = counting.n
-			return summary, fmt.Errorf("record %d: %w", summary.RecordsRead, err)
-		}
-		if err := writer.Write(projected); err != nil {
 			summary.BytesRead = counting.n
 			return summary, err
 		}
@@ -139,7 +155,7 @@ func ProjectColumns(ctx context.Context, r io.Reader, w io.Writer, opts ProjectO
 		return summary, err
 	}
 	summary.BytesRead = counting.n
-	return summary, nil
+	return summary, output.Flush()
 }
 
 func ProjectColumnsFile(ctx context.Context, inputPath, outputPath string, opts ProjectOptions) (_ ProjectSummary, retErr error) {
@@ -222,12 +238,13 @@ func PreviewProjectedColumnsContext(ctx context.Context, r io.Reader, opts Proje
 
 	reader, err := newBoundedCSVReader(ctx, bytes.NewReader(data), csvReaderConfig{
 		Delimiter: projectOpts.Delimiter, MaxRecordBytes: projectOpts.MaxRecordBytes,
-		FieldsPerRecord: -1, LazyQuotes: false,
+		FieldsPerRecord: -1, LazyQuotes: false, StrictLines: true,
 	})
 	if err != nil {
 		return report, err
 	}
 
+	expected := 0
 	for len(report.Rows) < maxRows {
 		if err := contextErr(ctx); err != nil {
 			return report, err
@@ -240,8 +257,14 @@ func PreviewProjectedColumnsContext(ctx context.Context, r io.Reader, opts Proje
 			return report, err
 		}
 		report.RecordsRead++
-		projected, err := projectRecord(record, projectOpts)
-		if err != nil {
+		if expected == 0 {
+			expected = len(record)
+		}
+		projected := make([]string, len(projectOpts.Columns))
+		if err := projectRecord(record, projectOpts, projected); err != nil {
+			return report, fmt.Errorf("record %d: %w", report.RecordsRead, err)
+		}
+		if err := checkProjectionWidth(len(record), expected, projectOpts.AllowShortRecords); err != nil {
 			return report, fmt.Errorf("record %d: %w", report.RecordsRead, err)
 		}
 		if err := validateCSVOutputRecordSize("projected CSV preview record", projected, projectOpts.Delimiter); err != nil {
@@ -337,19 +360,25 @@ func normalizeProjectPreviewOptions(opts ProjectPreviewOptions) (ProjectOptions,
 	return projectOpts, maxBytes, maxRows, nil
 }
 
-func projectRecord(record []string, opts ProjectOptions) ([]string, error) {
-	projected := make([]string, len(opts.Columns))
+func checkProjectionWidth(fields, expected int, allowShort bool) error {
+	if fields > expected || (!allowShort && fields < expected) {
+		return fmt.Errorf("found %d fields, expected %d from the first record", fields, expected)
+	}
+	return nil
+}
+
+func projectRecord(record []string, opts ProjectOptions, projected []string) error {
 	for i, column := range opts.Columns {
 		if column >= len(record) {
 			if !opts.AllowShortRecords {
-				return nil, fmt.Errorf("column %d is missing from %d-field record", column, len(record))
+				return fmt.Errorf("column %d is missing from %d-field record", column, len(record))
 			}
 			projected[i] = opts.MissingValue
 			continue
 		}
 		projected[i] = record[column]
 	}
-	return projected, nil
+	return nil
 }
 
 func validProjectDelimiter(delimiter rune) bool {
@@ -370,8 +399,7 @@ func sameFilePath(a, b string) (bool, error) {
 
 func csvRecordLineWithDelimiter(fields []string, delimiter rune) string {
 	var b strings.Builder
-	writer := stdcsv.NewWriter(&b)
-	writer.Comma = delimiter
+	writer := NewRecordWriter(&b, delimiter)
 	_ = writer.Write(fields)
 	writer.Flush()
 	return strings.TrimRight(b.String(), "\r\n")

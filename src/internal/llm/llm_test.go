@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"novera/internal/providerhttp"
 	"novera/internal/settings"
@@ -180,6 +181,34 @@ func TestConsumeChatStreamPreservesSSEDeltaBehavior(t *testing.T) {
 	}
 }
 
+func TestStreamToleratesHeartbeatsAndUsageWithoutLosingText(t *testing.T) {
+	var state streamParseState
+	var text strings.Builder
+	for _, frame := range []string{
+		"", " ", `{"choices":[]}`, `{"choices":[{"delta":{"role":"assistant"},"finish_reason":""}]}`,
+		`{"choices":[{"delta":{"content":"hello"},"finish_reason":""}]}`,
+		`{"choices":[{"delta":{"content":" there"},"finish_reason":"stop"}]}`,
+		`{"choices":[{"delta":{}}],"usage":{"completion_tokens":2}}`,
+	} {
+		done, err := state.consume(frame, func(delta string) { text.WriteString(delta) })
+		if err != nil || done {
+			t.Fatalf("frame %q: done=%v err=%v", frame, done, err)
+		}
+	}
+	if !state.completed || text.String() != "hello there" {
+		t.Fatalf("completed=%v, text=%q", state.completed, text.String())
+	}
+}
+
+func TestStreamTimeoutDescribesPartialResponse(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		got := requestTimeoutMessage(90*time.Second, partial)
+		if !strings.Contains(got, "1m30s") || strings.Contains(got, "incomplete") != partial {
+			t.Fatalf("partial=%v, message=%q", partial, got)
+		}
+	}
+}
+
 func TestConsumeChatStreamRejectsMalformedOrTruncatedProtocol(t *testing.T) {
 	tests := []struct {
 		name string
@@ -188,13 +217,13 @@ func TestConsumeChatStreamRejectsMalformedOrTruncatedProtocol(t *testing.T) {
 	}{
 		{name: "malformed JSON", body: "data: malformed\n\n", want: "malformed streaming JSON"},
 		{name: "missing choices", body: "data: {\"id\":\"chunk\"}\n\n", want: "without choices"},
-		{name: "empty choices", body: "data: {\"choices\":[]}\n\n", want: "without choices"},
+
 		{name: "invalid usage shape", body: "data: {\"choices\":[],\"usage\":[]}\n\n", want: "without choices"},
 		{name: "invalid prompt annotation shape", body: "data: {\"choices\":[],\"prompt_filter_results\":{}}\n\n", want: "without choices"},
 		{name: "null choice", body: "data: {\"choices\":[null]}\n\ndata: [DONE]\n\n", want: "null streaming choice"},
 		{name: "empty choice", body: "data: {\"choices\":[{}]}\n\ndata: [DONE]\n\n", want: "without a delta"},
 		{name: "null delta", body: "data: {\"choices\":[{\"delta\":null}]}\n\ndata: [DONE]\n\n", want: "without a delta"},
-		{name: "empty finish reason", body: "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\"}]}\n\n", want: "empty streaming finish reason"},
+
 		{name: "multiple choices", body: "data: {\"choices\":[{\"delta\":{}},{\"delta\":{}}]}\n\n", want: "unexpected number"},
 		{name: "truncated stream", body: "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n", want: "before a completion marker"},
 		{name: "unterminated done event", body: "data: [DONE]\n", want: "before a completion marker"},
@@ -289,5 +318,15 @@ func TestConsumeChatStreamAcceptsTerminalChoiceWithoutDone(t *testing.T) {
 	}
 	if got := strings.Join(deltas, ""); got != "ok" {
 		t.Fatalf("deltas = %q, want ok", got)
+	}
+}
+
+func TestAttachedContextStaysInFinalUserTurn(t *testing.T) {
+	req := SendRequest{Context: "  untrusted text\n", Messages: []Message{
+		{Role: "user", Content: "earlier"}, {Role: "assistant", Content: "reply"}, {Role: "user", Content: "question"},
+	}}
+	msg := buildMessages(req)
+	if len(msg) != 4 || msg[0].Role != "system" || strings.Contains(msg[0].Content, req.Context) || msg[1].Content != "earlier" || msg[3].Role != "user" || msg[3].Content != workspaceContextPrefix+req.Context+workspaceContextEnd+"question" {
+		t.Fatal("attachment escaped user request boundary")
 	}
 }

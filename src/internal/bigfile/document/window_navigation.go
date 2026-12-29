@@ -72,13 +72,18 @@ func (d *FileDocument) AlignTextOffsetBackward(offset int64) (int64, error) {
 		if start < 0 {
 			start = 0
 		}
-		data, err := d.ReadRangeWithLimit(start, offset+1, 4)
+		data, err := d.ReadRangeWithLimit(start, offset+minDocument64(4, d.size-offset), 7)
 		if err != nil {
 			return 0, err
 		}
 		i := int(offset - start)
 		for i > 0 && i < len(data) && !utf8.RuneStart(data[i]) {
 			i--
+		}
+		// Stray continuation bytes each render as one replacement rune.
+		// Move back only when a valid multi-byte rune spans this offset.
+		if _, width := utf8.DecodeRune(data[i:]); i+width <= int(offset-start) {
+			return offset, nil
 		}
 		return start + int64(i), nil
 	default:
@@ -168,6 +173,33 @@ func (d *FileDocument) StartsInsideLine(offset int64) (bool, error) {
 	return d.offsetStartsInsideLine(offset)
 }
 
+// AlignViewportBreak keeps a CRLF pair in one page without exceeding the
+// caller's raw byte budget. Offset must already be character-aligned.
+func (d *FileDocument) AlignViewportBreak(offset int64, forward bool) (int64, error) {
+	width := int64(1)
+	if d.meta.Encoding == "UTF-16LE" || d.meta.Encoding == "UTF-16BE" {
+		width = 2
+	}
+	if offset < width || offset > d.size-width {
+		return offset, nil
+	}
+	data, err := d.ReadRangeWithLimit(offset-width, offset+width, 4)
+	if err != nil {
+		return 0, err
+	}
+	crlf := data[0] == '\r' && data[1] == '\n'
+	if width == 2 {
+		crlf = decodeUTF16Unit(data[:2], d.meta.Encoding) == '\r' && decodeUTF16Unit(data[2:], d.meta.Encoding) == '\n'
+	}
+	if !crlf {
+		return offset, nil
+	}
+	if forward {
+		return offset + width, nil
+	}
+	return offset - width, nil
+}
+
 // PreviousWindowStart returns a bounded start for a page ending exclusively at
 // currentStart. Memory is bounded by maxLines and source I/O by maxBytes.
 func (d *FileDocument) PreviousWindowStart(currentStart int64, maxBytes int64, maxLines int) (int64, error) {
@@ -190,6 +222,10 @@ func (d *FileDocument) PreviousWindowStart(currentStart int64, maxBytes int64, m
 	}
 	var err error
 	rangeStart, err = d.AlignTextOffsetForward(rangeStart)
+	if err != nil {
+		return 0, err
+	}
+	rangeStart, err = d.AlignViewportBreak(rangeStart, true)
 	if err != nil {
 		return 0, err
 	}

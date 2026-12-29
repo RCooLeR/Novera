@@ -68,6 +68,25 @@ func TestResolveLineDistinguishesOffsetZeroAndMissing(t *testing.T) {
 	}
 }
 
+func TestBuildLineIndexRejectsReplacedGeneration(t *testing.T) {
+	s := NewFileService()
+	t.Cleanup(func() { _ = s.ServiceShutdown() })
+	m, err := s.OpenFile(writeTempFile(t, "index.txt", []byte("one\ntwo\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.RefreshFile(m.FileID)
+	if err != nil || next.Generation == m.Generation {
+		t.Fatalf("refresh = %+v, %v", next, err)
+	}
+	if err := s.BuildLineIndex(m.FileID, m.Generation); err == nil {
+		t.Fatal("a replaced generation started a line-index job")
+	}
+	if got := s.GetJobSnapshot(); got.Sequence != 0 {
+		t.Fatalf("unexpected job after stale request: %+v", got)
+	}
+}
+
 func TestResolveLineReturnsBoundedFallbackForHugeLogicalLine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "huge-logical-line.txt")
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
@@ -104,6 +123,10 @@ func TestResolveLineReturnsBoundedFallbackForHugeLogicalLine(t *testing.T) {
 	}
 	if resolved.Offset != 0 || resolved.ResolvedLine != 1 {
 		t.Fatalf("fallback = %+v, want actual line 1 at offset zero", resolved)
+	}
+	resumed, err := service.ResolveLine(meta.FileID, 2)
+	if err != nil || !resumed.Exact || resumed.Offset != newlineOffset+1 {
+		t.Fatalf("second bounded request = %+v, %v, want exact line 2", resumed, err)
 	}
 }
 

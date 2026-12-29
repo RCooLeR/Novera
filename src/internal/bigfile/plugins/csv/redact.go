@@ -6,13 +6,13 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	stdcsv "encoding/csv"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"novera/internal/bigfile/fileio"
@@ -176,19 +176,45 @@ func maskValue(value string, mode RedactMode, replacement string, pseudonymKey [
 		if !utf8.ValidString(value) {
 			return "", errors.New("cannot email-mask invalid UTF-8")
 		}
-		at := strings.LastIndexByte(value, '@')
-		if at <= 0 {
-			if value == "" {
-				return "", nil
-			}
-			_, size := utf8.DecodeRuneInString(value)
-			return value[:size] + "***", nil
+		if value == "" {
+			return "", nil
 		}
-		_, size := utf8.DecodeRuneInString(value)
-		return value[:size] + "***" + value[at:], nil
+		local, domain, ok := strings.Cut(value, "@")
+		if !ok || !simpleAddress(local, domain) {
+			return "***", nil
+		}
+		_, size := utf8.DecodeRuneInString(local)
+		return local[:size] + "***@" + domain, nil
 	default:
 		return "", fmt.Errorf("invalid redaction mode %q", mode)
 	}
+}
+
+// Only retain a domain for a single, simple address. A pasted address list,
+// display name or trailing free text must never pass through a partial mask.
+func simpleAddress(local, domain string) bool {
+	if len(local) == 0 || len(local) > 64 || len(domain) > 253 || !strings.Contains(domain, ".") {
+		return false
+	}
+	for i, r := range local {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			continue
+		}
+		if i == 0 || !strings.ContainsRune("._+-", r) {
+			return false
+		}
+	}
+	for label := range strings.SplitSeq(domain, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func normalizeRedactOptions(opts RedactOptions) (RedactOptions, error) {
@@ -239,7 +265,7 @@ func RedactColumns(ctx context.Context, r io.Reader, w io.Writer, opts RedactOpt
 	}
 	reader, err := newBoundedCSVReader(ctx, br, csvReaderConfig{
 		Delimiter: opts.Delimiter, MaxRecordBytes: opts.MaxRecordBytes,
-		FieldsPerRecord: 0, LazyQuotes: false,
+		FieldsPerRecord: 0, LazyQuotes: false, StrictLines: true,
 	})
 	if err != nil {
 		return RedactSummary{}, err
@@ -254,8 +280,7 @@ func RedactColumns(ctx context.Context, r io.Reader, w io.Writer, opts RedactOpt
 	if err := validateRedactColumnRange(opts.Columns, len(firstRecord)); err != nil {
 		return RedactSummary{}, err
 	}
-	writer := stdcsv.NewWriter(w)
-	writer.Comma = opts.Delimiter
+	writer := NewRecordWriter(w, opts.Delimiter)
 	summary, err := redactRecords(ctx, reader, writer, firstRecord, opts)
 	if err != nil {
 		return summary, err
@@ -290,7 +315,7 @@ func RedactColumnsFile(ctx context.Context, srcPath, dstPath string, opts Redact
 	}
 	reader, err := newBoundedCSVReader(ctx, br, csvReaderConfig{
 		Delimiter: opts.Delimiter, MaxRecordBytes: opts.MaxRecordBytes,
-		FieldsPerRecord: 0, LazyQuotes: false,
+		FieldsPerRecord: 0, LazyQuotes: false, StrictLines: true,
 	})
 	if err != nil {
 		return RedactSummary{}, err
@@ -315,8 +340,7 @@ func RedactColumnsFile(ctx context.Context, srcPath, dstPath string, opts Redact
 	defer func() { retErr = errors.Join(retErr, out.Cleanup()) }()
 
 	bw := bufio.NewWriter(out)
-	writer := stdcsv.NewWriter(bw)
-	writer.Comma = opts.Delimiter
+	writer := NewRecordWriter(bw, opts.Delimiter)
 
 	summary, err := redactRecords(ctx, reader, writer, firstRecord, opts)
 	if err != nil {
@@ -335,7 +359,7 @@ func RedactColumnsFile(ctx context.Context, srcPath, dstPath string, opts Redact
 	return summary, nil
 }
 
-func redactRecords(ctx context.Context, reader *stdcsv.Reader, writer *stdcsv.Writer, firstRecord []string, opts RedactOptions) (RedactSummary, error) {
+func redactRecords(ctx context.Context, reader *boundedCSVReader, writer *RecordWriter, firstRecord []string, opts RedactOptions) (RedactSummary, error) {
 	summary := RedactSummary{Delimiter: opts.Delimiter}
 	first := true
 	record := firstRecord

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DbQueryRequestOwner } from "./dbQueryRequest";
+import { DbQueryRequestOwner } from "../../state/dbQueryRequest";
 
 describe("DbQueryRequestOwner", () => {
   it("rejects a second query synchronously before React can commit busy state", () => {

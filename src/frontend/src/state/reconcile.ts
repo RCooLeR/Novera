@@ -15,7 +15,7 @@ const remapPath = (path: string, oldRel: string, newRel: string): string => {
 };
 
 export function tabResourcePath(tab: Tab): string | null {
-  if (tab.kind === "file") return tab.path;
+  if (tab.kind === "file") return tab.recovery ? null : tab.path;
   if (tab.kind === "table" || tab.kind === "diff") return tab.rel ?? null;
   return null;
 }
@@ -95,6 +95,7 @@ function remapGitStatus(status: GitStatus | null, oldRel: string, newRel: string
   });
   return {
     ...status,
+    reviewToken: "",
     staged: status.staged.map(remapChange),
     unstaged: status.unstaged.map(remapChange),
   };
@@ -104,7 +105,7 @@ function filterDeletedGitStatus(status: GitStatus | null, rel: string): GitStatu
   if (!status) return null;
   const keep = (change: { path: string; oldPath: string }) =>
     !pathAtOrBelow(change.path, rel) && (!change.oldPath || !pathAtOrBelow(change.oldPath, rel));
-  return { ...status, staged: status.staged.filter(keep), unstaged: status.unstaged.filter(keep) };
+  return { ...status, reviewToken: "", staged: status.staged.filter(keep), unstaged: status.unstaged.filter(keep) };
 }
 
 function remapPendingFileOp(op: PendingFileOp | null, oldRel: string, newRel: string): PendingFileOp | null {
@@ -118,11 +119,11 @@ function remapPendingFileOp(op: PendingFileOp | null, oldRel: string, newRel: st
 }
 
 export function isEditableDirtyTab(tab: Tab): boolean {
-  return tab.kind === "file" && !tab.binary && !tab.tooLarge && tab.content !== tab.savedContent;
+  return tab.kind === "file" && !tab.binary && !tab.tooLarge && (Boolean(tab.recovery) || tab.content !== tab.savedContent);
 }
 
 export function isUnsavedResourceTab(tab: Tab): boolean {
-	return isEditableDirtyTab(tab) || (tab.kind === "file" && !!tab.largeFileDirty);
+  return isEditableDirtyTab(tab) || (tab.kind === "file" && !!tab.largeFileDirty);
 }
 
 export function affectedTabs(state: State, rel: string): Tab[] {
@@ -133,7 +134,6 @@ export function affectedTabs(state: State, rel: string): Tab[] {
 }
 
 export function knownRenameDestination(state: State, oldRel: string, newRel: string): boolean {
-  if (state.allFiles.some((path) => path === newRel && !pathAtOrBelow(path, oldRel))) return true;
   if (
     state.tabs.some((tab) => {
       const path = tabResourcePath(tab);
@@ -172,12 +172,8 @@ export function reconcileRenameState(state: State, oldRel: string, newRel: strin
         })()
       : null,
     pendingFileOp: remapPendingFileOp(state.pendingFileOp, oldRel, newRel),
-    pendingDelete: state.pendingDelete
-      ? (() => {
-          const rel = remapPath(state.pendingDelete.rel, oldRel, newRel);
-          return rel === state.pendingDelete.rel ? state.pendingDelete : { ...state.pendingDelete, rel, name: baseName(rel) };
-        })()
-      : null,
+    // A confirmation belongs to the exact reviewed path. A rename requires a fresh review.
+    pendingDelete: state.pendingDelete && pathAtOrBelow(state.pendingDelete.rel, oldRel) ? null : state.pendingDelete,
     pendingTabClose: state.pendingTabClose ? remapPath(state.pendingTabClose, oldRel, newRel) : null,
     pendingReveal: state.pendingReveal
       ? { ...state.pendingReveal, path: remapPath(state.pendingReveal.path, oldRel, newRel) }
@@ -281,7 +277,7 @@ export function reconcileDeleteState(state: State, rel: string): DeleteReconcili
 }
 
 export function getSaveTarget(state: State, workspaceInstanceId: number, path: string, tabInstanceId: number): Tab | undefined {
-  if (state.workspaceInstanceId !== workspaceInstanceId || state.workspaceTransitioning) return undefined;
+  if (!state.isOpen || state.workspaceInstanceId !== workspaceInstanceId || state.workspaceTransitioning) return undefined;
   return state.tabs.find((tab) => tab.path === path && tab.instanceId === tabInstanceId);
 }
 
@@ -305,7 +301,7 @@ export function reportCancellationFailure(
 }
 
 export function unavailableGitStatus(message: string): GitStatus {
-  return { available: false, branch: "", head: "", aheadBehind: "", staged: [], unstaged: [], message } as GitStatus;
+  return { available: false, branch: "", head: "", aheadBehind: "", staged: [], unstaged: [], message, reviewToken: "" };
 }
 
 export function gitMutationError(label: string, outcome: GitMutationOutcome<unknown>): string {
@@ -314,5 +310,3 @@ export function gitMutationError(label: string, outcome: GitMutationOutcome<unkn
   if (outcome.refreshError) messages.push(`Git status refresh failed: ${errMessage(outcome.refreshError)}`);
   return messages.join(" ");
 }
-
-export const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));

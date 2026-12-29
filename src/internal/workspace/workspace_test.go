@@ -117,6 +117,24 @@ func TestReadFileRangeDecodesLatin1Page(t *testing.T) {
 	}
 }
 
+func TestReadFileRangeShortHeadBoundaries(t *testing.T) {
+	root := t.TempDir()
+	s := New()
+	if _, err := s.Open(root); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, data := range [][]byte{nil, {0xe9}, {0, 0, 2}} {
+		if err := os.WriteFile(filepath.Join(root, "short"), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		page, err := s.ReadFileRange("short", 0, 10)
+		if err != nil || !page.EOF || page.Length != len(data) {
+			t.Fatalf("short page %x: %+v, %v", data, page, err)
+		}
+	}
+}
+
 func writeFixture(t *testing.T, root, rel string) {
 	t.Helper()
 	abs := filepath.Join(root, filepath.FromSlash(rel))
@@ -143,7 +161,7 @@ func TestWalksSkipNoiseDirs(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 
-	files, err := s.ListAllFiles()
+	files, err := s.ListAllFiles(t.Context())
 	if err != nil {
 		t.Fatalf("ListAllFiles: %v", err)
 	}
@@ -160,7 +178,7 @@ func TestWalksSkipNoiseDirs(t *testing.T) {
 		}
 	}
 
-	diag, err := s.Diagnostics()
+	diag, err := s.Diagnostics(t.Context())
 	if err != nil {
 		t.Fatalf("Diagnostics: %v", err)
 	}
@@ -170,7 +188,7 @@ func TestWalksSkipNoiseDirs(t *testing.T) {
 		}
 	}
 
-	res, err := s.Search("package", false)
+	res, err := s.Search(t.Context(), "package", false)
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
@@ -205,5 +223,33 @@ func TestListDirShowsEverything(t *testing.T) {
 		if !seen[want] {
 			t.Errorf("UI tree should show %q; saw %v", want, seen)
 		}
+	}
+}
+
+func TestPageAlignmentRejectsInvalidContinuationRuns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "malformed.txt")
+	if err := os.WriteFile(path, []byte("a"+strings.Repeat("\x80", 128)+"z"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for _, bounds := range [][2]int64{{0, 1}, {100, 130}} {
+		if _, _, err := alignUTF8Page(f, bounds[0], bounds[1], 130, false); err == nil {
+			t.Fatal("invalid UTF-8 run treated as a single character")
+		}
+	}
+}
+
+func TestRangeReadRefusesDirectory(t *testing.T) {
+	root := t.TempDir()
+	s := New()
+	if _, err := s.Open(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReadFileRange(".", 0, 40); err == nil {
+		t.Fatal("read directory as a regular file")
 	}
 }

@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { Wand2, X } from "lucide-react";
+import { X } from "lucide-react";
 import { useStore } from "../../state/store";
 import { useDialogFocus } from "../../hooks/useDialogFocus";
+import DumpOutputForm from "./DumpOutputForm";
+import { dumpOutputPath } from "./dumpOutput";
 
 // Form for the "Clean SQL dump" tool: pick cleanup presets + an output path.
 export default function CleanDumpModal() {
   const target = useStore((s) => s.cleanDump);
-  const busy = useStore((s) => s.toolBusy);
   const cancel = useStore((s) => s.cancelCleanDump);
-  const apply = useStore((s) => s.applyCleanDump);
+  const writeDumpOutput = useStore((s) => s.writeDumpOutput);
 
   const [removeDefiner, setRemoveDefiner] = useState(true);
   const [dropAutoIncrement, setDropAutoIncrement] = useState(false);
@@ -17,15 +18,11 @@ export default function CleanDumpModal() {
   const [collation, setCollation] = useState("");
   const [fromDatabase, setFromDatabase] = useState("");
   const [toDatabase, setToDatabase] = useState("");
-  const [out, setOut] = useState("");
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useDialogFocus(!!target, cancel, closeRef);
 
   useEffect(() => {
     if (!target) return;
-    const base = (target.rel.split("/").pop() ?? target.rel).replace(/\.[^.]+$/, "");
-    const dir = target.rel.includes("/") ? target.rel.slice(0, target.rel.lastIndexOf("/")) : "";
-    setOut(dir ? `${dir}/${base}-clean.sql` : `${base}-clean.sql`);
     setRemoveDefiner(true);
     setDropAutoIncrement(false);
     setEngine("");
@@ -36,17 +33,6 @@ export default function CleanDumpModal() {
   }, [target, cancel]);
 
   if (!target) return null;
-
-  const run = () =>
-    void apply(target.rel, out.trim(), {
-      removeDefiner,
-      dropAutoIncrement,
-      engine: engine.trim(),
-      charset: charset.trim(),
-      collation: collation.trim(),
-      fromDatabase: fromDatabase.trim(),
-      toDatabase: toDatabase.trim(),
-    });
 
   const name = target.rel.split("/").pop() ?? target.rel;
 
@@ -60,6 +46,7 @@ export default function CleanDumpModal() {
           </button>
         </div>
         <div className="toolsmodal__body">
+          <p className="toolsmodal__meta">Reads a plain UTF-8 MySQL dump from disk. Database renaming covers backtick-quoted references. Executable comments and custom delimiters are unsupported. Review changes and privileges before import.</p>
           <div className="cleandump__checks">
             <label>
               <input type="checkbox" checked={removeDefiner} onChange={(e) => setRemoveDefiner(e.target.checked)} /> Remove DEFINER clauses
@@ -90,15 +77,27 @@ export default function CleanDumpModal() {
               <input value={toDatabase} spellCheck={false} placeholder="to" onChange={(e) => setToDatabase(e.target.value)} />
             </label>
           </div>
-          <div className="toolsmodal__form">
-            <label style={{ flex: 2 }}>
-              Output file
-              <input value={out} spellCheck={false} onChange={(e) => setOut(e.target.value)} />
-            </label>
-            <button className="btn btn--primary" disabled={busy || !out.trim()} onClick={run}>
-              <Wand2 size={13} /> Clean → file
-            </button>
-          </div>
+          <DumpOutputForm
+            key={target.rel}
+            rel={target.rel}
+            initialOutput={dumpOutputPath(target.rel, "clean")}
+            outputLabel="Output file"
+            submitLabel="Clean dump"
+            write={(outRel) => writeDumpOutput({
+              kind: "clean",
+              rel: target.rel,
+              outRel,
+              transform: {
+                removeDefiner,
+                dropAutoIncrement,
+                engine: engine.trim(),
+                charset: charset.trim(),
+                collation: collation.trim(),
+                fromDatabase: fromDatabase.trim(),
+                toDatabase: toDatabase.trim(),
+              },
+            })}
+          />
         </div>
       </div>
     </div>

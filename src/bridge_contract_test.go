@@ -12,29 +12,30 @@ import (
 	"testing"
 )
 
-// reviewedBridgeMethods is the complete renderer-callable Wails contract. Any
-// addition is security-sensitive: generated bindings make every exported
-// function callable by JavaScript executing in the application webview.
+// reviewedBridgeMethods covers generated Novera services. Wails exposes
+// additional runtime operations (including Browser.OpenURL) independently.
+// Additions here are callable by JavaScript in the application webview.
 var reviewedBridgeMethods = map[string][]string{
 	"frontend/bindings/novera/internal/agent/service.ts": {
 		"AbortWorkspaceTransition", "Approve", "ApproveIntent", "AuditLog",
-		"BeginWorkspaceTransition", "Cancel", "EndWorkspaceTransition",
-		"ResetConversation", "Start",
+		"BeginWorkspaceTransition", "Cancel", "ClearAuditLog", "EndWorkspaceTransition",
+		"ResetConversation", "SelectTask", "Start", "StartTask",
 	},
 	"frontend/bindings/novera/internal/artifacts/service.ts": {
 		"CreateArtifact", "DeleteArtifact", "GetArtifact", "ListArtifacts", "SetArchived",
 	},
 	"frontend/bindings/novera/internal/bigfile/fileservice.ts": {
-		"BeginSearchRequest", "CancelJob", "CancelSearch", "CloseFile", "CsvAddColumnViaDialog", "CsvDedupeViaDialog",
+		"BeginSearchRequest", "BuildLineIndex", "CancelJob", "CancelSearch", "ClearIndexCache", "CloseFile", "CsvAddColumnViaDialog", "CsvDedupeViaDialog",
 		"CsvExportJSONLViaDialog", "CsvExportSQLiteViaDialog", "CsvExportXLSXViaDialog",
 		"CsvFilterViaDialog", "CsvInspect", "CsvMarkdownPreview", "CsvPreview", "CsvProfile",
 		"CsvProjectViaDialog", "CsvRedactViaDialog", "CsvSampleViaDialog", "CsvSchema",
 		"CsvToSQLConfigPreview", "CsvToSQLConfigViaDialog", "CsvToSQLPreview", "CsvToSQLViaDialog",
 		"DiscardEdits", "FileSize", "FileState", "FindNextRequest", "FindPrevRequest",
-		"GetCsvGrid", "GetDiffWindow", "GetEditWindow", "GetHexWindow", "GetMatchWindow",
-		"GetNextWindow", "GetPrevWindow", "GetStagedEdits", "GetStagingState", "GetTailWindow",
+		"GetCsvGrid", "GetDiffWindow", "GetEditWindow", "GetHexWindow", "GetJobSnapshot", "GetMatchWindow",
+		"GetNextWindow", "GetPrevWindow", "GetStagedEditRecovery", "GetStagedEdits", "GetStagingState", "GetTailWindow",
 		"GetWindow", "HarvestMatchesViaDialog", "OpenFile", "OpenViaDialog", "PrepareEditSession",
 		"RefreshFile", "ReleaseCleanEditSession", "ResolveLine", "SaveCopyViaDialog", "SavePatch", "SearchAllRequest",
+		"SetViewerEncoding",
 		"SqlAnalyze", "SqlApplyPresetViaDialog", "SqlExtractDataViaDialog", "SqlExtractSchemaViaDialog",
 		"SqlExtractTableViaDialog", "SqlLint", "SqlListPresets", "SqlReplaceViaDialog",
 		"SqlReshapeInsertsViaDialog", "SqlSampleFixtureViaDialog", "SqlSchemaDiff",
@@ -56,19 +57,22 @@ var reviewedBridgeMethods = map[string][]string{
 	},
 	"frontend/bindings/novera/internal/settings/service.ts": {
 		"DeleteLLMAPIKey", "GetLLMAPIKeyStatus", "HasLLMAPIKey", "Load", "LoadError",
-		"RememberWorkspace", "Save", "SetLLMAPIKey",
+		"RememberWorkspace", "ResetUnreadableCredentials", "RetryLoad", "Save", "SetLLMAPIKey",
 	},
 	"frontend/bindings/novera/internal/terminal/service.ts": {
-		"Close", "Resize", "Start", "Write",
+		"Close", "Read", "Resize", "Start", "Write",
 	},
 	"frontend/bindings/novera/internal/watcher/service.ts": {
 		"Watch",
 	},
+	"frontend/bindings/novera/internal/workspace/draftrecovery.ts": {
+		"Begin", "Store",
+	},
 	"frontend/bindings/novera/internal/workspace/service.ts": {
-		"AddCsvColumn", "AnalyzeSQLDump", "Close", "ConvertCsvToSql", "CreateDir", "CreateFile",
+		"AddCsvColumn", "AnalyzeSQLDump", "Close", "CloseTable", "ConvertCsvToSql", "CreateDir", "CreateFile",
 		"Current", "Delete", "Diagnostics", "DumpTableToCsv", "ExtractDumpTable", "InferTableSchema",
-		"ListAllFiles", "ListDir", "Open", "PreviewCsvToSql", "ProjectCsv", "QueryTable", "ReadFile",
-		"ReadFileRange", "Rename", "Root", "Search", "SplitDump", "TableInfo", "TransformDump", "WriteFile",
+		"ListAllFiles", "ListDir", "Open", "PrepareDelete", "PreviewCsvToSql", "ProjectCsv", "QueryTable", "ReadFile",
+		"ReadFileRange", "ReadFileWithEncoding", "Rename", "Root", "Search", "SplitDump", "TableInfo", "TransformDump", "WriteFile",
 	},
 	"frontend/bindings/novera/secretservice.ts": {
 		"DeleteKey", "HasKey", "ListKeys", "SetKey",
@@ -174,7 +178,7 @@ func TestWailsImportBoundary(t *testing.T) {
 		"build/android/main_android.go",
 		"build/ios/app_options_default.go",
 		"build/ios/app_options_ios.go",
-		"internal/agent/agent.go",
+		"internal/agent/events.go",
 		"internal/artifacts/artifacts.go",
 		"internal/bigfile/fileservice.go",
 		"internal/bigfile/fileservice_csv.go",

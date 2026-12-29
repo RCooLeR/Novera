@@ -44,6 +44,55 @@ func TestOpenIdentityDeduplicatesAliases(t *testing.T) {
 	}
 }
 
+func TestOpenRejectsStaleSession(t *testing.T) {
+	path := writeRegistrySafetyFile(t, "source.txt")
+	registry := New()
+	defer registry.Shutdown(context.Background())
+	file, err := registry.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Release()
+	if err := os.WriteFile(path, []byte("new contents"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	duplicate, err := registry.Open(path)
+	if duplicate != nil {
+		duplicate.Release()
+	}
+	if !errors.Is(err, document.ErrSourceChanged) {
+		t.Fatalf("stale open error = %v", err)
+	}
+}
+
+func TestOpenIgnoresUnrelatedUnavailableDescriptor(t *testing.T) {
+	registry := New()
+	t.Cleanup(func() { _ = registry.Shutdown(context.Background()) })
+	first, err := registry.Open(writeRegistrySafetyFile(t, "unavailable.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Release()
+	// Simulate a retained handle whose Stat now fails, without requiring
+	// a removable drive or a network filesystem.
+	first.entry.cancelIndexing()
+	first.entry.indexWG.Wait()
+	if err := first.Doc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Doc.OpenedFileInfo(); err == nil {
+		t.Fatal("expected the unavailable descriptor to reject Stat")
+	}
+	second, err := registry.Open(writeRegistrySafetyFile(t, "available.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Release()
+	if second.ID == first.ID {
+		t.Fatal("unrelated files shared a registry entry")
+	}
+}
+
 type transitionOpenResult struct {
 	file *File
 	err  error

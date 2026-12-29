@@ -234,12 +234,15 @@ func encodeText(content, enc string) ([]byte, error) {
 		out := make([]byte, 0, len(content))
 		for _, r := range content {
 			if r > 0xFF {
-				return nil, fmt.Errorf("cannot save as latin-1: text contains %q which is outside the latin-1 range — choose UTF-8 instead", r)
+				return nil, fmt.Errorf("cannot preserve the original bytes for %q. Check the source encoding before converting this file", r)
 			}
 			out = append(out, byte(r))
 		}
 		return out, nil
 	default:
+		if codec := legacyCodec(enc); codec != nil {
+			return encodeLegacyText(content, enc, codec)
+		}
 		return nil, fmt.Errorf("unsupported encoding %q", enc)
 	}
 }

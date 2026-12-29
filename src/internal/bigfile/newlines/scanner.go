@@ -2,6 +2,8 @@
 // LF, and CRLF boundaries.
 package newlines
 
+import "bytes"
+
 // Break is one logical line terminator. Start points at CR or LF; End points
 // immediately after the complete terminator.
 type Break struct {
@@ -82,11 +84,35 @@ func (s *Scanner) reset(baseOffset int64) {
 }
 
 func (s *Scanner) scanSingleByte(data []byte, baseOffset int64, emit func(Break) bool) bool {
-	for i, value := range data {
-		start := baseOffset + int64(i)
-		if !s.processCodeUnit(uint16(value), start, start+1, emit) {
-			return false
+	// A newline byte cannot occur inside a UTF-8 multibyte sequence. Search
+	// each CR-delimited span for LFs without decoding the intervening text.
+	for i := 0; i < len(data); {
+		if s.pendingCR || data[i] == '\r' {
+			start := baseOffset + int64(i)
+			if !s.processCodeUnit(uint16(data[i]), start, start+1, emit) {
+				return false
+			}
+			i++
+			continue
 		}
+		// Navigation callers can stop after one break. Bound the lookahead
+		// so a short query never scans a whole index chunk for CR first.
+		end := i + min(len(data)-i, 4096)
+		if cr := bytes.IndexByte(data[i:end], '\r'); cr >= 0 {
+			end = i + cr
+		}
+		for i < end {
+			lf := bytes.IndexByte(data[i:end], '\n')
+			if lf < 0 {
+				break
+			}
+			start := baseOffset + int64(i+lf)
+			if !emitBreak(emit, Break{Start: start, End: start + 1}) {
+				return false
+			}
+			i += lf + 1
+		}
+		i = end
 	}
 	return true
 }

@@ -9,6 +9,23 @@ describe("grid", () => {
     expect(csv).toContain("safe");
   });
 
+  it("preserves signed numeric values, timestamps and long cells while guarding formulas", () => {
+    const value = "z".repeat(8000);
+    const rows = [["-9007199254740993", "-1.75", "2025-03-18T10:12:01.123456789Z", value], ["-1+2", "  =cmd", "@fn", "+2+3"]];
+    const csv = toCsv(["a", "b", "c", "d"], rows);
+    expect(csv.split("\n")[1]).toBe(rows[0].join(","));
+    expect(csv.split("\n")[2]).toBe("'-1+2,'  =cmd,'@fn,'+2+3");
+  });
+
+  it("exports SQL NULL separately from the literal NULL and empty text", () => {
+    expect(toCsv(["a", "b", "c"], [["NULL", "NULL", ""]], [[true, false, false]])).toBe('a,b,c\n,NULL,""');
+  });
+
+  it("sorts long integers and decimal fractions without losing precision", () => {
+    const rows = [["9007199254740993"], ["9007199254740992"], ["-1.000000000000000001"], ["-1.000000000000000002"], ["-0.0"], ["0"]];
+    expect(sortIndices(rows, { col: 0, dir: 1 })).toEqual([3, 2, 4, 5, 1, 0]);
+  });
+
   it("does not coerce id-like strings to numbers (GRID-2)", () => {
     const rows = [["007"], ["1"], ["010"]];
     const order = sortIndices(rows, { col: 0, dir: 1 });

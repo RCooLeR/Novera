@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import wails from "@wailsio/runtime/plugins/vite";
@@ -21,6 +22,18 @@ export default defineConfig(({ command, mode }) => {
           return html.replace("__NOVERA_CSP__", csp);
         },
       },
+      {
+        name: "novera-desktop-assets",
+        apply: "build",
+        buildStart() {
+          // The entire dist tree is embedded in the desktop executable.
+          // Ship only the public artwork used by the renderer.
+          for (const fileName of ["novera-logo.png", "novera-loader-logo.png", "novera-loader-bg.jpg"]) {
+            const source = readFileSync(new URL("./public/" + fileName, import.meta.url));
+            this.emitFile({ type: "asset", fileName, source });
+          }
+        },
+      },
       react(),
       wails("./bindings"),
     ],
@@ -33,6 +46,7 @@ export default defineConfig(({ command, mode }) => {
       // those natural boundaries: assigning their packages to manual chunks
       // pulled shared React exports into the editor chunk and made it eager.
       manifest: true,
+      copyPublicDir: false,
     },
   };
 });

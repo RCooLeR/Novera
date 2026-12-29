@@ -19,6 +19,7 @@ export interface BigFileTextWindow {
   atBof: boolean;
   atEof: boolean;
   approx: boolean;
+  continuesLine?: boolean;
 }
 
 export interface BigFileHexLine {
@@ -171,6 +172,7 @@ export function normalizeBigFileTextWindow(
     atBof: payloadBoolean(payload.atBof, "beginning-of-file flag"),
     atEof: payloadBoolean(payload.atEof, "end-of-file flag"),
     approx: payloadBoolean(payload.approx, "line-number precision flag"),
+    continuesLine: payloadBoolean(payload.continuesLine ?? false, "line continuation flag"),
   };
 }
 
@@ -353,7 +355,7 @@ export function bigFileLineTarget(value: unknown, requestedLine: number): BigFil
     offset: resolution.offset,
     exact: false,
     message: resolution.limited
-      ? `Exact line lookup reached its bounded scan limit; using ${known} instead.`
+      ? `Showing the ${known}. Press Enter again to continue scanning for line ${requestedLine.toLocaleString()}.`
       : `Using ${known} while indexing continues.`,
   };
 }

@@ -1,8 +1,5 @@
-// Package sqlguard enforces read-only, single-statement SQL. It is ported
-// verbatim from the prior generation's sqlguard (well-tested there): a
-// comment/quote-aware tokenizer rejects multiple statements and any mutating or
-// engine-specific dangerous construct, paired at the DB layer with read-only
-// transactions for defense in depth.
+// Package sqlguard screens queries for a single read-only statement before
+// the database service applies the engine's own read-only restrictions.
 package sqlguard
 
 import (
@@ -29,19 +26,20 @@ func NormalizeReadOnly(query string, options Options) (string, error) {
 	if query == "" {
 		return "", errors.New(firstNonEmpty(options.EmptyMessage, "enter a read-only SELECT query"))
 	}
-	analysis := analyze(query)
+	kind := strings.ToLower(strings.TrimSpace(options.Kind))
+	analysis := analyze(query, kind)
 	if err := validateSingleStatement(analysis, options.EmptyMessage); err != nil {
 		return "", err
 	}
 	if len(analysis.tokens) == 0 || !allowedFirstToken(analysis.tokens[0], options.AllowWith) {
 		return "", errors.New(firstNonEmpty(options.UnsupportedMessage, "only read-only SELECT queries are supported"))
 	}
-	if containsBlockedSQLForKind(analysis, options.Kind) {
+	if containsBlockedSQLForKind(analysis, kind) {
 		return "", errors.New(firstNonEmpty(options.BlockedMessage, "mutating SQL is blocked"))
 	}
 	// Execute comment-free text so what reaches the engine matches what the guard
 	// tokenised — a comment can't carry a second meaning past the analysis.
-	cleaned := StripComments(query)
+	cleaned := stripComments(query, kind)
 	for strings.HasSuffix(cleaned, ";") {
 		cleaned = strings.TrimSpace(strings.TrimSuffix(cleaned, ";"))
 	}
@@ -51,7 +49,16 @@ func NormalizeReadOnly(query string, options Options) (string, error) {
 	return cleaned, nil
 }
 
-func StripComments(query string) string {
+// MySQL requires whitespace or a control byte after the second dash.
+// PostgreSQL uses # for operators, including JSON path extraction.
+func dashComment(runes []rune, index int, kind string) bool {
+	if index+1 >= len(runes) || runes[index+1] != '-' {
+		return false
+	}
+	return kind != "mysql" || index+2 == len(runes) || runes[index+2] <= ' ' || runes[index+2] == 127
+}
+
+func stripComments(query, kind string) string {
 	runes := []rune(query)
 	var builder strings.Builder
 	lineComment := false
@@ -148,9 +155,13 @@ func StripComments(query string) string {
 
 		switch current {
 		case '#':
-			lineComment = true
+			if kind == "mysql" {
+				lineComment = true
+			} else {
+				builder.WriteRune(current)
+			}
 		case '-':
-			if index+1 < len(runes) && runes[index+1] == '-' {
+			if dashComment(runes, index, kind) {
 				lineComment = true
 				index++
 				continue
@@ -176,7 +187,7 @@ func StripComments(query string) string {
 			inBracketQuote = true
 			builder.WriteRune(current)
 		case '$':
-			if marker, nextIndex, ok := parseDollarQuoteStart(runes, index); ok {
+			if marker, nextIndex, ok := parseDollarQuoteStart(kind, runes, index); ok {
 				dollarQuoteTag = marker
 				for offset := index; offset < nextIndex; offset++ {
 					builder.WriteRune(runes[offset])
@@ -206,7 +217,7 @@ type sqlToken struct {
 	quoted    bool
 }
 
-func analyze(query string) analysis {
+func analyze(query, kind string) analysis {
 	var result analysis
 	runes := []rune(query)
 	var tokenBuilder strings.Builder
@@ -331,9 +342,14 @@ func analyze(query string) analysis {
 			// afterTokenOnlySpace, so `func /*x*/ (` still counts as a call and
 			// dangerous functions can't hide behind a comment before "(".
 			flushToken()
-			lineComment = true
+			if kind == "mysql" {
+				lineComment = true
+			} else {
+				afterTokenOnlySpace = false
+				currentHasContent = true
+			}
 		case '-':
-			if index+1 < len(runes) && runes[index+1] == '-' {
+			if dashComment(runes, index, kind) {
 				flushToken()
 				lineComment = true
 				index++
@@ -376,7 +392,7 @@ func analyze(query string) analysis {
 			inBracketQuote = true
 			currentHasContent = true
 		case '$':
-			if marker, nextIndex, ok := parseDollarQuoteStart(runes, index); ok {
+			if marker, nextIndex, ok := parseDollarQuoteStart(kind, runes, index); ok {
 				flushToken()
 				afterTokenOnlySpace = false
 				dollarQuoteTag = marker
@@ -450,11 +466,16 @@ func hasRunePrefix(runes []rune, start int, prefix []rune) bool {
 	return true
 }
 
-func parseDollarQuoteStart(runes []rune, start int) (string, int, bool) {
-	if start >= len(runes) || runes[start] != '$' {
+// Only PostgreSQL recognizes dollar strings. Even there, a dollar sign
+// inside an unquoted identifier belongs to the name.
+func parseDollarQuoteStart(kind string, runes []rune, start int) (string, int, bool) {
+	if kind != "postgres" || start >= len(runes) || runes[start] != '$' || (start > 0 && isSQLWordRune(runes[start-1])) {
 		return "", 0, false
 	}
 	end := start + 1
+	if end < len(runes) && unicode.IsDigit(runes[end]) {
+		return "", 0, false
+	}
 	for end < len(runes) && (unicode.IsLetter(runes[end]) || unicode.IsDigit(runes[end]) || runes[end] == '_') {
 		end++
 	}
@@ -468,7 +489,7 @@ func isSQLWordRune(value rune) bool {
 	return unicode.IsLetter(value) || unicode.IsDigit(value) || value == '_' || value == '$'
 }
 
-func containsBlockedSQL(tokens []sqlToken) bool {
+func containsBlockedSQL(tokens []sqlToken, kind string) bool {
 	for index, tokenInfo := range tokens {
 		// Quoted identifiers are not SQL syntax even when they are named after a
 		// blocked keyword (for example SELECT "drop" FROM metadata). They remain
@@ -479,11 +500,23 @@ func containsBlockedSQL(tokens []sqlToken) bool {
 		}
 		token := tokenInfo.text
 		switch token {
-		case "insert", "update", "delete", "drop", "alter", "truncate", "create", "attach", "detach",
-			"vacuum", "pragma", "grant", "revoke", "reindex", "analyze", "cluster", "refresh",
-			"call", "execute", "reset", "lock", "unlock", "begin", "commit", "rollback",
-			"savepoint", "release", "merge", "upsert", "outfile", "dumpfile", "install":
+		case "insert":
+			if kind != "mysql" || !tokenInfo.called || tokenInfo.qualified {
+				return true
+			}
+		case "update", "delete", "drop", "alter", "truncate", "create", "attach", "detach",
+			"vacuum", "pragma", "grant", "revoke", "reindex", "begin", "commit", "rollback",
+			"savepoint", "merge", "upsert", "outfile", "dumpfile":
 			return true
+		case "analyze", "cluster", "refresh", "call", "execute", "reset", "lock", "unlock", "release", "install":
+			// Outside a statement head these words can name fields. Keep
+			// calls and the MySQL LOCK IN SHARE MODE clause blocked.
+			if index == 0 || tokenInfo.called {
+				return true
+			}
+			if next, ok := nextSQLToken(tokens, index); ok && token == "lock" && next.text == "in" && !tokenInfo.qualified {
+				return true
+			}
 		case "replace", "comment", "do", "use", "set", "load":
 			if index == 0 && !tokenInfo.qualified {
 				return true
@@ -532,10 +565,9 @@ func nextSQLToken(tokens []sqlToken, index int) (sqlToken, bool) {
 }
 
 func containsBlockedSQLForKind(analysis analysis, kind string) bool {
-	if containsBlockedSQL(analysis.tokenInfos) {
+	if containsBlockedSQL(analysis.tokenInfos, kind) {
 		return true
 	}
-	kind = strings.ToLower(strings.TrimSpace(kind))
 	if kind == "" {
 		return false
 	}

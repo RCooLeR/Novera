@@ -22,6 +22,7 @@ import (
 
 const (
 	EventChanged = "fs:changed"
+	EventRewatch = "fs:rewatch"
 	EventError   = "fs:watch-error"
 )
 
@@ -30,11 +31,8 @@ var (
 	ErrStopped     = errors.New("file watcher stopped")
 )
 
-// selfWriteWindow is how long after Novera writes a file we suppress the
-// resulting fs event(s) as our own echo. A single atomic save produces a short
-// burst (Create/Write/Rename), so the window spans the whole burst; a genuine
-// external edit within this window of a save is the accepted tradeoff for not
-// flagging every save as an external change.
+// Coalesce the rename burst, then compare the final bytes with the revision
+// actually published. A formatter can rewrite the file within this interval.
 const selfWriteWindow = 1500 * time.Millisecond
 
 // RootProvider yields the active workspace root.
@@ -110,6 +108,7 @@ type Service struct {
 	mu          sync.Mutex
 	w           watchBackend
 	generation  *watchGeneration
+	waiting     map[string]bool      // children of fallback directories awaiting recreation
 	files       map[string]bool      // abs file paths to report on
 	dirs        map[string]bool      // abs dirs currently added to fsnotify
 	suppress    map[string]time.Time // abs file path -> ignore-our-own-write deadline
@@ -194,6 +193,7 @@ func (s *Service) ServiceShutdown() error {
 		s.generation = nil
 		s.files = map[string]bool{}
 		s.dirs = map[string]bool{}
+		s.waiting = nil
 		s.suppress = map[string]time.Time{}
 		s.mu.Unlock()
 
@@ -215,19 +215,14 @@ func Suppress(s *Service, abs string) {
 	if s == nil {
 		return
 	}
-	now := time.Now()
 	s.mu.Lock()
 	if s.stopping || s.stopped {
 		s.mu.Unlock()
 		return
 	}
-	// Prune expired entries so the map stays bounded to roughly the open-tab set.
-	for k, until := range s.suppress {
-		if now.After(until) {
-			delete(s.suppress, k)
-		}
+	if key := fsKey(abs); s.files[key] {
+		s.suppress[key] = time.Time{} // the write has not completed yet
 	}
-	s.suppress[fsKey(abs)] = now.Add(selfWriteWindow)
 	s.mu.Unlock()
 }
 
@@ -275,42 +270,16 @@ func (s *Service) Watch(rels []string) error {
 	unhealthy := s.generation == nil || s.w == nil || s.initErr != nil || s.runtimeErr != nil
 	s.mu.Unlock()
 	if unhealthy {
-		return s.rebuildWatcher(byDir, operationErrs)
+		return s.rebuildWatcher(root, byDir, operationErrs)
 	}
 
 	s.mu.Lock()
 	// The current generation cannot be replaced while lifecycleMu is held.
 	// recordRuntimeError also takes mu before it closes that generation, so the
 	// backend stays usable for the duration of this update.
-	newFiles := map[string]bool{}
-	needDirs := map[string]bool{}
-	for d, candidates := range byDir {
-		needDirs[d] = true
-		if !s.dirs[d] {
-			if err := s.w.Add(d); err != nil {
-				for _, file := range candidates {
-					operationErrs = append(operationErrs, fmt.Errorf("watch %q (parent %q): %w", file.rel, d, err))
-				}
-				continue
-			}
-			s.dirs[d] = true
-		}
-		for _, file := range candidates {
-			newFiles[file.key] = true
-		}
-	}
-
-	for d := range s.dirs {
-		if !needDirs[d] {
-			if err := s.w.Remove(d); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) {
-				operationErrs = append(operationErrs, fmt.Errorf("stop watching directory %q: %w", d, err))
-				continue
-			}
-			delete(s.dirs, d)
-		}
-	}
-	s.files = newFiles
-	operationErr := errors.Join(operationErrs...)
+	var syncErr error
+	s.files, s.waiting, syncErr = syncDirectories(root, s.w, s.dirs, byDir)
+	operationErr := errors.Join(errors.Join(operationErrs...), syncErr)
 	s.mu.Unlock()
 
 	if operationErr != nil {
@@ -324,7 +293,7 @@ type watchCandidate struct {
 	key string
 }
 
-func (s *Service) rebuildWatcher(byDir map[string][]watchCandidate, pathErrs []error) error {
+func (s *Service) rebuildWatcher(root string, byDir map[string][]watchCandidate, pathErrs []error) error {
 	s.mu.Lock()
 	if s.stopping || s.stopped {
 		s.mu.Unlock()
@@ -368,31 +337,10 @@ func (s *Service) rebuildWatcher(byDir map[string][]watchCandidate, pathErrs []e
 		return result
 	}
 
-	newFiles := map[string]bool{}
 	newDirs := map[string]bool{}
-	var resyncErrs []error
-	for dir, candidates := range byDir {
-		if err := backend.Add(dir); err != nil {
-			for _, file := range candidates {
-				resyncErrs = append(resyncErrs, fmt.Errorf("watch %q (parent %q): %w", file.rel, dir, err))
-			}
-			continue
-		}
-		newDirs[dir] = true
-		for _, file := range candidates {
-			newFiles[file.key] = true
-		}
-	}
+	newFiles, waiting, syncErr := syncDirectories(root, backend, newDirs, byDir)
 	if s.shutdownRequested() {
 		return errors.Join(ErrStopped, teardownErr, backend.Close())
-	}
-	if resyncErr := errors.Join(resyncErrs...); resyncErr != nil {
-		closeErr := backend.Close()
-		recoveryErr := fmt.Errorf("%w: watcher resynchronization: %w", ErrUnavailable, resyncErr)
-		s.latchRecoveryFailure(recoveryErr)
-		result := errors.Join(errors.Join(pathErrs...), previousFailure, teardownErr, recoveryErr, closeErr)
-		s.report(result)
-		return result
 	}
 
 	generation := newWatchGeneration(backend)
@@ -406,14 +354,15 @@ func (s *Service) rebuildWatcher(byDir map[string][]watchCandidate, pathErrs []e
 	s.generation = generation
 	s.files = newFiles
 	s.dirs = newDirs
-	// Clear both startup and runtime failures only after factory creation and
-	// the complete desired-directory resynchronization have succeeded.
+	s.waiting = waiting
+	// A path failure leaves the other watches usable. Only a backend failure
+	// should cause the next synchronization to retire this generation.
 	s.initErr = nil
 	s.runtimeErr = nil
 	s.mu.Unlock()
 	go s.loop(generation)
 
-	result := errors.Join(errors.Join(pathErrs...), teardownErr)
+	result := errors.Join(errors.Join(pathErrs...), teardownErr, syncErr)
 	if result != nil {
 		s.report(result)
 	}
@@ -478,18 +427,25 @@ func (s *Service) recordRuntimeError(generation *watchGeneration, err error) {
 	s.report(wrapped)
 }
 
+func emitRewatch() {
+	if app := application.Get(); app != nil {
+		app.Event.Emit(EventRewatch, nil)
+	}
+}
+
 func (s *Service) handle(e fsnotify.Event) {
 	if e.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Remove|fsnotify.Rename) == 0 {
 		return
 	}
 	key := fsKey(e.Name)
 	s.mu.Lock()
+	rewatch := s.directoryChangedLocked(key, e.Op)
 	watched := s.files[key]
-	suppressed := false
-	if until, ok := s.suppress[key]; ok && time.Now().Before(until) {
-		suppressed = true // our own recent write — not an external change
-	}
+	_, suppressed := s.suppress[key]
 	s.mu.Unlock()
+	if rewatch {
+		emitRewatch()
+	}
 	if !watched || suppressed {
 		return
 	}

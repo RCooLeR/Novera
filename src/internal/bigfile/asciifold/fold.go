@@ -1,5 +1,7 @@
 package asciifold
 
+import "bytes"
+
 // Fold returns a byte-stable ASCII lowercase copy of b.
 //
 // It deliberately does not apply Unicode case folding: some Unicode folds change
@@ -30,19 +32,43 @@ func IndexFolded(haystack []byte, foldedNeedle []byte) int {
 		return -1
 	}
 	first := foldedNeedle[0]
+	// A non-letter is invariant under ASCII folding. Limit the probe so
+	// repeated searches for overlapping matches have constant setup cost.
+	anchor := -1
+	for i, c := range foldedNeedle[:min(16, len(foldedNeedle))] {
+		if c < 'a' || c > 'z' {
+			anchor = i
+			break
+		}
+	}
 	limit := len(haystack) - len(foldedNeedle)
-	failures := 0
+	work := 0
 	for i := 0; i <= limit; i++ {
+		if anchor >= 0 {
+			delta := bytes.IndexByte(haystack[i+anchor:limit+anchor+1], foldedNeedle[anchor])
+			if delta < 0 {
+				return -1
+			}
+			i += delta
+		} else if i%256 == 0 && limit-i >= 255 {
+			// Skip a block only if neither case of the leading letter occurs.
+			block := haystack[i : i+256]
+			if bytes.IndexByte(block, first) < 0 && bytes.IndexByte(block, first-'a'+'A') < 0 {
+				i += 255
+				continue
+			}
+		}
 		if Lower(haystack[i]) != first {
 			continue
 		}
-		if equalFoldedAt(haystack[i:i+len(foldedNeedle)], foldedNeedle) {
+		matched := matchingFoldedPrefix(haystack[i:i+len(foldedNeedle)], foldedNeedle)
+		if matched == len(foldedNeedle) {
 			return i
 		}
-		failures++
-		if len(foldedNeedle) >= 32 && failures >= 8 {
-			if index := indexFoldedRolling(haystack[i+1:], foldedNeedle, false); index >= 0 {
-				return i + 1 + index
+		work += matched
+		if work > 64+4*(i+1) {
+			if next := indexFoldedLinear(haystack[i+1:], foldedNeedle, false); next >= 0 {
+				return i + 1 + next
 			}
 			return -1
 		}
@@ -60,75 +86,66 @@ func LastIndexFolded(haystack []byte, foldedNeedle []byte) int {
 		return -1
 	}
 	first := foldedNeedle[0]
-	failures := 0
-	for i := len(haystack) - len(foldedNeedle); i >= 0; i-- {
+	limit := len(haystack) - len(foldedNeedle)
+	work := 0
+	for i := limit; i >= 0; i-- {
 		if Lower(haystack[i]) != first {
 			continue
 		}
-		if equalFoldedAt(haystack[i:i+len(foldedNeedle)], foldedNeedle) {
+		matched := matchingFoldedPrefix(haystack[i:i+len(foldedNeedle)], foldedNeedle)
+		if matched == len(foldedNeedle) {
 			return i
 		}
-		failures++
-		if len(foldedNeedle) >= 32 && failures >= 8 {
-			return indexFoldedRolling(haystack[:i+len(foldedNeedle)-1], foldedNeedle, true)
+		work += matched
+		if work > 64+4*(limit-i+1) {
+			return indexFoldedLinear(haystack[:i+len(foldedNeedle)-1], foldedNeedle, true)
 		}
 	}
 	return -1
 }
 
-// Repeated near-matches make the simple candidate scan quadratic in the needle
-// length. Switch after a few failures to a rolling hash, keeping the common
-// short-needle/early-hit path cheap and requiring no folded source allocation.
-// Every hash match is checked byte-for-byte, so collisions cannot change results.
-func indexFoldedRolling(haystack, needle []byte, backward bool) int {
-	n := len(needle)
-	if n > len(haystack) {
-		return -1
-	}
-	const prime uint64 = 16777619
-	var wanted, current uint64
-	power := uint64(1)
-	if backward {
-		start := len(haystack) - n
-		for i := n - 1; i >= 0; i-- {
-			wanted = wanted*prime + uint64(needle[i])
-			current = current*prime + uint64(Lower(haystack[start+i]))
-			power *= prime
-		}
-		if current == wanted && equalFoldedAt(haystack[start:], needle) {
-			return start
-		}
-		for start--; start >= 0; start-- {
-			current = current*prime + uint64(Lower(haystack[start])) - power*uint64(Lower(haystack[start+n]))
-			if current == wanted && equalFoldedAt(haystack[start:start+n], needle) {
-				return start
-			}
-		}
-		return -1
-	}
-	for i, c := range needle {
-		wanted = wanted*prime + uint64(c)
-		current = current*prime + uint64(Lower(haystack[i]))
-		power *= prime
-	}
-	if current == wanted && equalFoldedAt(haystack[:n], needle) {
-		return 0
-	}
-	for end := n; end < len(haystack); end++ {
-		current = current*prime + uint64(Lower(haystack[end])) - power*uint64(Lower(haystack[end-n]))
-		start := end - n + 1
-		if current == wanted && equalFoldedAt(haystack[start:end+1], needle) {
-			return start
-		}
-	}
-	return -1
-}
-
-func equalFoldedAt(haystack []byte, foldedNeedle []byte) bool {
+func matchingFoldedPrefix(haystack []byte, foldedNeedle []byte) int {
 	for i, c := range foldedNeedle {
 		if Lower(haystack[i]) != c {
-			return false
+			return i
 		}
 	}
-	return true
+	return len(foldedNeedle)
+}
+
+// indexFoldedLinear uses Knuth-Morris-Pratt after repeated prefix comparisons
+// exceed a linear work budget. Ordinary searches remain allocation-free, while
+// repetitive source bytes cannot cause work proportional to source * pattern.
+// The fallback table is bounded by the pattern, never by the source size.
+func indexFoldedLinear(haystack []byte, needle []byte, last bool) int {
+	failure := make([]int, len(needle))
+	for i, prefix := 1, 0; i < len(needle); i++ {
+		for prefix > 0 && needle[i] != needle[prefix] {
+			prefix = failure[prefix-1]
+		}
+		if needle[i] == needle[prefix] {
+			prefix++
+		}
+		failure[i] = prefix
+	}
+
+	result := -1
+	matched := 0
+	for i, raw := range haystack {
+		c := Lower(raw)
+		for matched > 0 && c != needle[matched] {
+			matched = failure[matched-1]
+		}
+		if c == needle[matched] {
+			matched++
+		}
+		if matched == len(needle) {
+			result = i + 1 - len(needle)
+			if !last {
+				return result
+			}
+			matched = failure[matched-1]
+		}
+	}
+	return result
 }

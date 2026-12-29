@@ -236,7 +236,7 @@ func TestSQLiteQueryIsReadOnlyAndLimited(t *testing.T) {
 	path := seedSQLite(t)
 	s := &Service{profiles: []Profile{{ID: "local", Name: "Local", Kind: "sqlite", File: path}}}
 
-	got, err := s.Query("local", "SELECT id, name FROM users ORDER BY id", 1)
+	got, err := s.Query(t.Context(), "local", "SELECT id, name FROM users ORDER BY id", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,14 +250,14 @@ func TestSQLiteQueryIsReadOnlyAndLimited(t *testing.T) {
 		t.Fatalf("unexpected rows: %+v", got.Rows)
 	}
 
-	if _, err := s.Query("local", "DELETE FROM users", 10); err == nil {
+	if _, err := s.Query(t.Context(), "local", "DELETE FROM users", 10); err == nil {
 		t.Fatal("DELETE should be rejected by read-only query guard")
 	}
-	if _, err := s.Query("local", "SELECT id FROM users; DROP TABLE users;", 10); err == nil {
+	if _, err := s.Query(t.Context(), "local", "SELECT id FROM users; DROP TABLE users;", 10); err == nil {
 		t.Fatal("multi-statement query should be rejected")
 	}
 
-	after, err := s.Query("local", "SELECT count(*) FROM users", 10)
+	after, err := s.Query(t.Context(), "local", "SELECT count(*) FROM users", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestSQLiteMetadataAndPreviewPreserveAdversarialIdentifiers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tables, err := s.ListTables("local")
+	tables, err := s.ListTables(t.Context(), "local")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +303,7 @@ func TestSQLiteMetadataAndPreviewPreserveAdversarialIdentifiers(t *testing.T) {
 		t.Fatalf("special table missing from metadata: %+v", tables)
 	}
 
-	cols, err := s.ListColumns("local", "main", specialTable)
+	cols, err := s.ListColumns(t.Context(), "local", "main", specialTable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestSQLiteMetadataAndPreviewPreserveAdversarialIdentifiers(t *testing.T) {
 	if query != wantQuery {
 		t.Fatalf("BuildTableQuery = %q, want %q", query, wantQuery)
 	}
-	result, err := s.Query("local", query, 100)
+	result, err := s.Query(t.Context(), "local", query, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,18 +328,18 @@ func TestSQLiteMetadataAndPreviewPreserveAdversarialIdentifiers(t *testing.T) {
 
 	// The hostile-looking value remains bound metadata input. It cannot append
 	// a statement and does not affect the existing users table.
-	cols, err = s.ListColumns("local", "main", `users"; DROP TABLE users; --`)
+	cols, err = s.ListColumns(t.Context(), "local", "main", `users"; DROP TABLE users; --`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(cols) != 0 {
 		t.Fatalf("nonexistent hostile-looking table returned columns: %+v", cols)
 	}
-	after, err := s.Query("local", "SELECT count(*) FROM users", 10)
+	after, err := s.Query(t.Context(), "local", "SELECT count(*) FROM users", 10)
 	if err != nil || after.Rows[0][0] != "2" {
 		t.Fatalf("bound metadata input affected users: result=%+v err=%v", after, err)
 	}
-	if _, err := s.ListColumns("local", "temp", "users"); err == nil {
+	if _, err := s.ListColumns(t.Context(), "local", "temp", "users"); err == nil {
 		t.Fatal("SQLite metadata accepted a schema not exposed by ListTables")
 	}
 }
@@ -366,16 +366,35 @@ func TestBuildTableQueryQuotesEachDialect(t *testing.T) {
 	}
 }
 
-func TestQueryRejectsExcessiveColumnsAndCells(t *testing.T) {
+func TestQueryRejectsExcessiveColumnsAndClipsLargeCells(t *testing.T) {
 	path := seedSQLite(t)
 	s := &Service{profiles: []Profile{{ID: "local", Kind: "sqlite", File: path}}}
 
 	tooManyColumns := "SELECT " + strings.TrimSuffix(strings.Repeat("1,", maxQueryColumns+1), ",")
-	if _, err := s.Query("local", tooManyColumns, 10); err == nil || !strings.Contains(err.Error(), "columns") {
+	if _, err := s.Query(t.Context(), "local", tooManyColumns, 10); err == nil || !strings.Contains(err.Error(), "columns") {
 		t.Fatalf("excessive-column error = %v", err)
 	}
-	if _, err := s.Query("local", "SELECT zeroblob(1048577)", 10); err == nil || !strings.Contains(err.Error(), "1048576-byte limit") {
-		t.Fatalf("oversized-cell error = %v", err)
+	got, err := s.Query(t.Context(), "local", "SELECT zeroblob(1048577), 7 UNION ALL SELECT NULL, 8", 10)
+	if err != nil || got.RowCount != 2 || !got.Truncated || got.TruncationReason != queryTruncatedValue || !got.Binary[0][0] || !got.Clipped[0][0] || got.Clipped[0][1] || got.Clipped[1][0] || len(got.Rows[0][0]) != 2*maxQueryCellBytes+2 || got.Rows[1][1] != "8" {
+		t.Fatalf("binary preview: %d rows, %v", got.RowCount, err)
+	}
+	scanner := boundedTextScanner{queryValue: true, limit: 4}
+	if err := scanner.Scan("é中"); err != nil || scanner.value != "é" || !scanner.clipped {
+		t.Fatalf("split UTF-8 character: %q, %v", scanner.value, err)
+	}
+}
+
+func TestQueryUsesEscapedJSONBudget(t *testing.T) {
+	for _, value := range []string{"simple", "αβΩ🌞", "\\\r\t\n\b\x00\x01\"", "<>&\u2028\u2029"} {
+		got, err := json.Marshal(value)
+		if err != nil || jsonStringCost(value) != int64(len(got)) {
+			t.Errorf("JSON cost mismatch for %q", value)
+		}
+	}
+	s := &Service{profiles: []Profile{{ID: "local", Kind: "sqlite", File: seedSQLite(t)}}}
+	got, err := s.Query(t.Context(), "local", "SELECT hex(zeroblob(350000)) FROM users", 10)
+	if err != nil || got.RowCount != 2 || got.Truncated {
+		t.Fatalf("plain text budget = %d, %v, %v", got.RowCount, got.Truncated, err)
 	}
 }
 
@@ -383,7 +402,7 @@ func TestQueryTruncatesAtSerializedByteBudget(t *testing.T) {
 	path := seedSQLite(t)
 	s := &Service{profiles: []Profile{{ID: "local", Kind: "sqlite", File: path}}}
 
-	got, err := s.Query("local", "SELECT hex(zeroblob(350000)) AS payload FROM users ORDER BY id", 10)
+	got, err := s.Query(t.Context(), "local", "SELECT CAST(zeroblob(700000) AS TEXT) AS payload FROM users ORDER BY id", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -396,6 +415,49 @@ func TestQueryTruncatesAtSerializedByteBudget(t *testing.T) {
 	}
 	if len(raw) > int(maxQueryResultBytes) {
 		t.Fatalf("serialized result is %d bytes, limit is %d", len(raw), maxQueryResultBytes)
+	}
+}
+
+func TestNetworkQueriesDisabledBeforeCredentialLookup(t *testing.T) {
+	for _, kind := range []string{"mysql", "postgres"} {
+		sec := &fakeSecretStore{}
+		p := Profile{ID: "saved", Kind: kind, User: "reader", Host: "db.invalid"}
+		p.SecretRef = dbCredentialRef(p)
+		s := &Service{profiles: []Profile{p}, secrets: sec}
+		_, queryErr := s.Query(t.Context(), p.ID, "SELECT 1", 1)
+		_, tablesErr := s.ListTables(t.Context(), p.ID)
+		_, columnsErr := s.ListColumns(t.Context(), p.ID, "main", "orders")
+		for _, err := range []error{queryErr, tablesErr, columnsErr} {
+			if err == nil || !strings.Contains(err.Error(), "connection tests only") || len(sec.getRefs) > 0 {
+				t.Fatalf("%s: unverified network read returned %v after %d lookups", kind, err, len(sec.getRefs))
+			}
+		}
+	}
+}
+
+func TestSaveProfileExplicitPasswordRemoval(t *testing.T) {
+	sec := &fakeSecretStore{}
+	s := &Service{path: filepath.Join(t.TempDir(), "profiles.json"), secrets: sec}
+	saved, err := s.SaveProfile(Profile{Name: "Test", Kind: "postgres", User: "reader", Password: "synthetic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.RemovePassword = true
+	saved.Password = "replacement"
+	if _, err := s.SaveProfile(saved); err == nil || sec.deleteCalls != 0 {
+		t.Fatal("accepted contradictory password actions")
+	}
+	saved.Password = ""
+	updated, err := s.SaveProfile(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.RemovePassword || updated.SecretRef != "" || sec.deleteCalls != 1 || len(sec.values) != 0 {
+		t.Fatal("old password or input-only fields survived removal")
+	}
+	data, err := os.ReadFile(s.path)
+	if err != nil || bytes.Contains(data, []byte("removePassword")) {
+		t.Fatal("removal flag leaked to disk")
 	}
 }
 
@@ -1277,7 +1339,7 @@ func TestSaveProfileReconciledReturnsPublishedIdentityAndLatchesWarning(t *testi
 		},
 	}
 
-	outcome, err := svc.SaveProfileReconciled(Profile{Name: "Published", Kind: "sqlite", File: "published.db"})
+	outcome, err := svc.SaveProfileReconciled(Profile{Name: "Published", Kind: "sqlite", File: filepath.Join(filepath.Dir(svc.path), "published.db")})
 	if err != nil {
 		t.Fatalf("SaveProfileReconciled error = %v", err)
 	}
@@ -1291,7 +1353,7 @@ func TestSaveProfileReconciledReturnsPublishedIdentityAndLatchesWarning(t *testi
 	if len(profiles) != 1 || profiles[0].ID != outcome.Profile.ID {
 		t.Fatalf("visible forward-committed state = %+v, want id %q", profiles, outcome.Profile.ID)
 	}
-	if _, err := svc.SaveProfileReconciled(Profile{Name: "Duplicate retry", Kind: "sqlite", File: "duplicate.db"}); err == nil {
+	if _, err := svc.SaveProfileReconciled(Profile{Name: "Duplicate retry", Kind: "sqlite", File: filepath.Join(filepath.Dir(svc.path), "duplicate.db")}); err == nil {
 		t.Fatal("mutation was not blocked after uncertain finalization")
 	}
 	if writes != 1 {

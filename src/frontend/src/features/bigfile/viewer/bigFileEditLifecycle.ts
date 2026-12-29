@@ -8,14 +8,14 @@ export interface BigFileEditState {
  */
 export async function prepareBigFileEditEntry<State extends BigFileEditState, Window>(
   prepare: () => Promise<State>,
-  loadWindow: () => Promise<Window>,
+  loadWindow: (state: State) => Promise<Window>,
   commit: (state: State, window: Window) => void,
   releaseClean: () => Promise<unknown>,
 ): Promise<void> {
   let prepared: State | null = null;
   try {
     prepared = await prepare();
-    const window = await loadWindow();
+    const window = await loadWindow(prepared);
     commit(prepared, window);
   } catch (error) {
     if (prepared?.editCount === 0) {

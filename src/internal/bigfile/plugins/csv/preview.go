@@ -80,7 +80,7 @@ func PreviewRowsContext(ctx context.Context, r io.Reader, opts PreviewOptions) (
 
 	reader, err := newBoundedCSVReader(ctx, bytes.NewReader(data), csvReaderConfig{
 		Delimiter: opts.Delimiter, MaxRecordBytes: opts.MaxRecordBytes,
-		FieldsPerRecord: -1, LazyQuotes: false,
+		FieldsPerRecord: -1, LazyQuotes: false, StrictLines: true,
 	})
 	if err != nil {
 		return report, err
@@ -111,6 +111,9 @@ func PreviewRowsContext(ctx context.Context, r io.Reader, opts PreviewOptions) (
 		}
 		report.Rows = append(report.Rows, append([]string(nil), record...))
 		report.RecordsScanned++
+	}
+	if len(report.Rows) == opts.MaxRows && reader.source.absoluteBytes < int64(len(data)) {
+		report.TruncatedSample = true
 	}
 	return report, nil
 }

@@ -22,8 +22,8 @@ concurrency:
 
 jobs:
   codeql:
-    name: CodeQL (${{ matrix.language }})
-    runs-on: ubuntu-24.04
+    name: CodeQL (${{ matrix.language }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
       actions: read
@@ -35,8 +35,13 @@ jobs:
         include:
           - language: go
             build_mode: manual
+            os: ubuntu-24.04
+          - language: go
+            build_mode: manual
+            os: windows-latest
           - language: javascript-typescript
             build_mode: none
+            os: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,7 +55,7 @@ jobs:
           cache-dependency-path: src/go.sum
 
       - name: Install Go analysis prerequisites
-        if: matrix.language == 'go'
+        if: matrix.language == 'go' && runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -60,6 +65,11 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libgtk-4-dev \
             libwebkitgtk-6.0-dev
+
+      - name: Prepare embeddable frontend assets
+        if: matrix.language == 'go'
+        shell: bash
+        run: |
           mkdir -p src/frontend/dist
           printf '<!doctype html><title>CodeQL placeholder</title>\n' > src/frontend/dist/index.html
 
@@ -79,7 +89,7 @@ jobs:
       - name: Analyze
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
-          category: /language:${{ matrix.language }}
+          category: /language:${{ matrix.language }}/os:${{ runner.os }}
 
   dependency-review:
     name: Dependency review

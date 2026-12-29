@@ -2,10 +2,27 @@ package regexutil
 
 import (
 	"errors"
+	"regexp"
 	"regexp/syntax"
 	"strings"
 	"testing"
 )
+
+func TestCompiledMatchWindowKeepsFoldWidthAndCeiling(t *testing.T) {
+	for expr, width := range map[string]int{
+		"(?i)note-[0-9]{2,4}": 9,
+		"(?i)token":           7, // Kelvin sign takes three bytes.
+		".{1,3}":              12,
+	} {
+		re := regexp.MustCompile(expr)
+		if got, err := CompiledMatchWindow(re, 1024*1024); err != nil || got != width {
+			t.Fatalf("%q: bound %d, err %v, want %d", expr, got, err, width)
+		}
+		if err := ValidateCompiledBounded(re, width-1); !errors.Is(err, ErrRegexExceedsWindow) {
+			t.Fatalf("%q accepted a window below its maximum width: %v", expr, err)
+		}
+	}
+}
 
 func TestAnalyzeRejectsLookbehind(t *testing.T) {
 	_, err := Analyze([]byte(`(?<=foo)bar`), false, 1024)

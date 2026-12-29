@@ -9,6 +9,12 @@ import (
 	"testing"
 )
 
+func TestReshapeReportsUnchangedLayout(t *testing.T) {
+	if !strings.Contains(FormatNote(ModeSingleRow, Summary{}), "No INSERT") {
+		t.Fatal("no-op reshape was reported as a change")
+	}
+}
+
 func run(t *testing.T, in string, opts Options) (string, Summary) {
 	t.Helper()
 	dir := t.TempDir()

@@ -3,6 +3,7 @@ package llm
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // validateSendRequest bounds bridge-controlled fields before the service reads
@@ -65,8 +66,12 @@ func validateChatRequest(req chatRequest) error {
 		if len(message.Role) > maxMessageRoleBytes {
 			return fmt.Errorf("%w: normalized message %d role exceeds the %d-byte field limit", ErrRequestTooLarge, i+1, maxMessageRoleBytes)
 		}
-		if len(message.Content) > maxMessageContentBytes {
-			return fmt.Errorf("%w: normalized message %d content exceeds the %d-byte field limit", ErrRequestTooLarge, i+1, maxMessageContentBytes)
+		limit := maxMessageContentBytes
+		if i == len(req.Messages)-1 && message.Role == "user" && strings.HasPrefix(message.Content, workspaceContextPrefix) {
+			limit += len(workspaceContextPrefix) + maxContextBytes + len(workspaceContextEnd)
+		}
+		if len(message.Content) > limit {
+			return fmt.Errorf("%w: normalized message %d content exceeds the %d-byte field limit", ErrRequestTooLarge, i+1, limit)
 		}
 		total = saturatingByteAdd(total, int64(len(message.Role)))
 		total = saturatingByteAdd(total, int64(len(message.Content)))

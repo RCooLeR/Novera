@@ -4,19 +4,27 @@ import type { OnMount } from "@monaco-editor/react";
 
 type Ed = Parameters<OnMount>[0];
 
-let current: Ed | null = null;
+let current: { editor: Ed; workspaceInstanceId: number; tabInstanceId: number } | null = null;
 
-export function setActiveEditor(ed: Ed | null) {
-  current = ed;
+export function setActiveEditor(owner: typeof current) {
+  current = owner;
+}
+
+export function runEditorCommand(command: string, target: HTMLElement): boolean {
+  const ed = current?.editor;
+  if (!ed?.getDomNode()?.contains(target)) return false;
+  ed.focus();
+  ed.trigger("menu", command, null);
+  return true;
 }
 
 export async function runActiveEditorAction(actionId: string): Promise<boolean> {
-  const ed = current;
+  const ed = current?.editor;
   if (!ed) return false;
   try {
     ed.focus();
     const action = ed.getAction(actionId);
-    if (!action) return false;
+    if (!action?.isSupported()) return false;
     await action.run();
     return true;
   } catch {
@@ -27,6 +35,24 @@ export async function runActiveEditorAction(actionId: string): Promise<boolean> 
   }
 }
 
-export async function formatActiveDocument(): Promise<void> {
-  await runActiveEditorAction("editor.action.formatDocument");
+export async function formatEditorForSave(
+  workspaceInstanceId: number,
+  tabInstanceId: number,
+  content: string,
+  language: string,
+  tabSize: number,
+  ending: "LF" | "CRLF",
+): Promise<string | undefined> {
+  const owner = current;
+  if (owner?.workspaceInstanceId === workspaceInstanceId && owner.tabInstanceId === tabInstanceId) {
+    const action = owner.editor.getAction("editor.action.formatDocument");
+    if (action?.isSupported()) await action.run();
+    return;
+  }
+  const { formatText } = await import("./formatText");
+  return formatText(content, language, tabSize, ending);
+}
+
+export async function formatActiveDocument(): Promise<boolean> {
+  return runActiveEditorAction("editor.action.formatDocument");
 }

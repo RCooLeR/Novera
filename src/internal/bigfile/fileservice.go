@@ -1,12 +1,9 @@
 package bigfile
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -14,15 +11,17 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"novera/internal/bigfile/document"
-	"novera/internal/bigfile/regexutil"
-	"novera/internal/bigfile/search"
 	"novera/internal/bigfile/session"
+	"novera/internal/nativedialog"
 )
 
 // searchTimeout bounds a single find call so a no-match search on a huge file
 // cannot run forever. The UI shows "searching…" while it runs.
 const searchTimeout = 60 * time.Second
-const harvestRegexMatchWindow = 1 << 20
+const (
+	resolveLineExactScanBytes int64 = 8 << 20
+	resolveLineTimeout              = 5 * time.Second
+)
 
 // defaultWindowBytes is the byte budget for one editor window. The editor never
 // holds more than a few of these regardless of file size, so a 400 GB file and
@@ -30,13 +29,8 @@ const harvestRegexMatchWindow = 1 << 20
 const defaultWindowBytes = 1 << 20 // 1 MiB
 
 const (
-	// maxRowDisplayRunes collapses a long line to this many runes (+ ⋯) so a huge
-	// line (mysqldump extended INSERT) shows as one compact row, not a giant
-	// CodeMirror line that breaks the viewport.
-	maxRowDisplayRunes = 500
-	// rowDisplayBytes is how many bytes of each line are read for display before
-	// trimming to maxRowDisplayRunes (enough for 500 runes of up to 4 bytes each).
-	rowDisplayBytes = 2400
+	// Bound backward alignment on very long lines without clipping the page.
+	windowLineLookback = 2400
 	// windowLineTarget is the number of logical lines a window aims to include.
 	windowLineTarget = 2000
 )
@@ -54,7 +48,6 @@ type FileService struct {
 
 	editMu        sync.Mutex
 	preparedEdits map[string]struct{}
-	editWorkMu    sync.Mutex
 
 	sqlMu          sync.Mutex
 	sqlSummary     map[string]cachedSQLSummary // cached by file id and immutable document generation
@@ -77,27 +70,34 @@ func NewFileService() *FileService {
 
 // FileMeta describes a freshly opened file.
 type FileMeta struct {
-	FileID   string `json:"fileId"`
-	Path     string `json:"path"`
-	Size     int64  `json:"size"`
-	Encoding string `json:"encoding"`
-	Detected string `json:"detected"`
-	Binary   bool   `json:"binary"`
-	Editable bool   `json:"editable"` // UTF-8/ASCII + LF: in-window editing allowed
+	Generation                   uint64  `json:"generation"`
+	IndexDeferred                bool    `json:"indexDeferred"`
+	FileID                       string  `json:"fileId"`
+	Path                         string  `json:"path"`
+	Size                         int64   `json:"size"`
+	Encoding                     string  `json:"encoding"`
+	EncodingConfidence           float64 `json:"encodingConfidence"`
+	EncodingRequiresConfirmation bool    `json:"encodingRequiresConfirmation"`
+	EncodingOverride             string  `json:"encodingOverride"`
+	HasBOM                       bool    `json:"hasBOM"`
+	Detected                     string  `json:"detected"`
+	Binary                       bool    `json:"binary"`
+	Editable                     bool    `json:"editable"` // UTF-8/ASCII + LF: in-window editing allowed
 }
 
 // Window is a bounded, line-aligned slice of the file decoded to UTF-8, plus
 // the per-line global coordinates the editor gutter needs.
 type Window struct {
-	FileID      string  `json:"fileId"`
-	StartByte   int64   `json:"startByte"`   // global byte offset of the first line
-	NextByte    int64   `json:"nextByte"`    // feed to GetNextWindow to continue
-	Text        string  `json:"text"`        // lines joined with "\n"
-	LineOffsets []int64 `json:"lineOffsets"` // global byte offset per line
-	LineNumbers []int64 `json:"lineNumbers"` // global line number per line (approx until indexed)
-	AtBOF       bool    `json:"atBof"`
-	AtEOF       bool    `json:"atEof"`
-	Approx      bool    `json:"approx"` // line numbers are approximate (index not ready)
+	ContinuesLine bool    `json:"continuesLine"`
+	FileID        string  `json:"fileId"`
+	StartByte     int64   `json:"startByte"`   // global byte offset of the first line
+	NextByte      int64   `json:"nextByte"`    // feed to GetNextWindow to continue
+	Text          string  `json:"text"`        // lines joined with "\n"
+	LineOffsets   []int64 `json:"lineOffsets"` // global byte offset per line
+	LineNumbers   []int64 `json:"lineNumbers"` // global line number per line (approx until indexed)
+	AtBOF         bool    `json:"atBof"`
+	AtEOF         bool    `json:"atEof"`
+	Approx        bool    `json:"approx"` // line numbers are approximate (index not ready)
 }
 
 // OpenViaDialog shows a native open-file dialog and opens the chosen file. A
@@ -106,12 +106,12 @@ func (s *FileService) OpenViaDialog() (FileMeta, error) {
 	if err := s.ensureServiceRunning(); err != nil {
 		return FileMeta{}, err
 	}
-	path, err := application.Get().Dialog.OpenFile().
+	path, err := nativedialog.Selection(application.Get().Dialog.OpenFile().
 		CanChooseFiles(true).
 		SetTitle("Open file in Novera").
 		AddFilter("All files (*.*)", "*.*").
 		AddFilter("Data & dumps (*.sql, *.csv, *.tsv, *.log, *.txt, *.json)", "*.sql;*.csv;*.tsv;*.log;*.txt;*.json").
-		PromptForSingleSelection()
+		PromptForSingleSelection())
 	if err != nil {
 		return FileMeta{}, err
 	}
@@ -133,25 +133,35 @@ func (s *FileService) OpenFile(path string) (FileMeta, error) {
 		return FileMeta{}, err
 	}
 	defer f.Release()
-	m := f.Doc.Metadata()
-	return FileMeta{
-		FileID:   f.ID,
-		Path:     m.Path,
-		Size:     m.Size,
-		Encoding: m.Encoding,
-		Detected: m.FileType,
-		Binary:   m.Binary,
-		Editable: !m.Binary && editableEncoding(m.Encoding, m.LineEnding),
-	}, nil
+	return viewerFileMeta(f), nil
 }
 
-// CloseFile releases a file's resources.
+func viewerFileMeta(f *session.File) FileMeta {
+	m := f.Doc.Metadata()
+	return FileMeta{
+		Generation:                   f.Generation,
+		IndexDeferred:                f.Doc.IndexDeferred(),
+		FileID:                       f.ID,
+		Path:                         m.Path,
+		Size:                         m.Size,
+		Encoding:                     m.Encoding,
+		EncodingConfidence:           m.EncodingConfidence,
+		EncodingRequiresConfirmation: m.EncodingRequiresConfirmation,
+		EncodingOverride:             m.EncodingOverride,
+		HasBOM:                       m.HasBOM,
+		Detected:                     m.FileType,
+		Binary:                       m.Binary,
+		Editable:                     !m.Binary && m.EncodingOverride == "" && !m.EncodingRequiresConfirmation && editableEncoding(m.Encoding, m.LineEnding),
+	}
+}
+
+// CloseFile releases one OpenFile and tears down resources on the last close.
 func (s *FileService) CloseFile(fileID string) error {
 	if err := s.ensureServiceRunning(); err != nil {
 		return err
 	}
 	handle, err := s.reg.BeginClose(fileID)
-	if err != nil {
+	if err != nil || handle == nil {
 		return err
 	}
 	unblockJobs := s.jobs().blockFile(fileID)
@@ -192,6 +202,27 @@ func (s *FileService) RefreshFile(fileID string) (FileMeta, error) {
 	if err != nil {
 		return FileMeta{}, err
 	}
+	return s.refreshGeneration(fileID, transition)
+}
+
+// SetViewerEncoding reopens exactly the viewed generation for reading and
+// searching. An empty encoding restores automatic detection.
+func (s *FileService) SetViewerEncoding(fileID string, generation uint64, encoding string) (FileMeta, error) {
+	if err := s.ensureServiceRunning(); err != nil {
+		return FileMeta{}, err
+	}
+	transition, err := s.reg.BeginEncodingTransition(fileID, generation, encoding)
+	if err != nil {
+		return FileMeta{}, err
+	}
+	return s.refreshGeneration(fileID, transition)
+}
+
+func (s *FileService) refreshGeneration(fileID string, transition *session.Transition) (FileMeta, error) {
+	if transition.HasUnsavedEdits() {
+		transition.Abort()
+		return FileMeta{}, session.ErrStagedEdits
+	}
 	unblockJobs := s.jobs().blockFile(fileID)
 	defer unblockJobs()
 	s.cancelSearchRequestsForFile(fileID)
@@ -207,16 +238,7 @@ func (s *FileService) RefreshFile(fileID string) (FileMeta, error) {
 	defer f.Release()
 	s.releasePreparedEdit(fileID)
 	s.invalidateSQLSummary(fileID)
-	m := f.Doc.Metadata()
-	return FileMeta{
-		FileID:   f.ID,
-		Path:     m.Path,
-		Size:     m.Size,
-		Encoding: m.Encoding,
-		Detected: m.FileType,
-		Binary:   m.Binary,
-		Editable: !m.Binary && editableEncoding(m.Encoding, m.LineEnding),
-	}, nil
+	return viewerFileMeta(f), nil
 }
 
 // SearchHit is one match (or a not-found / timed-out / unsupported result).
@@ -235,10 +257,11 @@ type SearchHit struct {
 
 // SearchAllHit is one match in a whole-file search, with a preview line.
 type SearchAllHit struct {
-	Offset  int64  `json:"offset"`
-	Length  int    `json:"length"`
-	Line    int64  `json:"line"`
-	Preview string `json:"preview"`
+	Approximate bool   `json:"approximate"`
+	Offset      int64  `json:"offset"`
+	Length      int    `json:"length"`
+	Line        int64  `json:"line"`
+	Preview     string `json:"preview"`
 }
 
 // SearchAllResult holds up to MaxHits matches plus a truncation flag.
@@ -250,133 +273,12 @@ type SearchAllResult struct {
 	Message     string         `json:"message"`
 }
 
-// HarvestMatchesViaDialog runs a regex over the whole file and writes every
-// match, one per line, to a chosen file — e.g. extract every email or id.
-var harvestSaveDialog = saveDialog
-
-func (s *FileService) HarvestMatchesViaDialog(fileID, pattern string, caseInsensitive bool) (TransformResult, error) {
-	if err := validateServiceSearchQuery(pattern, true); err != nil {
-		return TransformResult{}, err
-	}
-	f, ok := s.reg.Get(fileID)
-	if !ok {
-		return TransformResult{}, fmt.Errorf("unknown file id %q", fileID)
-	}
-	defer f.Release()
-	if strings.TrimSpace(pattern) == "" {
-		return TransformResult{}, errors.New("enter a regex pattern")
-	}
-	enc := f.Doc.Metadata().Encoding
-	if !(enc == "" || strings.EqualFold(enc, "UTF-8")) {
-		return TransformResult{}, fmt.Errorf("regex harvest needs a UTF-8 file (this file is %s)", enc)
-	}
-	re, _, err := regexutil.CompileBounded([]byte(pattern), caseInsensitive, harvestRegexMatchWindow)
-	if err != nil {
-		return TransformResult{}, err
-	}
-	dst, err := harvestSaveDialog("Save extracted matches as", "matches.txt")
-	if err != nil || strings.TrimSpace(dst) == "" {
-		return TransformResult{}, err
-	}
-	return s.withFileJob(fileID, "Harvest regex matches", func(ctx context.Context, progress func(int64, string)) (TransformResult, error) {
-		return s.harvestMatchesToPath(ctx, f, re, caseInsensitive, dst, progress)
-	})
-}
-
-func (s *FileService) harvestMatchesToPath(ctx context.Context, f *session.File, re *regexp.Regexp, caseInsensitive bool, dst string, progress func(int64, string)) (TransformResult, error) {
-	if f == nil || f.Doc == nil {
-		return TransformResult{}, errors.New("source file is required")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := regexutil.ValidateCompiledBounded(re, harvestRegexMatchWindow); err != nil {
-		return TransformResult{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return TransformResult{}, err
-	}
-	expected, err := captureDocumentSourceExpectation(ctx, f.Doc, f.Path, nil)
-	if err != nil {
-		return TransformResult{}, err
-	}
-	verified, err := newVerifiedDocumentReader(ctx, expected, f.Doc)
-	if err != nil {
-		return TransformResult{}, err
-	}
-
-	var count int64
-	_, err = writeSafeOutputValidatedContext(ctx, f.Doc, f.Path, dst, func(out io.Writer) error {
-		bw := bufio.NewWriterSize(out, 1<<20)
-		if err := search.FindRegexp(ctx, verified, re, search.RegexOptions{
-			CaseInsensitive: caseInsensitive,
-			MaxMatchWindow:  harvestRegexMatchWindow,
-		}, func(m search.Match) error {
-			if m.Length < 0 || m.Length > harvestRegexMatchWindow {
-				return fmt.Errorf("regex match length %d is outside 0..%d", m.Length, harvestRegexMatchWindow)
-			}
-			match := make([]byte, m.Length)
-			if len(match) > 0 {
-				n, readErr := verified.ReadAt(match, m.Offset)
-				if readErr != nil && !errors.Is(readErr, io.EOF) {
-					return readErr
-				}
-				if n != len(match) {
-					return io.ErrUnexpectedEOF
-				}
-			}
-			if _, writeErr := bw.Write(flattenHarvestMatchNewlines(match)); writeErr != nil {
-				return writeErr
-			}
-			count++
-			if progress != nil && count%1000 == 0 {
-				progress(count, "matches written")
-			}
-			return bw.WriteByte('\n')
-		}); err != nil {
-			return err
-		}
-		return bw.Flush()
-	}, func(validateCtx context.Context) error {
-		return expected.validateContext(validateCtx, f.Doc, nil)
-	})
-	if err != nil {
-		return TransformResult{}, err
-	}
-	return TransformResult{OutputPath: dst, RecordsWritten: count, Note: fmt.Sprintf("%d matches", count)}, nil
-}
-
-func flattenHarvestMatchNewlines(match []byte) []byte {
-	write := 0
-	for read := 0; read < len(match); read++ {
-		switch match[read] {
-		case '\r':
-			match[write] = ' '
-			write++
-			if read+1 < len(match) && match[read+1] == '\n' {
-				read++
-			}
-		case '\n':
-			match[write] = ' '
-			write++
-		default:
-			match[write] = match[read]
-			write++
-		}
-	}
-	return match[:write]
-}
-
-const (
-	resolveLineExactScanBytes int64 = 8 << 20
-	resolveLineTimeout              = 5 * time.Second
-)
-
 // LineResolution distinguishes a real offset zero, an approximate known line
 // start, a line proven absent, an incomplete index, and a bounded-scan fallback.
 // When Exact is false and Found is true, ResolvedLine is the actual line at
 // Offset; it must not be mistaken for proof that the requested line was found.
 type LineResolution struct {
+	IndexFailed   bool  `json:"indexFailed"`
 	Offset        int64 `json:"offset"`
 	ResolvedLine  int64 `json:"resolvedLine"`
 	Exact         bool  `json:"exact"`
@@ -428,6 +330,7 @@ func (s *FileService) resolveLineContext(ctx context.Context, fileID string, lin
 
 	lookup, lookupErr := f.Doc.LookupLineStart(ctx, line, resolveLineExactScanBytes)
 	resolution := lineResolutionFromLookup(lookup, f.Doc.IndexProgress().Done)
+	resolution.IndexFailed = f.Doc.IndexFailed()
 	if lookupErr != nil {
 		if stateErr := f.Doc.ValidateUnchanged(); stateErr != nil {
 			return LineResolution{}, stateErr

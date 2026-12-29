@@ -11,6 +11,24 @@ import (
 	searchpkg "novera/internal/bigfile/search"
 )
 
+func TestSearchContinuationPreservesChunkEdges(t *testing.T) {
+	const chunk int64 = 4 << 20
+	progress := searchpkg.Progress{BytesProcessed: chunk, BytesTotal: 3 * chunk}
+	for _, tc := range []struct {
+		backward, regex bool
+		start, want     int64
+	}{
+		{false, false, 23, chunk - 12},
+		{false, true, 23, chunk},
+		{true, false, 3 * chunk, 2 * chunk},
+		{true, true, 3 * chunk, 2*chunk + harvestRegexMatchWindow},
+	} {
+		if got := searchContinuation(tc.start, progress, tc.backward, tc.regex, 4); got != tc.want {
+			t.Fatalf("%+v: got %d", tc, got)
+		}
+	}
+}
+
 // writeTempFile writes data to a temp file and returns its path.
 func writeTempFile(t *testing.T, name string, data []byte) string {
 	t.Helper()

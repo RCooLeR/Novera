@@ -19,6 +19,21 @@ func TestSingleByteCRLFIsOneBreakAcrossEverySeam(t *testing.T) {
 	}
 }
 
+func TestSingleByteScanStopsOnSelectedBreak(t *testing.T) {
+	for _, encoding := range []string{"UTF-8", "Windows-1251"} {
+		s := New(encoding)
+		var got []Break
+		emit := func(b Break) bool {
+			got = append(got, b)
+			return len(got) < 5
+		}
+		if !s.Scan([]byte("x\n\n\r"), 100, emit) || s.Scan([]byte("\n\ry\nz\n"), 104, emit) {
+			t.Fatalf("%s did not stop at the fifth break", encoding)
+		}
+		assertBreaks(t, 4, got, []Break{{101, 102}, {102, 103}, {103, 105}, {105, 106}, {107, 108}})
+	}
+}
+
 func TestUTF16BreaksAreAlignedAndSeamInvariant(t *testing.T) {
 	for _, encoding := range []string{"UTF-16LE", "UTF-16BE"} {
 		t.Run(encoding, func(t *testing.T) {

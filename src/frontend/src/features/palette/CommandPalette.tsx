@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { File as FileIcon, ChevronRight } from "lucide-react";
 import { useStore } from "../../state/store";
-import { formatActiveDocument } from "../editor";
+import { runMenuAction } from "../../app/menuActions";
 import { useDialogFocus } from "../../hooks/useDialogFocus";
 
 interface Command {
@@ -61,12 +61,13 @@ export default function CommandPalette() {
   const allFilesError = useStore((s) => s.allFilesError);
   const loadAllFiles = useStore((s) => s.loadAllFiles);
   const close = useStore((s) => s.closePalette);
+  const canCreate = useStore((s) => s.isOpen && !s.workspaceTransitioning);
 
   // Commands call actions imperatively via getState() — no whole-store
   // subscription, so the palette doesn't re-render on every store mutation.
   const [query, setQuery] = useState("");
-  const [debTerm, setDebTerm] = useState(""); // debounced file-search term
   const [sel, setSel] = useState(0);
+  const selectedRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const dialogRef = useDialogFocus(open, close, inputRef);
 
@@ -80,50 +81,58 @@ export default function CommandPalette() {
   const isCommandMode = query.startsWith(">");
   const term = isCommandMode ? query.slice(1).trim() : query.trim();
 
-  // Debounce the file-search term so the full-index scan doesn't run on every
-  // keystroke (commands are a tiny list and don't need debouncing).
-  useEffect(() => {
-    if (isCommandMode) return;
-    const id = setTimeout(() => setDebTerm(term), 120);
-    return () => clearTimeout(id);
-  }, [term, isCommandMode]);
-
   const commands = useMemo<Command[]>(() => {
     const get = useStore.getState;
     return [
-      { id: "file.open", title: "Open Folder…", run: () => void get().pickAndOpen() },
-      { id: "file.save", title: "Save File", run: () => void get().saveActive() },
-      { id: "editor.format", title: "Format Document", run: () => void formatActiveDocument() },
-      { id: "file.new", title: "New File", run: () => get().startNewFile("") },
-      { id: "folder.new", title: "New Folder", run: () => get().startNewFolder("") },
-      { id: "explorer.refresh", title: "Refresh Explorer", run: () => void get().refreshTree() },
-      { id: "view.explorer", title: "Show: Explorer", run: () => get().setView("explorer") },
+      { id: "file.open", title: "Open Folder…", run: () => runMenuAction("open_folder") },
+      { id: "file.save", title: "Save File", run: () => runMenuAction("save") },
+      { id: "file.saveAll", title: "Save All", run: () => runMenuAction("save_all") },
+      { id: "file.saveAs", title: "Save As…", run: () => runMenuAction("save_as") },
+      { id: "file.saveCopy", title: "Save Copy…", run: () => runMenuAction("save_copy") },
+      { id: "editor.format", title: "Format Document", run: () => runMenuAction("format_document") },
+      ...(canCreate ? [
+        { id: "file.new", title: "New File", run: () => runMenuAction("new_file") },
+        { id: "folder.new", title: "New Folder", run: () => runMenuAction("new_folder") },
+      ] : []),
+      { id: "explorer.refresh", title: "Refresh Files", run: () => void get().refreshTree() },
+      { id: "view.tasks", title: "Show: Tasks", run: () => get().setView("tasks") },
+      { id: "view.explorer", title: "Show: Files", run: () => get().setView("explorer") },
+      { id: "view.search", title: "Show: Search", run: () => get().setView("search") },
+      { id: "view.artifacts", title: "Show: Artifacts", run: () => get().setView("artifacts") },
       { id: "view.git", title: "Show: Source Control", run: () => get().setView("git") },
       { id: "view.db", title: "Show: Database", run: () => get().setView("db") },
       { id: "view.problems", title: "Show: Problems", run: () => get().showProblems() },
-      { id: "git.refresh", title: "Source Control: Refresh", run: () => void get().loadGitStatus() },
+      { id: "git.refresh", title: "Source Control: Refresh", run: () => {
+        if (get().workspaceTrusted) void get().loadGitStatus();
+        else get().requestWorkspaceTrust();
+      } },
+      { id: "view.settings", title: "Open Settings", run: () => get().openSettings() },
       { id: "diag.run", title: "Problems: Rescan Workspace", run: () => void get().runDiagnostics() },
       { id: "view.sidebar", title: "Toggle Sidebar", run: () => get().toggleSidebar() },
       { id: "view.panel", title: "Toggle Terminal Panel", run: () => get().togglePanel() },
-      { id: "view.assistant", title: "Toggle Assistant", run: () => get().toggleAssistant() },
-      { id: "chat.clear", title: "Assistant: Clear Conversation", run: () => get().clearChat() },
+      { id: "view.assistant", title: "Toggle Conversation", run: () => get().toggleAssistant() },
+      { id: "layout.conversation", title: "Layout: Conversation first", run: () => get().setLayoutPreset("conversation") },
+      { id: "layout.workspace", title: "Layout: Workspace first", run: () => get().setLayoutPreset("workspace") },
+      { id: "layout.only", title: "Layout: Workspace only", run: () => get().showWorkspaceOnly() },
+      { id: "layout.reset", title: "Layout: Reset", run: () => get().resetLayout() },
+      { id: "chat.clear", title: "Assistant: Clear Conversation…", run: () => get().requestClearChat() },
     ];
-  }, []);
+  }, [canCreate]);
 
   const fileResults = useMemo(() => {
-    if (isCommandMode) return [];
-    const q = debTerm.toLowerCase();
+    if (isCommandMode || loadingAllFiles || allFilesError) return [];
+    const q = term.toLowerCase();
     if (!q) return allFiles.slice(0, 50); // empty query: just show the first 50
     const scored: { f: string; score: number }[] = [];
     for (const f of allFiles) {
       // Cheap reject before the costlier scoring pass.
       if (!isSubsequence(q, f.toLowerCase())) continue;
-      const score = fuzzyScore(debTerm, f);
+      const score = fuzzyScore(term, f);
       if (score >= 0) scored.push({ f, score });
     }
     scored.sort((a, b) => b.score - a.score);
     return scored.slice(0, 50).map((r) => r.f);
-  }, [allFiles, debTerm, isCommandMode]);
+  }, [allFiles, allFilesError, loadingAllFiles, term, isCommandMode]);
 
   const commandResults = useMemo(() => {
     if (!isCommandMode) return [];
@@ -139,6 +148,10 @@ export default function CommandPalette() {
   useEffect(() => {
     if (sel >= count) setSel(count > 0 ? count - 1 : 0);
   }, [count, sel]);
+
+  useLayoutEffect(() => {
+    if (open) selectedRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [open, sel, term, fileResults, commandResults]);
 
   if (!open) return null;
 
@@ -182,8 +195,10 @@ export default function CommandPalette() {
           onChange={(e) => {
             setQuery(e.target.value);
             setSel(0);
+            if (isCommandMode && !e.target.value.startsWith(">")) void loadAllFiles();
           }}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
             if (e.key === "ArrowDown") {
               e.preventDefault();
               setSel((i) => Math.min(i + 1, Math.max(count - 1, 0)));
@@ -199,7 +214,7 @@ export default function CommandPalette() {
         <div id="command-palette-results" className="palette__list" role="listbox">
           {count === 0 &&
             (isCommandMode ? (
-              <div className="palette__empty">No matches</div>
+              <div className="palette__empty">No matching commands</div>
             ) : loadingAllFiles ? (
               <div className="palette__empty">Indexing files…</div>
             ) : allFilesError ? (
@@ -210,12 +225,13 @@ export default function CommandPalette() {
                 </button>
               </div>
             ) : (
-              <div className="palette__empty">No matches</div>
+              <div className="palette__empty">No matches among indexed workspace files</div>
             ))}
           {isCommandMode
             ? commandResults.map((c, i) => (
                 <div
                   id={`command-palette-option-${i}`}
+                  ref={i === sel ? selectedRef : undefined}
                   key={c.id}
                   className={`palette__item ${i === sel ? "selected" : ""}`}
                   role="option"
@@ -233,6 +249,7 @@ export default function CommandPalette() {
             : fileResults.map((f, i) => (
                 <div
                   id={`command-palette-option-${i}`}
+                  ref={i === sel ? selectedRef : undefined}
                   key={f}
                   className={`palette__item ${i === sel ? "selected" : ""}`}
                   role="option"
@@ -250,6 +267,14 @@ export default function CommandPalette() {
                 </div>
               ))}
         </div>
+        {!isCommandMode && (
+          <div className="palette__empty" role="status">
+            {!loadingAllFiles && allFiles.length >= 8000 ? "Index limited to the first 8,000 files. " : ""}
+            Common dependency, output, and cache folders are available in Files.{" "}
+            {!loadingAllFiles && !allFilesError &&
+              <button className="btn btn--link" onClick={() => void loadAllFiles()}>Refresh index</button>}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"novera/internal/buildinfo"
+	"novera/internal/nativedialog"
 )
 
 // Shell exposes host/OS interactions that require the running application
@@ -33,8 +35,8 @@ const (
 // nativeCloseGate is the native half of the close-decision handshake. The
 // renderer's asynchronously mirrored dirty bit is deliberately not consulted:
 // every fresh native close is cancelled until the renderer answers a nonce
-// from its current Zustand snapshot. A matching clean answer grants only a
-// short replay window; missing, malformed, stale, and dirty answers fail closed.
+// from its current Zustand snapshot. Only a matching clean answer or explicit
+// confirmation in the native recovery dialog can grant a short quit replay.
 type nativeCloseGate struct {
 	mu                   sync.Mutex
 	now                  func() time.Time
@@ -43,6 +45,9 @@ type nativeCloseGate struct {
 	authorizationTimeout time.Duration
 	pendingNonce         string
 	pendingUntil         time.Time
+	pendingTimer         *time.Timer
+	recoveryNonce        string
+	showRecovery         func(string)
 	authorizedUntil      time.Time
 	authorizedPasses     uint8
 }
@@ -113,13 +118,12 @@ func (g *nativeCloseGate) requestClose() (bool, *nativeCloseRequest) {
 	g.authorizedUntil = time.Time{}
 	g.authorizedPasses = 0
 
-	if g.pendingNonce != "" && now.Before(g.pendingUntil) {
+	if g.recoveryNonce != "" || (g.pendingNonce != "" && (g.pendingTimer != nil || now.Before(g.pendingUntil))) {
 		// The original native close is already cancelled and its renderer
 		// decision is still in flight. Do not create duplicate responders.
 		return false, nil
 	}
-	g.pendingNonce = ""
-	g.pendingUntil = time.Time{}
+	g.clearPendingLocked()
 
 	nonce, err := g.makeNonce()
 	if err != nil || nonce == "" {
@@ -127,7 +131,59 @@ func (g *nativeCloseGate) requestClose() (bool, *nativeCloseRequest) {
 	}
 	g.pendingNonce = nonce
 	g.pendingUntil = now.Add(g.requestTTL())
+	if g.showRecovery != nil {
+		g.pendingTimer = time.AfterFunc(g.requestTTL(), func() { g.offerRecovery(nonce) })
+	}
 	return false, &nativeCloseRequest{Nonce: nonce}
+}
+
+func (g *nativeCloseGate) clearPendingLocked() {
+	if g.pendingTimer != nil {
+		g.pendingTimer.Stop()
+		g.pendingTimer = nil
+	}
+	g.pendingNonce = ""
+	g.pendingUntil = time.Time{}
+}
+
+// A timeout can only open a native prompt. Retire the renderer nonce first
+// so even a late clean response cannot decide for the user.
+func (g *nativeCloseGate) offerRecovery(nonce string) {
+	g.mu.Lock()
+	if nonce == "" || nonce != g.pendingNonce || g.clock().Before(g.pendingUntil) {
+		g.mu.Unlock()
+		return
+	}
+	g.clearPendingLocked()
+	g.recoveryNonce = nonce
+	g.mu.Unlock()
+	g.showRecovery(nonce)
+}
+
+// Stop the response timer before the native staged-edit dialog takes over.
+// Late renderer responses and repeated close clicks cannot decide this prompt.
+func (g *nativeCloseGate) holdForStagedReview(nonce string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if nonce == "" || nonce != g.pendingNonce || !g.clock().Before(g.pendingUntil) {
+		return false
+	}
+	g.clearPendingLocked()
+	g.recoveryNonce = nonce
+	return true
+}
+
+func (g *nativeCloseGate) finishRecovery(nonce string, quit bool) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if nonce == "" || nonce != g.recoveryNonce {
+		return false
+	}
+	g.recoveryNonce = ""
+	if quit {
+		g.authorizeLocked(g.clock())
+	}
+	return quit
 }
 
 func (g *nativeCloseGate) resolve(nonce string, hasUnsavedResources bool) nativeCloseResolution {
@@ -136,25 +192,25 @@ func (g *nativeCloseGate) resolve(nonce string, hasUnsavedResources bool) native
 
 	now := g.clock()
 	if g.pendingNonce == "" || nonce == "" || nonce != g.pendingNonce || !now.Before(g.pendingUntil) {
-		// A stale answer must not disturb a newer in-flight request.
-		if g.pendingNonce != "" && !now.Before(g.pendingUntil) {
-			g.pendingNonce = ""
-			g.pendingUntil = time.Time{}
-		}
+		// A stale answer must not cancel a scheduled recovery prompt or
+		// disturb a newer in-flight request.
 		return nativeCloseStale
 	}
 
-	g.pendingNonce = ""
-	g.pendingUntil = time.Time{}
+	g.clearPendingLocked()
 	if hasUnsavedResources {
 		return nativeCloseBlocked
 	}
+	g.authorizeLocked(now)
+	return nativeCloseAuthorized
+}
+
+func (g *nativeCloseGate) authorizeLocked(now time.Time) {
 	g.authorizedUntil = now.Add(g.authorizationTTL())
 	// App.Quit first traverses ShouldQuit, then App.cleanup closes the main
 	// window and traverses WindowClosing. Bound the permit to those two native
 	// gates as well as a short deadline so it cannot become a general bypass.
 	g.authorizedPasses = nativeCloseReplayPasses
-	return nativeCloseAuthorized
 }
 
 func (s *Shell) requestNativeClose() (bool, *nativeCloseRequest) {
@@ -193,7 +249,7 @@ func parseNativeCloseDecision(data any) (nonce string, hasUnsavedResources bool,
 }
 
 // SetUnsavedResources mirrors the renderer's aggregate dirty-resource state
-// for native diagnostics. Native close authorization does not trust this
+// for Windows session-end queries. Normal close authorization never trusts this
 // asynchronous mirror; it uses the nonce-based live renderer handshake above.
 func (s *Shell) SetUnsavedResources(unsaved bool) {
 	s.unsavedResources.Store(unsaved)
@@ -212,25 +268,21 @@ func (s *Shell) BuildInfo() buildinfo.Info {
 // SelectFolder opens a native directory picker and returns the chosen absolute
 // path. An empty string means the user cancelled.
 func (s *Shell) SelectFolder() (string, error) {
-	dir, err := application.Get().Dialog.OpenFile().
+	return nativedialog.Selection(application.Get().Dialog.OpenFile().
 		CanChooseDirectories(true).
 		CanChooseFiles(false).
 		CanCreateDirectories(true).
 		SetTitle("Open Folder").
-		PromptForSingleSelection()
-	if err != nil {
-		return "", err
-	}
-	return dir, nil
+		PromptForSingleSelection())
 }
 
 // SaveTextFile opens a native Save dialog seeded with suggestedName and writes
 // content to the chosen path. Returns the path, or "" if the user cancelled.
 func (s *Shell) SaveTextFile(suggestedName, content string) (string, error) {
-	path, err := application.Get().Dialog.SaveFile().
+	path, err := nativedialog.Selection(application.Get().Dialog.SaveFile().
 		SetFilename(suggestedName).
 		CanCreateDirectories(true).
-		PromptForSingleSelection()
+		PromptForSingleSelection())
 	if err != nil {
 		return "", err
 	}
@@ -243,18 +295,12 @@ func (s *Shell) SaveTextFile(suggestedName, content string) (string, error) {
 	return path, nil
 }
 
-// writeTextAtomic stages a user-selected text export beside its destination,
-// syncs the complete bytes, and publishes only after every write succeeds. A
-// failed save therefore leaves an existing destination intact. When replacing
-// a regular file, retain its permission bits instead of silently resetting it.
+// Table and database exports are snapshots. Never overwrite an existing
+// file, even if another writer creates the destination while we are saving.
 func writeTextAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	perm := os.FileMode(0o644)
-	if info, err := os.Stat(path); err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("refusing to replace non-regular destination %q", path)
-		}
-		perm = info.Mode().Perm()
+	if _, err := os.Lstat(path); err == nil {
+		return errors.New("export destination exists, choose a new file name")
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -270,9 +316,6 @@ func writeTextAtomic(path string, data []byte) error {
 		}
 		_ = os.Remove(tmp)
 	}()
-	if err := f.Chmod(perm); err != nil {
-		return err
-	}
 	if _, err := f.Write(data); err != nil {
 		return err
 	}
@@ -283,15 +326,15 @@ func writeTextAtomic(path string, data []byte) error {
 		return err
 	}
 	closed = true
-	if err := replaceExportFile(tmp, path); err != nil {
+	if err := publishNewExport(tmp, path); err != nil {
 		return err
 	}
 	return syncExportDirectory(dir, path)
 }
 
-// OpenExternal opens a web/mail URL in the OS default handler. Only http(s) and
-// mailto are allowed; file/UNC and other schemes are rejected so a crafted
-// target can't trigger SMB/NTLM auth or launch arbitrary local handlers.
+// OpenExternal is Novera's link handler. Its allowlist applies to calls
+// through this service. Wails also exposes its own Browser.OpenURL runtime
+// primitive, so keep untrusted content out of the renderer's execution context.
 func (s *Shell) OpenExternal(target string) error {
 	target = strings.TrimSpace(target)
 	if strings.HasPrefix(target, "\\\\") || strings.HasPrefix(target, "//") {
@@ -327,7 +370,7 @@ func safeMailto(u *url.URL) string {
 		}
 	}
 	if enc := safe.Encode(); enc != "" {
-		out.RawQuery = enc
+		out.RawQuery = strings.ReplaceAll(enc, "+", "%20")
 	}
 	return out.String()
 }

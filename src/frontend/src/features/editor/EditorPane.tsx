@@ -1,21 +1,23 @@
-import { useEffect, useRef, useState } from "react";
-import Editor, { DiffEditor } from "@monaco-editor/react";
-import type { OnMount } from "@monaco-editor/react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { DiffEditor, Editor } from "@monaco-editor/react";
+import type { BeforeMount, OnMount } from "@monaco-editor/react";
 import { monaco } from "./monaco";
-import { useStore } from "../../state/store";
+import { useStore, type Tab } from "../../state/store";
 import { setActiveEditor } from "./editorBridge";
-// BigFileView and DbQueryView are imported by file, not through their feature
-// index: those indexes are part of the startup graph, so going through them
-// would pull both views out of this lazily loaded chunk into the entry.
-import DbQueryView from "../db/DbQueryView";
-import BigFileView from "../bigfile/viewer/BigFileView";
-import { TableView } from "../table";
+import { editorModelPath, isTextEditorTab, type EditorModelEntry, type EditorModels } from "./editorModels";
 import ConfirmModal from "../../components/ConfirmModal";
-import { errMessage, Shell } from "../../api/services";
+import { useResolvedTheme } from "../../hooks/useResolvedTheme";
+import { convertLineEnding, lineEnding } from "../../lib/workspace/lineEndings";
 
 const MONO = "Cascadia Code, JetBrains Mono, Consolas, monospace";
 
 type EditorInstance = Parameters<OnMount>[0];
+
+function setModelLineEnding(model: NonNullable<ReturnType<EditorInstance["getModel"]>>, ending: "LF" | "CRLF") {
+  if (model.getEOL() !== (ending === "CRLF" ? "\r\n" : "\n")) {
+    model.pushEOL(ending === "CRLF" ? monaco.editor.EndOfLineSequence.CRLF : monaco.editor.EndOfLineSequence.LF);
+  }
+}
 
 function applyReveal(ed: EditorInstance, line: number, column: number) {
   ed.revealLineInCenter(line);
@@ -23,71 +25,92 @@ function applyReveal(ed: EditorInstance, line: number, column: number) {
   ed.focus();
 }
 
-export default function EditorPane() {
-  const tab = useStore((s) => s.tabs.find((t) => t.path === s.activePath) ?? null);
-  const root = useStore((s) => s.root);
-  const updateContent = useStore((s) => s.updateContent);
-  const saveActive = useStore((s) => s.saveActive);
+function knownLineEnding(entry: EditorModelEntry | undefined, content: string) {
+  return entry?.content === content ? entry.ending : lineEnding(content);
+}
+
+export default function EditorPane({ tab, workspaceInstanceId, models }: {
+  tab: Tab;
+  workspaceInstanceId: number;
+  models: EditorModels;
+}) {
+  const theme = `novera-${useResolvedTheme()}`;
   const overwriteStaleTab = useStore((s) => s.overwriteStaleTab);
   const reloadTab = useStore((s) => s.reloadTab);
-  const setStatus = useStore((s) => s.setStatus);
+  const requestSaveCopy = useStore((s) => s.requestSaveCopy);
+  const openDiskDiff = useStore((s) => s.openDiskDiff);
+  const workspaceTransitioning = useStore((s) => s.workspaceTransitioning);
   const settings = useStore((s) => s.settings);
   const pendingReveal = useStore((s) => s.pendingReveal);
   const clearReveal = useStore((s) => s.clearReveal);
   const editorRef = useRef<EditorInstance | null>(null);
+  const applyingStoreText = useRef(false);
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
   const [conflictAction, setConflictAction] = useState<"reload" | "overwrite" | null>(null);
+  const modelPath = editorModelPath(workspaceInstanceId, tab);
+  const ending = useMemo(() => knownLineEnding(models.get(modelPath), tab.content), [modelPath, models, tab.content]);
+  const savedEnding = useMemo(() => lineEnding(tab.savedContent), [tab.savedContent]);
+  const needsEndingChoice = ending === "Mixed EOL" || ending === "CR";
+
+  const syncModel = (editor: EditorInstance, entry: EditorModelEntry, content: string, sourceEnding: typeof ending, savedEnding: typeof ending) => {
+    applyingStoreText.current = true;
+    try {
+      const mixed = sourceEnding === "Mixed EOL" || sourceEnding === "CR";
+      if (!mixed) setModelLineEnding(entry.model, (sourceEnding ?? savedEnding) === "CRLF" ? "CRLF" : "LF");
+      if (entry.content !== content) {
+        if (editor.getOption(monaco.editor.EditorOption.readOnly)) editor.setValue(content);
+        else {
+          editor.pushUndoStop();
+          editor.executeEdits("novera", [{ range: entry.model.getFullModelRange(), text: content, forceMoveMarkers: true }]);
+          editor.pushUndoStop();
+        }
+        entry.content = content;
+        entry.ending = sourceEnding;
+      }
+    } finally {
+      applyingStoreText.current = false;
+    }
+  };
 
   useEffect(() => {
     setConflictAction(null);
-  }, [tab?.instanceId]);
+  }, [modelPath]);
 
-  // Keep the editor bridge pointed at a live file editor (cleared for non-files).
-  useEffect(() => {
-    if (!tab || tab.kind !== "file" || tab.binary || tab.tooLarge) setActiveEditor(null);
-  }, [tab]);
-
-  // Drop the bridge handle (and our ref) when the pane unmounts so a later
-  // Format command can't run against a disposed editor.
-  useEffect(
+  // Capture the view while the old editor still has its model attached.
+  useLayoutEffect(
     () => () => {
+      const entry = models.get(modelPath);
+      const editor = editorRef.current;
+      if (entry && editor?.getModel() === entry.model) entry.viewState = editor.saveViewState();
       setActiveEditor(null);
       editorRef.current = null;
     },
-    [],
+    [modelPath, models],
   );
 
   // Reveal a line/column when search (or anything) requests it on the active file.
   useEffect(() => {
-    if (!pendingReveal || !tab || tab.kind !== "file" || pendingReveal.path !== tab.path) return;
+    if (!pendingReveal || !isTextEditorTab(tab) || pendingReveal.path !== tab.path) return;
     const ed = editorRef.current;
-    if (!ed) return;
+    if (!ed || ed.getModel() !== models.get(modelPath)?.model) return;
     const { line, column } = pendingReveal;
     const id = setTimeout(() => {
       applyReveal(ed, line, column);
       clearReveal();
     }, 0);
     return () => clearTimeout(id);
-  }, [pendingReveal, tab, clearReveal]);
+  }, [pendingReveal, tab, clearReveal, modelPath, models]);
 
-  if (!tab) {
-    return <div className="editor-placeholder">Select a file from the explorer to start editing</div>;
-  }
-
-  if (tab.kind === "db" && tab.connId) {
-    return <DbQueryView key={tab.connId} connId={tab.connId} />;
-  }
-
-  if (tab.kind === "table" && tab.rel) {
-    return <TableView key={tab.rel} rel={tab.rel} sourceVersion={tab.sourceVersion} />;
-  }
+  useLayoutEffect(() => {
+    const editor = editorRef.current;
+    const entry = models.get(modelPath);
+    if (editor && entry && editor.getModel() === entry.model) syncModel(editor, entry, tab.content, ending, savedEnding);
+  }, [modelPath, models, tab.content, ending, savedEnding, workspaceTransitioning]);
 
   if (tab.kind === "diff") {
-    if (tab.binary) {
-      return <div className="editor-placeholder">{tab.name} is binary — diff not shown.</div>;
-    }
     return (
       <DiffEditor
-        theme="novera-dark"
+        theme={theme}
         language={tab.language}
         original={tab.diffOld ?? ""}
         modified={tab.diffNew ?? ""}
@@ -103,59 +126,66 @@ export default function EditorPane() {
     );
   }
 
-  // Too large for Monaco, or binary: stream it through the big-file engine
-  // (windowed text with real line numbers + search/goto, or a hex view). The
-  // engine opens by absolute path, so resolve it against the workspace root.
-  if (tab.tooLarge || tab.binary) {
-    const abs = root ? `${root}/${tab.path}` : tab.path;
-    return (
-      <BigFileView
-        key={tab.path}
-        abs={abs}
-        name={tab.name}
-        tabPath={tab.path}
-        binaryHint={tab.binary}
-        sourceVersion={tab.sourceVersion}
-        staleOnDisk={tab.staleOnDisk}
-      />
-    );
-  }
+  const currentTab = (state: ReturnType<typeof useStore.getState>) =>
+    state.workspaceInstanceId === workspaceInstanceId
+      ? state.tabs.find((item) => item.instanceId === tab.instanceId && item.path === tab.path && isTextEditorTab(item))
+      : undefined;
 
-  const onMount: OnMount = (editor) => {
-    editorRef.current = editor;
-    setActiveEditor(editor);
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-      const fmt = useStore.getState().settings?.editor.formatOnSave;
-      const action = fmt ? editor.getAction("editor.action.formatDocument") : null;
-      if (action) {
-        void action.run().finally(() => void useStore.getState().saveActive());
-      } else {
-        void saveActive();
-      }
-    });
-    const pr = useStore.getState().pendingReveal;
-    if (pr && tab && pr.path === tab.path) {
-      applyReveal(editor, pr.line, pr.column);
-      useStore.getState().clearReveal();
-    }
+  const beforeMount: BeforeMount = () => {
+    if (models.has(modelPath)) return;
+    const current = currentTab(useStore.getState()) ?? tab;
+    const model = monaco.editor.createModel(current.content, current.language, monaco.Uri.parse(modelPath));
+    models.set(modelPath, { model, viewState: null, content: current.content, ending: lineEnding(current.content) });
   };
 
-  const saveConflictCopy = async () => {
-    const submittedContent = tab.content;
-    try {
-      const destination = await Shell.SaveTextFile(`${tab.name}.local-copy`, submittedContent);
-      if (destination) setStatus(`Saved a copy of the local editor version to ${destination}`, "success");
-    } catch (error) {
-      setStatus(`Could not save a copy: ${errMessage(error)}`, "error");
+  const onMount: OnMount = (editor) => {
+    const state = useStore.getState();
+    const current = currentTab(state);
+    const entry = models.get(modelPath);
+    if (!current || state.activePath !== tab.path || !entry || editor.getModel() !== entry.model) return;
+
+    // The wrapper reuses existing models without applying the initial value.
+    // A reload may have updated the store while this tab was out of view.
+    const currentEnding = knownLineEnding(entry, current.content);
+    syncModel(editor, entry, current.content, currentEnding, currentEnding === null ? lineEnding(current.savedContent) : null);
+    if (entry.viewState) editor.restoreViewState(entry.viewState);
+
+    editorRef.current = editor;
+    setActiveEditor({ editor, workspaceInstanceId, tabInstanceId: tab.instanceId });
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
+      const state = useStore.getState();
+      if (state.activePath !== tab.path || !currentTab(state) || state.workspaceTransitioning) return;
+      if (tab.recovery) state.requestSaveCopy("as", tab.path);
+      else void state.saveTab(tab.path);
+    });
+    const pr = state.pendingReveal;
+    if (pr?.path === tab.path) {
+      applyReveal(editor, pr.line, pr.column);
+      state.clearReveal();
     }
   };
 
   return (
     <div className="editorwrap">
+      {workspaceTransitioning && <div className="disk-banner" role="status">Changing workspaces…</div>}
+      {tab.recovery && <div className="disk-banner">
+        <span>Recovered draft from <bdi>{tab.recovery.originalPath}</bdi>. Save it to a new file.</span>
+        <button type="button" className="btn" disabled={workspaceTransitioning} onClick={() => requestSaveCopy("as", tab.path)}>Save As…</button>
+      </div>}
+      {needsEndingChoice && (
+        <div className="disk-banner" role="status">
+          <span>Choose line endings before editing this file. The change stays in your draft until you save.</span>
+          <button type="button" className="btn" disabled={workspaceTransitioning} onClick={() => useStore.getState().updateContent(tab.path, convertLineEnding(tab.content, "LF"))}>Use LF</button>
+          <button type="button" className="btn" disabled={workspaceTransitioning} onClick={() => useStore.getState().updateContent(tab.path, convertLineEnding(tab.content, "CRLF"))}>Use CRLF</button>
+        </div>
+      )}
       {tab.staleOnDisk && (
         <div className="disk-banner">
-          <span>This file changed on disk. Your editor version is preserved.</span>
-          <button className="btn" onClick={() => void saveConflictCopy()}>
+          <span>The disk version changed or is unavailable. Your editor version is preserved.</span>
+          <button className="btn" onClick={() => void openDiskDiff(tab.path)} disabled={workspaceTransitioning || !tab.staleRevision}>
+            Compare…
+          </button>
+          <button className="btn" onClick={() => requestSaveCopy("copy", tab.path)} disabled={workspaceTransitioning}>
             Save Copy…
           </button>
           <button className="btn" onClick={() => setConflictAction("reload")}>
@@ -187,34 +217,47 @@ export default function EditorPane() {
       )}
       <div className="editorwrap__editor">
         <Editor
-          theme="novera-dark"
-          path={tab.path}
+          key={modelPath}
+          theme={theme}
+          path={modelPath}
           language={tab.language}
-          value={tab.content}
-          onChange={(v) => updateContent(tab.path, v ?? "")}
+          keepCurrentModel
+          saveViewState={false}
+          beforeMount={beforeMount}
+          onChange={(value) => {
+            const state = useStore.getState();
+            const current = currentTab(state);
+            const entry = models.get(modelPath);
+            if (applyingStoreText.current || !entry || !current) return;
+            entry.content = value ?? "";
+            entry.ending = entry.model.getEOL() === "\r\n" ? "CRLF" : "LF";
+            if (needsEndingChoice || state.workspaceTransitioning || current.sourceVersion !== tab.sourceVersion) return;
+            state.updateContent(tab.path, entry.content);
+          }}
           onMount={onMount}
           options={{
-        fontSize: settings?.editor.fontSize ?? 13,
-        tabSize: settings?.editor.tabSize ?? 4,
-        insertSpaces: true,
-        wordWrap: settings?.editor.wordWrap ? "on" : "off",
-        minimap: { enabled: settings?.editor.minimap ?? true, renderCharacters: false },
-        fontFamily: MONO,
-        fontLigatures: true,
-        smoothScrolling: true,
-        cursorSmoothCaretAnimation: "on",
-        cursorBlinking: "smooth",
-        automaticLayout: true,
-        scrollBeyondLastLine: false,
-        renderWhitespace: "selection",
-        renderLineHighlight: "all",
-        bracketPairColorization: { enabled: true },
-        guides: { bracketPairs: true, indentation: true },
-        stickyScroll: { enabled: true },
-        linkedEditing: true,
-        formatOnPaste: true,
-        suggestSelection: "first",
-        "semanticHighlighting.enabled": true,
+            readOnly: workspaceTransitioning || needsEndingChoice,
+            fontSize: settings?.editor.fontSize ?? 13,
+            tabSize: settings?.editor.tabSize ?? 4,
+            insertSpaces: true,
+            wordWrap: settings?.editor.wordWrap ? "on" : "off",
+            minimap: { enabled: settings?.editor.minimap ?? true, renderCharacters: false },
+            fontFamily: MONO,
+            fontLigatures: true,
+            smoothScrolling: !reducedMotion,
+            cursorSmoothCaretAnimation: reducedMotion ? "off" : "on",
+            cursorBlinking: reducedMotion ? "solid" : "smooth",
+            automaticLayout: true,
+            scrollBeyondLastLine: false,
+            renderWhitespace: "selection",
+            renderLineHighlight: "all",
+            bracketPairColorization: { enabled: true },
+            guides: { bracketPairs: true, indentation: true },
+            stickyScroll: { enabled: true },
+            linkedEditing: true,
+            formatOnPaste: true,
+            suggestSelection: "first",
+            "semanticHighlighting.enabled": true,
             scrollbar: { verticalScrollbarSize: 11, horizontalScrollbarSize: 11 },
             padding: { top: 10 },
           }}

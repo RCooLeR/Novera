@@ -41,6 +41,8 @@ jobs:
         include:
           - target: windows-amd64
             os: windows-latest
+          - target: windows-arm64
+            os: windows-latest
           - target: darwin-universal
             os: macos-latest
           - target: linux-amd64
@@ -56,15 +58,14 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
+          cache: false
           cache-dependency-path: src/go.sum
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: src/frontend/package-lock.json
+          package-manager-cache: false
 
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
@@ -87,15 +88,20 @@ jobs:
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+          identifier='[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*'
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-${identifier})?(\+${identifier})?$ ]]; then
             echo "::error::Release tag must be vMAJOR.MINOR.PATCH with an optional SemVer suffix"
+            exit 1
+          fi
+          if [[ "$version" == "0.1.0-dev" || "$(git rev-parse HEAD)" != "$GITHUB_SHA" || -n "$(git status --porcelain)" ]]; then
+            echo "::error::Release identity requires a non-development version and clean checkout at GITHUB_SHA"
             exit 1
           fi
           echo "NOVERA_BUILD_VERSION=$version" >> "$GITHUB_ENV"
           echo "NOVERA_BUILD_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
           echo "NOVERA_BUILD_DATE=$(git show -s --format=%cI "$GITHUB_SHA")" >> "$GITHUB_ENV"
           channel=stable
-          if [[ "$version" == *-* ]]; then
+          if [[ "${version%%+*}" == *-* ]]; then
             channel=prerelease
           fi
           echo "NOVERA_BUILD_CHANNEL=$channel" >> "$GITHUB_ENV"
@@ -104,6 +110,10 @@ jobs:
       - name: Build Windows app
         if: matrix.target == 'windows-amd64'
         run: task build
+
+      - name: Build native Windows ARM64 app
+        if: matrix.target == 'windows-arm64'
+        run: task windows:build ARCH=arm64
 
       - name: Build macOS app bundle
         if: matrix.target == 'darwin-universal'
@@ -114,15 +124,18 @@ jobs:
         run: task build
 
       - name: Create Windows archive
-        if: matrix.target == 'windows-amd64'
+        if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
+          $target = $env:MATRIX_TARGET.Replace('-', '_')
           $stage = "dist/windows/Novera"
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item "bin/Novera.exe" "$stage/Novera.exe"
           Copy-Item "README.md" "$stage/README.md"
           New-Item -ItemType Directory -Force "dist/release" | Out-Null
-          Compress-Archive -Path $stage -DestinationPath "dist/release/Novera_${{ github.ref_name }}_windows_amd64.zip" -Force
+          Compress-Archive -Path $stage -DestinationPath "dist/release/Novera_${env:GITHUB_REF_NAME}_${target}.zip" -Force
 
       - name: Create macOS archive
         if: matrix.target == 'darwin-universal'
@@ -136,20 +149,48 @@ jobs:
           mkdir -p dist/linux/Novera dist/release
           cp bin/Novera dist/linux/Novera/Novera
           cp README.md dist/linux/Novera/README.md
-          cp src/build/appicon.png dist/linux/Novera/Novera.png
+          cp bin/desktop/appicon.png dist/linux/Novera/Novera.png
           if [ -f src/build/linux/Novera.desktop ]; then
             cp src/build/linux/Novera.desktop dist/linux/Novera/Novera.desktop
           fi
           tar -czf "dist/release/Novera_${GITHUB_REF_NAME}_linux_amd64.tar.gz" -C dist/linux Novera
 
-      - name: Generate CycloneDX SBOM for packaged artifact
+      - name: Generate CycloneDX SBOM for application binaries
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
-          path: dist/release
+          path: bin
           format: cyclonedx-json
-          output-file: dist/release/Novera_${{ github.ref_name }}_${{ matrix.target }}.cdx.json
+          output-file: dist/release/Novera_${{ github.ref_name }}_${{ matrix.target }}_runtime.cdx.json
           upload-artifact: false
           upload-release-assets: false
+
+      - name: Generate CycloneDX SBOM for renderer dependencies
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: src/frontend/package-lock.json
+          format: cyclonedx-json
+          output-file: dist/release/Novera_${{ github.ref_name }}_${{ matrix.target }}_renderer.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Check dependency inventories before upload
+        shell: bash
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          node <<'JS'
+          const fs = require("node:fs");
+          const prefix = "dist/release/Novera_" + process.env.GITHUB_REF_NAME + "_" + process.env.MATRIX_TARGET;
+          const load = kind => JSON.parse(fs.readFileSync(prefix + "_" + kind + ".cdx.json", "utf8")).components ?? [];
+          const runtime = load("runtime");
+          const renderer = load("renderer");
+          if (!runtime.some(c => c.purl?.startsWith("pkg:golang/"))) throw Error("Missing Go package inventory");
+          const lock = JSON.parse(fs.readFileSync("src/frontend/package-lock.json", "utf8"));
+          for (const name of ["dompurify", "react", "monaco-editor"]) {
+            const version = lock.packages["node_modules/" + name].version;
+            if (!renderer.some(c => c.name === name && c.version === version)) throw Error("Missing locked package " + name);
+          }
+          JS
 
       - name: Record target build environment
         shell: bash
@@ -174,7 +215,7 @@ jobs:
           if-no-files-found: error
 
   goreleaser:
-    name: Publish GitHub release
+    name: Prepare draft GitHub release
     runs-on: ubuntu-24.04
     needs: package
     timeout-minutes: 20
@@ -192,17 +233,24 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
-          path: dist/release
+          path: ${{ runner.temp }}/novera-release-assets
           merge-multiple: true
 
       - name: Generate checksums
-        working-directory: dist/release
-        run: sha256sum * > checksums.txt
+        working-directory: ${{ runner.temp }}/novera-release-assets
+        run: |
+          set -euo pipefail
+          test ! -e checksums.txt
+          for asset in windows_amd64.zip windows_arm64.zip darwin_universal.zip linux_amd64.tar.gz; do
+            test -s "Novera_${GITHUB_REF_NAME}_${asset}"
+          done
+          sha256sum -- * > ../release-checksums.txt
+          mv ../release-checksums.txt checksums.txt
 
       - name: Attest release artifacts and evidence
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/release/*
+          subject-path: ${{ runner.temp }}/novera-release-assets/*
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
@@ -212,3 +260,4 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NOVERA_RELEASE_ASSETS: ${{ runner.temp }}/novera-release-assets

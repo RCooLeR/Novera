@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, Archive, ArchiveRestore, FileQuestion, RefreshCw, Trash2 } from "lucide-react";
+import ConfirmModal from "../../components/ConfirmModal";
 import { useStore } from "../../state/store";
+import "./artifacts.css";
 
 const baseName = (p: string) => p.replace(/\\/g, "/").split("/").filter(Boolean).pop() || p;
 
@@ -24,11 +26,15 @@ export default function ArtifactsView() {
   const deleteArtifact = useStore((s) => s.deleteArtifact);
   const openFile = useStore((s) => s.openFile);
   const workspaceTransitioning = useStore((s) => s.workspaceTransitioning);
+  const workspaceInstanceId = useStore((s) => s.workspaceInstanceId);
+  const [removing, setRemoving] = useState<{ id: string; workspace: number; path: string } | null>(null);
   const [showArchived, setShowArchived] = useState(false);
 
   useEffect(() => {
     void loadArtifacts();
-  }, [loadArtifacts]);
+    setRemoving(null);
+    setShowArchived(false);
+  }, [loadArtifacts, workspaceInstanceId]);
 
   const visible = artifacts.filter((a) => a.archived === showArchived);
 
@@ -37,17 +43,18 @@ export default function ArtifactsView() {
       <div className="artifacts__bar">
         <button
           className={`artifacts__filter ${!showArchived ? "active" : ""}`}
+          aria-pressed={!showArchived}
           onClick={() => setShowArchived(false)}
         >
           Active
         </button>
         <button
           className={`artifacts__filter ${showArchived ? "active" : ""}`}
+          aria-pressed={showArchived}
           onClick={() => setShowArchived(true)}
         >
           Archived
         </button>
-        <span style={{ flex: 1 }} />
         <button className="icon-btn" title="Refresh" aria-label="Refresh artifacts" disabled={workspaceTransitioning} onClick={() => void loadArtifacts()}>
           <RefreshCw size={13} />
         </button>
@@ -61,7 +68,7 @@ export default function ArtifactsView() {
         <div className="artifacts__empty">
           {showArchived
             ? "No archived artifacts."
-            : "No artifacts yet. The agent can register outputs with create_artifact, or save the active file from the editor."}
+            : "No artifacts yet. Open a saved file and choose Save File as Artifact from the Tools menu."}
         </div>
       ) : (
         <div className="artifacts__list">
@@ -74,7 +81,7 @@ export default function ArtifactsView() {
                 onClick={() => void openFile(a.path, baseName(a.path))}
               >
                 <span className={`artifacts__kind kind--${a.kind}`}>{a.kind}</span>
-                <span className="artifacts__title">{a.title}</span>
+                <span className="artifacts__title" title={a.title}>{a.title}</span>
                 {a.missing ? (
                   <FileQuestion size={13} className="artifacts__warn" />
                 ) : a.stale ? (
@@ -82,17 +89,18 @@ export default function ArtifactsView() {
                 ) : null}
               </button>
               <div className="artifacts__meta">
-                <span className="artifacts__path">{a.path}</span>
+                <span className="artifacts__path" title={a.path}>{a.path}</span>
                 <span className="artifacts__time">{ago(a.updatedAt)}</span>
               </div>
               {a.sources && a.sources.length > 0 && (
-                <div className="artifacts__lineage" title="Derived from">
-                  ← {a.sources.join(", ")}
+                <div className="artifacts__lineage" title={a.sources.join(", ")}>
+                  From {a.sources.join(", ")}
                 </div>
               )}
+              {(a.stale || a.missing) && (
+                <span className="artifacts__stale">{a.missing ? "File missing" : "Source changed"}</span>
+              )}
               <div className="artifacts__actions">
-                {a.stale && !a.missing && <span className="artifacts__stale">source changed</span>}
-                <span style={{ flex: 1 }} />
                 <button
                   className="icon-btn"
                   title={a.archived ? "Restore" : "Archive"}
@@ -107,7 +115,7 @@ export default function ArtifactsView() {
                   title="Remove from registry (keeps the file)"
                   aria-label={`Remove ${a.title} from the artifact registry`}
                   disabled={workspaceTransitioning}
-                  onClick={() => void deleteArtifact(a.id)}
+                  onClick={() => setRemoving({ id: a.id, workspace: workspaceInstanceId, path: a.path })}
                 >
                   <Trash2 size={13} />
                 </button>
@@ -115,6 +123,21 @@ export default function ArtifactsView() {
             </div>
           ))}
         </div>
+      )}
+      <p className="artifacts__registry">Saved in <code>.novera/artifacts.json</code> in this workspace.</p>
+      {removing && removing.workspace === workspaceInstanceId && (
+        <ConfirmModal
+          title="Remove artifact from the registry?"
+          body={<>The file <bdi>{removing.path}</bdi> will stay in the workspace.</>}
+          confirmLabel="Remove entry"
+          danger
+          confirmDisabled={workspaceTransitioning || !artifacts.some((a) => a.id === removing.id && a.path === removing.path)}
+          onConfirm={() => {
+            setRemoving(null);
+            if (useStore.getState().workspaceInstanceId === removing.workspace) void deleteArtifact(removing.id);
+          }}
+          onCancel={() => setRemoving(null)}
+        />
       )}
     </div>
   );

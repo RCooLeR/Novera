@@ -1,17 +1,19 @@
 import type { StateCreator } from "zustand";
-import { Db, errMessage, type DbProfile, type DbTable } from "../../api/services";
+import { Db, errMessage, type DbProfile, type DbTable, type DbTestResult } from "../../api/services";
 import type { DbCredentialStatus } from "../../lib/db/dbCredential";
 import { nextTabInstanceId } from "../operations";
 import { inFlightDbCreates, enqueueDbMutation, loadAuthoritativeDatabaseState } from "../dbState";
+import { createDbQuerySlice, type DbQuerySlice } from "../dbQueryRequest";
 import type { Tab, State } from "../storeTypes";
 
-export interface DbSlice {
+export interface DbSlice extends DbQuerySlice {
   // database
   dbProfiles: DbProfile[];
   dbCredentialStatuses: Record<string, DbCredentialStatus>;
   dbError: string | null;
   activeDbId: string | null;
   dbTables: DbTable[];
+  dbTablesError: string;
   dbTablesLoading: boolean; // tables for the active connection are being fetched
   dbSql: Record<string, string>;
   dbHistory: Record<string, string[]>;
@@ -19,11 +21,12 @@ export interface DbSlice {
   loadDbProfiles: () => Promise<void>;
   saveDbProfile: (p: DbProfile) => Promise<DbProfile | null>;
   deleteDbProfile: (id: string) => Promise<void>;
-  testDb: (id: string) => Promise<void>;
+  testDb: (id: string) => Promise<DbTestResult>;
   selectDb: (id: string) => Promise<void>;
   openDbTable: (id: string, table: DbTable) => Promise<void>;
   openDbQuery: (id: string) => void;
   setDbSql: (id: string, sql: string) => void;
+  clearDbHistory: (id: string) => void;
   pushDbHistory: (id: string, sql: string) => void;
 }
 
@@ -31,12 +34,14 @@ let dbSelectionGeneration = 0;
 let dbPreviewRequestCounter = 0;
 let latestDbPreviewRequest = 0;
 
-export const createDbSlice: StateCreator<State, [], [], DbSlice> = (set, get) => ({
+export const createDbSlice: StateCreator<State, [], [], DbSlice> = (set, get, store) => ({
+  ...createDbQuerySlice(set, get, store),
   dbProfiles: [],
   dbCredentialStatuses: {},
   dbError: null,
   activeDbId: null,
   dbTables: [],
+  dbTablesError: "",
   dbTablesLoading: false,
   dbSql: {},
   dbHistory: {},
@@ -66,6 +71,15 @@ export const createDbSlice: StateCreator<State, [], [], DbSlice> = (set, get) =>
       }
       try {
         const outcome = await Db.SaveProfileReconciled(p);
+        if (p.id) {
+          // An edit can retarget the same profile ID to a different database.
+          // Keep the unsent draft, but discard old results and execution state.
+          const { [p.id]: _query, ...dbQueries } = get().dbQueries;
+          const { [p.id]: _history, ...dbHistory } = get().dbHistory;
+          const tabs = get().tabs.map((tab) => tab.kind === "db" && tab.connId === p.id
+            ? { ...tab, name: `${outcome.profile.name} · SQL` } : tab);
+          set({ dbQueries, dbHistory, tabs });
+        }
         await get().loadDbProfiles();
         if (outcome.finalizationWarning) get().setStatus(outcome.finalizationWarning, "error");
         return outcome.profile;
@@ -94,20 +108,25 @@ export const createDbSlice: StateCreator<State, [], [], DbSlice> = (set, get) =>
       try {
         const outcome = await Db.DeleteProfileReconciled(id);
         if (!outcome.deleted) throw new Error("The database connection was not deleted.");
-      const st = get();
-      const tabs = st.tabs.filter((t) => t.path !== `db:${id}`);
-      const { [id]: _removed, ...dbSql } = st.dbSql; // drop the dead id's SQL draft
-      set({
-        tabs,
-        dbSql,
-        activeDbId: st.activeDbId === id ? null : st.activeDbId,
-        dbTables: st.activeDbId === id ? [] : st.dbTables,
-        // Clear the loading flag too — otherwise an in-flight selectDb for this id
-        // resolves into a now-false activeDbId guard and leaves it stuck true.
-        dbTablesLoading: st.activeDbId === id ? false : st.dbTablesLoading,
-        // Fall back to the last remaining tab (same rule confirmDelete uses).
-        activePath: st.activePath === `db:${id}` ? (tabs[tabs.length - 1]?.path ?? null) : st.activePath,
-      });
+        const st = get();
+        const tabs = st.tabs.filter((t) => t.path !== `db:${id}`);
+        const { [id]: _removed, ...dbSql } = st.dbSql;
+        const { [id]: _query, ...dbQueries } = st.dbQueries;
+        const { [id]: _history, ...dbHistory } = st.dbHistory;
+        set({
+          tabs,
+          dbSql,
+          dbHistory,
+          dbQueries,
+          dbTablesError: st.activeDbId === id ? "" : st.dbTablesError,
+          activeDbId: st.activeDbId === id ? null : st.activeDbId,
+          dbTables: st.activeDbId === id ? [] : st.dbTables,
+          // Clear the loading flag too — otherwise an in-flight selectDb for this id
+          // resolves into a now-false activeDbId guard and leaves it stuck true.
+          dbTablesLoading: st.activeDbId === id ? false : st.dbTablesLoading,
+          // Fall back to the last remaining tab (same rule confirmDelete uses).
+          activePath: st.activePath === `db:${id}` ? (tabs[tabs.length - 1]?.path ?? null) : st.activePath,
+        });
         await get().loadDbProfiles();
         if (outcome.finalizationWarning) get().setStatus(outcome.finalizationWarning, "error");
       } catch (e) {
@@ -121,15 +140,21 @@ export const createDbSlice: StateCreator<State, [], [], DbSlice> = (set, get) =>
     try {
       const res = await Db.TestProfile(id);
       get().setStatus(res.message, res.ok ? "success" : "error");
+      return res;
     } catch (e) {
-      get().setStatus(errMessage(e), "error");
+      const message = errMessage(e);
+      get().setStatus(message, "error");
+      return { ok: false, message };
     }
   },
 
   selectDb: async (id: string) => {
     const generation = ++dbSelectionGeneration;
     latestDbPreviewRequest = ++dbPreviewRequestCounter;
-    set({ activeDbId: id, dbTables: [], dbTablesLoading: true });
+    const profile = get().dbProfiles.find((p) => p.id === id);
+    const supported = profile?.kind === "sqlite";
+    set({ activeDbId: id, dbTables: [], dbTablesError: "", dbTablesLoading: supported });
+    if (!supported) return;
     try {
       const tables = await Db.ListTables(id);
       if (dbSelectionGeneration === generation && get().activeDbId === id) {
@@ -137,7 +162,7 @@ export const createDbSlice: StateCreator<State, [], [], DbSlice> = (set, get) =>
       }
     } catch (e) {
       if (dbSelectionGeneration === generation && get().activeDbId === id) {
-        set({ dbTablesLoading: false });
+        set({ dbTablesLoading: false, dbTablesError: errMessage(e) });
         get().setStatus(errMessage(e), "error");
       }
     }
@@ -146,6 +171,7 @@ export const createDbSlice: StateCreator<State, [], [], DbSlice> = (set, get) =>
   openDbTable: async (id: string, table: DbTable) => {
     if (get().activeDbId !== id) return;
     const selectionGeneration = dbSelectionGeneration;
+    const drafts = get().dbSql;
     const previewRequest = ++dbPreviewRequestCounter;
     latestDbPreviewRequest = previewRequest;
     try {
@@ -159,8 +185,15 @@ export const createDbSlice: StateCreator<State, [], [], DbSlice> = (set, get) =>
       ) {
         return;
       }
-      get().setDbSql(id, sql);
+      if (get().dbSql !== drafts && !get().tabs.some((tab) => tab.kind === "db" && tab.connId === id)) return;
       get().openDbQuery(id);
+      const draft = get().dbSql[id];
+      if (draft?.trim() && draft !== sql) {
+        get().patchDbQuery(id, { preview: sql });
+      } else {
+        get().setDbSql(id, sql);
+        get().patchDbQuery(id, { preview: "" });
+      }
     } catch (e) {
       if (
         dbSelectionGeneration === selectionGeneration &&
@@ -192,15 +225,20 @@ export const createDbSlice: StateCreator<State, [], [], DbSlice> = (set, get) =>
       };
       set({ tabs: [...st.tabs, tab] });
     }
-    set({ activePath: key });
+    set({ activePath: key, activePane: "workspace", sidebarDrawerOpen: false });
   },
 
   setDbSql: (id: string, sql: string) => set((st) => ({ dbSql: { ...st.dbSql, [id]: sql } })),
 
+  clearDbHistory: (id: string) => set((st) => {
+    const { [id]: _removed, ...dbHistory } = st.dbHistory;
+    return { dbHistory };
+  }),
+
   pushDbHistory: (id: string, sql: string) =>
     set((st) => {
       const q = sql.trim();
-      if (!q) return {};
+      if (!q || q.length > 32_768) return {};
       const prev = (st.dbHistory[id] ?? []).filter((s) => s !== q);
       return { dbHistory: { ...st.dbHistory, [id]: [q, ...prev].slice(0, 20) } };
     }),

@@ -54,6 +54,14 @@ func TestSplitByTableWritesOutputsAndManifest(t *testing.T) {
 	if manifest.Operation != summary.Operation || len(manifest.Outputs) != 2 {
 		t.Fatalf("manifest = %#v", manifest)
 	}
+	if manifest.SourcePath != "dump.sql" || manifest.ManifestPath != filepath.Base(summary.ManifestPath) {
+		t.Fatal("manifest disclosed an absolute source or destination path")
+	}
+	for i, table := range manifest.Outputs {
+		if table.OutputPath != filepath.Base(summary.Outputs[i].OutputPath) || !filepath.IsAbs(summary.Outputs[i].OutputPath) {
+			t.Fatalf("expected portable path and full receipt for %s", table.Name)
+		}
+	}
 }
 
 func TestSplitByTableWritesSHA256EvidenceWhenRequested(t *testing.T) {
@@ -223,7 +231,7 @@ func TestPreflightWritePathsReportsSourceAliasBeforeExistingOutput(t *testing.T)
 	manifestPath := filepath.Join(dir, "manifest.json")
 
 	t.Run("direct path", func(t *testing.T) {
-		err := preflightWritePaths(sourcePath, manifestPath, []TableRange{{
+		err := preflightWritePaths(t.Context(), sourcePath, manifestPath, []TableRange{{
 			Name:       "direct",
 			OutputPath: sourcePath,
 		}})
@@ -240,7 +248,7 @@ func TestPreflightWritePathsReportsSourceAliasBeforeExistingOutput(t *testing.T)
 		if err := os.Link(sourcePath, aliasPath); err != nil {
 			t.Skipf("hard links unavailable: %v", err)
 		}
-		err := preflightWritePaths(sourcePath, manifestPath, []TableRange{{
+		err := preflightWritePaths(t.Context(), sourcePath, manifestPath, []TableRange{{
 			Name:       "hard-link",
 			OutputPath: aliasPath,
 		}})

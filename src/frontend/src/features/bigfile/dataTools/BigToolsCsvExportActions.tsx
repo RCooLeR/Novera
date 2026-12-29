@@ -26,8 +26,9 @@ export default function BigToolsCsvExportActions({
             checked={numberKeys}
             onChange={(event) => onNumberKeysChange(event.target.checked)}
           />{" "}
-          numeric JSON keys
+          Write numeric values as JSON numbers
         </label>
+        {numberKeys && <span className="bigtools__hint">Some readers round long numbers. Leave this off for identifiers.</span>}
       </div>
       <div className="bigtools__row">
         <button type="button" className="btn" disabled={disabled} onClick={onExportJSONL}>

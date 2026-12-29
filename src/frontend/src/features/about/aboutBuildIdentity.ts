@@ -11,5 +11,6 @@ export type BuildIdentity = {
 
 export function buildIdentityText(info: BuildIdentity): string {
   const dirty = info.dirty ? ", locally modified" : "";
-  return `${info.productName} ${info.version} · ${info.channel} · commit ${info.commit}${dirty} · built ${info.buildDate}`;
+  const built = info.buildDate && info.buildDate !== "unknown" ? " · built " + info.buildDate : "";
+  return `${info.productName} ${info.version} · ${info.channel} · commit ${info.commit}${dirty}${built}`;
 }

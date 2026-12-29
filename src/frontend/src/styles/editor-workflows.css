@@ -1,0 +1,6 @@
+.save-copy-modal .modal__input { display: block; width: 100%; margin-top: 6px; }
+.draft-recovery-modal__paths { max-height: min(32vh, 240px); margin-block: 8px; overflow-y: auto; overflow-wrap: anywhere; }
+.editorwrap .disk-banner { flex-wrap: wrap; }
+.terminal-view { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.terminal-view .term { flex: 1; min-height: 0; }
+.terminal-view__notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }

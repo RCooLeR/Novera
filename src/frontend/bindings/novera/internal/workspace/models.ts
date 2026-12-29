@@ -63,6 +63,7 @@ export class Diagnostic {
 export class DiagnosticsResult {
     "items": Diagnostic[];
     "fileCount": number;
+    "skipped"?: number;
     "truncated": boolean;
 
     /** Creates a new DiagnosticsResult instance. */
@@ -90,6 +91,35 @@ export class DiagnosticsResult {
             $$parsedSource["items"] = $$createField0_0($$parsedSource["items"]);
         }
         return new DiagnosticsResult($$parsedSource as Partial<DiagnosticsResult>);
+    }
+}
+
+export class DraftRecoverySnapshot {
+    "lease": string;
+    "drafts": RecoveryDraft[];
+
+    /** Creates a new DraftRecoverySnapshot instance. */
+    constructor($$source: Partial<DraftRecoverySnapshot> = {}) {
+        if (!("lease" in $$source)) {
+            this["lease"] = "";
+        }
+        if (!("drafts" in $$source)) {
+            this["drafts"] = [];
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new DraftRecoverySnapshot instance from a string or object.
+     */
+    static createFrom($$source: any = {}): DraftRecoverySnapshot {
+        const $$createField1_0 = $$createType3;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("drafts" in $$parsedSource) {
+            $$parsedSource["drafts"] = $$createField1_0($$parsedSource["drafts"]);
+        }
+        return new DraftRecoverySnapshot($$parsedSource as Partial<DraftRecoverySnapshot>);
     }
 }
 
@@ -123,7 +153,7 @@ export class DumpExtractResult {
      * Creates a new DumpExtractResult instance from a string or object.
      */
     static createFrom($$source: any = {}): DumpExtractResult {
-        const $$createField0_0 = $$createType2;
+        const $$createField0_0 = $$createType4;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("outputs" in $$parsedSource) {
             $$parsedSource["outputs"] = $$createField0_0($$parsedSource["outputs"]);
@@ -365,6 +395,47 @@ export class Info {
 }
 
 /**
+ * RecoveryDraft is an unsaved regular text buffer held in the running host.
+ * Detached drafts can only be saved to a new destination.
+ */
+export class RecoveryDraft {
+    "path": string;
+    "revision": string;
+    "encoding": string;
+    "content": string;
+    "detached": boolean;
+
+    /** Creates a new RecoveryDraft instance. */
+    constructor($$source: Partial<RecoveryDraft> = {}) {
+        if (!("path" in $$source)) {
+            this["path"] = "";
+        }
+        if (!("revision" in $$source)) {
+            this["revision"] = "";
+        }
+        if (!("encoding" in $$source)) {
+            this["encoding"] = "";
+        }
+        if (!("content" in $$source)) {
+            this["content"] = "";
+        }
+        if (!("detached" in $$source)) {
+            this["detached"] = false;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new RecoveryDraft instance from a string or object.
+     */
+    static createFrom($$source: any = {}): RecoveryDraft {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new RecoveryDraft($$parsedSource as Partial<RecoveryDraft>);
+    }
+}
+
+/**
  * SearchMatch is one matching line.
  */
 export class SearchMatch {
@@ -376,7 +447,7 @@ export class SearchMatch {
     "line": number;
 
     /**
-     * 1-based, rune index
+     * 1-based, UTF-16 code units
      */
     "column": number;
     "text": string;
@@ -414,6 +485,7 @@ export class SearchMatch {
 export class SearchResult {
     "matches": SearchMatch[];
     "fileCount": number;
+    "skipped"?: number;
     "truncated": boolean;
 
     /** Creates a new SearchResult instance. */
@@ -435,7 +507,7 @@ export class SearchResult {
      * Creates a new SearchResult instance from a string or object.
      */
     static createFrom($$source: any = {}): SearchResult {
-        const $$createField0_0 = $$createType4;
+        const $$createField0_0 = $$createType6;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("matches" in $$parsedSource) {
             $$parsedSource["matches"] = $$createField0_0($$parsedSource["matches"]);
@@ -484,6 +556,11 @@ export class TableInfoResult {
  * TablePage is one window of a tabular file.
  */
 export class TablePage {
+    /**
+     * release with CloseTable when leaving this page
+     */
+    "readerId"?: string;
+    "columnsTruncated"?: boolean;
     "path": string;
     "sheet": string;
     "columns": string[];
@@ -551,14 +628,14 @@ export class TablePage {
      * Creates a new TablePage instance from a string or object.
      */
     static createFrom($$source: any = {}): TablePage {
-        const $$createField2_0 = $$createType2;
-        const $$createField3_0 = $$createType5;
+        const $$createField4_0 = $$createType4;
+        const $$createField5_0 = $$createType7;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("columns" in $$parsedSource) {
-            $$parsedSource["columns"] = $$createField2_0($$parsedSource["columns"]);
+            $$parsedSource["columns"] = $$createField4_0($$parsedSource["columns"]);
         }
         if ("rows" in $$parsedSource) {
-            $$parsedSource["rows"] = $$createField3_0($$parsedSource["rows"]);
+            $$parsedSource["rows"] = $$createField5_0($$parsedSource["rows"]);
         }
         return new TablePage($$parsedSource as Partial<TablePage>);
     }
@@ -658,7 +735,9 @@ export class WriteResult {
 // Private type creation functions
 const $$createType0 = Diagnostic.createFrom;
 const $$createType1 = $Create.Array($$createType0);
-const $$createType2 = $Create.Array($Create.Any);
-const $$createType3 = SearchMatch.createFrom;
-const $$createType4 = $Create.Array($$createType3);
-const $$createType5 = $Create.Array($$createType2);
+const $$createType2 = RecoveryDraft.createFrom;
+const $$createType3 = $Create.Array($$createType2);
+const $$createType4 = $Create.Array($Create.Any);
+const $$createType5 = SearchMatch.createFrom;
+const $$createType6 = $Create.Array($$createType5);
+const $$createType7 = $Create.Array($$createType4);

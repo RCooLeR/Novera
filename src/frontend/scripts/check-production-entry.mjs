@@ -1,4 +1,12 @@
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
+
+const files = await readdir(new URL("../dist/", import.meta.url), { recursive: true });
+if (files.some((name) => /(^|[\\/])Inter-Medium\.ttf$/i.test(name))) {
+  throw new Error("Unused Inter font must stay outside the desktop bundle");
+}
+for (const image of ["novera-logo.png", "novera-loader-logo.png", "novera-loader-bg.jpg"]) {
+  if (!files.includes(image)) throw new Error("Missing desktop artwork " + image);
+}
 
 const [html, manifestSource] = await Promise.all([
   readFile(new URL("../dist/index.html", import.meta.url), "utf8"),

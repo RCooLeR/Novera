@@ -61,6 +61,41 @@ func TestExactOffsetToLineWithinEnforcesCompleteScanBudget(t *testing.T) {
 	}
 }
 
+func TestExactOffsetToLineWithinUsesBoundedSequentialAnchors(t *testing.T) {
+	doc := openDocumentBytes(t, []byte("one\ntwo\nthree\nfour\nfive\n"))
+	buildDocumentIndexForNavigationTest(t, doc)
+	for _, test := range []struct{ offset, line int64 }{{4, 2}, {8, 3}, {12, 3}, {16, 4}} {
+		line, ok, err := doc.ExactOffsetToLineWithin(test.offset, 8)
+		if err != nil || !ok || line != test.line {
+			t.Fatalf("at %d = %d, %v, %v, want line %d", test.offset, line, ok, err, test.line)
+		}
+	}
+	if _, ok, err := doc.ExactOffsetToLineWithin(10, 8); err != nil || ok {
+		t.Fatalf("backward jump exceeded its budget: %v, %v", ok, err)
+	}
+}
+
+func TestLookupLineStartResumesAcrossUTF16AndCRLFSeams(t *testing.T) {
+	for _, encoding := range []string{"UTF-16LE", "UTF-16BE"} {
+		for _, budget := range []int64{5, 6, 7} {
+			data := encodeNavigationUTF16(encoding, []rune("a\r\nb"), true)
+			doc := openDocumentBytes(t, data)
+			buildDocumentIndexForNavigationTest(t, doc)
+			first, err := doc.LookupLineStart(t.Context(), 2, budget)
+			if err != nil || first.Status != LineStartLookupLimited || first.Line != 1 {
+				t.Fatalf("%s limit %d, first = %+v, %v", encoding, budget, first, err)
+			}
+			second, err := doc.LookupLineStart(t.Context(), 2, budget)
+			if err != nil || second.Status != LineStartLookupExact || second.Offset != 8 {
+				t.Fatalf("%s limit %d, resumed = %+v, %v", encoding, budget, second, err)
+			}
+			if line, ok, err := doc.ExactOffsetToLineWithin(8, 0); err != nil || !ok || line != 2 {
+				t.Fatalf("%s limit %d, memo = %d, %v, %v", encoding, budget, line, ok, err)
+			}
+		}
+	}
+}
+
 func TestUTF16NavigationIgnoresUnalignedPatternsAndCombinesCRLF(t *testing.T) {
 	for _, encodingName := range []string{"UTF-16LE", "UTF-16BE"} {
 		t.Run(encodingName, func(t *testing.T) {

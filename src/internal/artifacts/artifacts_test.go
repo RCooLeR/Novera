@@ -95,3 +95,28 @@ func TestCreateArtifactRejectsMissingFile(t *testing.T) {
 		t.Error("expected error registering a non-existent file")
 	}
 }
+
+func TestOnlyNewRegistryDirectoriesGetIgnoreRules(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		root := t.TempDir()
+		dir := filepath.Join(root, ".novera")
+		path := filepath.Join(dir, ".gitignore")
+		expected := "*\n"
+		if existing {
+			expected = "custom-rule\n"
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(expected), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := prepareRegistryDirectory(dir); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != expected {
+			t.Fatalf("existing=%v: unexpected ignore rules %q (%v)", existing, got, err)
+		}
+	}
+}

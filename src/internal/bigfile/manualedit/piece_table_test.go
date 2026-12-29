@@ -105,6 +105,38 @@ func TestPieceTableInsertAtEnd(t *testing.T) {
 	}
 }
 
+func TestPieceTableRepeatedInsertMatchesByteModel(t *testing.T) {
+	src := memReaderAtSize{data: []byte("ab")}
+	pt := NewPieceTable(src.Size())
+	want := bytes.Clone(src.data)
+	for i, edit := range []Edit{
+		{Start: 1, End: 1, Text: []byte("xyz")},
+		{Start: 1, End: 1, Text: []byte("!")},   // before the first added byte
+		{Start: 2, End: 2, Text: []byte("XY")},  // inside the added span
+		{Start: 1, End: 3, Text: []byte("123")}, // keep the tail of that span
+		{Start: 2, End: 5},
+		{Start: 0, End: 0, Text: []byte("π")},
+		{Start: 0, End: 0, Text: []byte("+")},
+	} {
+		if err := pt.Replace(edit.Start, edit.End, edit.Text); err != nil {
+			t.Fatalf("edit %d: %v", i, err)
+		}
+		want = bytes.Join([][]byte{want[:edit.Start], edit.Text, want[edit.End:]}, nil)
+		if pt.Size() != int64(len(want)) {
+			t.Fatalf("edit %d: size = %d, want %d", i, pt.Size(), len(want))
+		}
+		got, err := pt.ReadRange(src, 0, pt.Size())
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("edit %d: read = %q, %v, want %q", i, got, err, want)
+		}
+		var out nopSyncBuffer
+		n, err := pt.WriteTo(t.Context(), src, &out, WriteOptions{})
+		if err != nil || n != pt.Size() || !bytes.Equal(out.Bytes(), want) {
+			t.Fatalf("edit %d: wrote %d bytes %q, %v, want %q", i, n, out.Bytes(), err, want)
+		}
+	}
+}
+
 func TestPieceTableDeleteRange(t *testing.T) {
 	src := []byte("one two three")
 	pt := NewPieceTable(int64(len(src)))

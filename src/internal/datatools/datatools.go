@@ -6,15 +6,15 @@
 package datatools
 
 import (
-	"bufio"
 	"context"
-	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
 	"math"
-	"regexp"
 	"strconv"
 	"strings"
+
+	"novera/internal/bigfile/plugins/csv"
 )
 
 // --- CSV schema inference ---
@@ -51,8 +51,18 @@ func classifyValue(v string) kind {
 	if t == "" {
 		return kEmpty
 	}
+	if t != v || strings.HasPrefix(t, "+") {
+		return kText
+	}
+	digits := strings.TrimPrefix(t, "-")
+	if len(digits) > 1 && digits[0] == '0' && digits[1] != '.' {
+		return kText
+	}
 	if _, err := strconv.ParseInt(t, 10, 64); err == nil {
 		return kInt
+	}
+	if !strings.ContainsAny(t, ".eE") && len(digits) > 0 && digits[0] >= '0' && digits[0] <= '9' {
+		return kText
 	}
 	if f, err := strconv.ParseFloat(t, 64); err == nil && !math.IsInf(f, 0) && !math.IsNaN(f) {
 		return kFloat
@@ -105,10 +115,10 @@ func InferCSVSchema(r io.Reader, comma rune, maxRows int) (SchemaResult, error) 
 	if maxRows <= 0 {
 		maxRows = 200
 	}
-	cr := csv.NewReader(r)
-	cr.Comma = comma
-	cr.FieldsPerRecord = -1
-	cr.LazyQuotes = true
+	cr, err := csv.NewTableReader(r, comma)
+	if err != nil {
+		return SchemaResult{}, err
+	}
 	header, err := cr.Read()
 	if err == io.EOF {
 		return SchemaResult{Columns: []SchemaColumn{}}, nil
@@ -125,10 +135,6 @@ func InferCSVSchema(r io.Reader, comma rune, maxRows int) (SchemaResult, error) 
 	scanned := 0
 	truncated := false
 	for {
-		if scanned >= maxRows {
-			truncated = true
-			break
-		}
 		rec, e := cr.Read()
 		if e == io.EOF {
 			break
@@ -136,11 +142,12 @@ func InferCSVSchema(r io.Reader, comma rune, maxRows int) (SchemaResult, error) 
 		if e != nil {
 			return SchemaResult{}, fmt.Errorf("read CSV data record %d: %w", scanned+1, e)
 		}
+		if scanned >= maxRows {
+			truncated = true
+			break
+		}
 		for i := 0; i < n; i++ {
-			v := ""
-			if i < len(rec) {
-				v = rec[i]
-			}
+			v := rec[i]
 			if strings.TrimSpace(v) == "" {
 				nulls[i]++
 				continue
@@ -187,16 +194,8 @@ type DumpSummary struct {
 	Truncated    bool        `json:"truncated"` // stopped at the byte cap
 }
 
-var (
-	reCreate     = regexp.MustCompile("(?i)^\\s*CREATE\\s+(?:DEFINER\\s*=\\s*\\S+\\s+)?TABLE(?:\\s+IF\\s+NOT\\s+EXISTS)?\\s+`?([A-Za-z0-9_.$-]+)`?")
-	reInsert     = regexp.MustCompile("(?i)^\\s*INSERT\\s+(?:IGNORE\\s+)?INTO\\s+`?([A-Za-z0-9_.$-]+)`?")
-	reCopyHeader = regexp.MustCompile(`(?i)^\s*COPY\s+([\w.$"]+)`)
-)
-
-// AnalyzeSQLDump scans a SQL dump line-by-line (comment-aware) and inventories
-// its tables and CREATE/INSERT statements. It only runs the regexes on lines
-// that begin with CREATE/INSERT, so even million-line dumps scan quickly.
-// maxBytes > 0 caps the scan (Truncated is set if hit); 0 means the whole file.
+// AnalyzeSQLDump inventories the supported statements in a SQL dump. A
+// positive maxBytes bounds the scan to complete statements within that cap.
 func AnalyzeSQLDump(r io.Reader, maxBytes int64) (DumpSummary, error) {
 	return AnalyzeSQLDumpContext(context.Background(), r, maxBytes)
 }
@@ -205,74 +204,61 @@ func AnalyzeSQLDump(r io.Reader, maxBytes int64) (DumpSummary, error) {
 // It retains only a bounded statement prefix while draining arbitrarily large
 // extended-INSERT lines.
 func AnalyzeSQLDumpContext(ctx context.Context, r io.Reader, maxBytes int64) (DumpSummary, error) {
+	return scanDump(ctx, r, maxBytes, nil)
+}
+
+func scanDump(ctx context.Context, r io.Reader, maxBytes int64, visit func(string, int64, int64) error) (DumpSummary, error) {
 	if maxBytes > 0 && maxBytes < math.MaxInt64 {
 		r = io.LimitReader(r, maxBytes+1)
 	}
-	br := bufio.NewReaderSize(r, 256<<10)
+	d := newDumpScanner(ctx, r, true)
 	var sum DumpSummary
 	idx := map[string]int{}
-	var offset int64
-	inBlock := false // inside a /* ... */ block comment
-	inCopy := false  // inside a pg_dump COPY … FROM stdin data block
-
+	if err := checkContext(ctx); err != nil {
+		return sum, err
+	}
+	sample, _ := d.br.Peek(4096)
+	sum.Mysqldump = strings.Contains(strings.ToLower(string(sample)), "mysqldump")
 	for {
-		lineBytes, bytesRead, err := readSQLLinePrefix(ctx, br)
-		line := string(lineBytes)
-		lineOff := offset
-		offset += bytesRead
-		if offset < 4096 && strings.Contains(strings.ToLower(line), "mysqldump") {
-			sum.Mysqldump = true
+		stmt, err := d.next()
+		if maxBytes > 0 && d.offset > maxBytes {
+			sum.Truncated = true
+			return sum, nil
 		}
-
-		trimmed := strings.TrimSpace(line)
-		switch {
-		case inCopy:
-			// Skip COPY data rows entirely; the block ends at a lone "\.".
-			if trimmed == `\.` {
-				inCopy = false
-			}
-		case inBlock:
-			if strings.Contains(line, "*/") {
-				inBlock = false
-			}
-		case strings.HasPrefix(trimmed, "--"), strings.HasPrefix(trimmed, "#"):
-			// line comment — skip
-		case strings.HasPrefix(trimmed, "/*") && !strings.Contains(trimmed, "*/"):
-			inBlock = true
-		default:
-			// Cheap prefix gate before the regex (avoids regex on data-value lines).
-			switch {
-			case len(trimmed) >= 6 && strings.EqualFold(trimmed[:6], "CREATE"):
-				if m := reCreate.FindStringSubmatch(line); m != nil {
-					sum.CreateTables++
-					recordTable(&sum, idx, m[1], lineOff, true)
-				}
-			case len(trimmed) >= 6 && strings.EqualFold(trimmed[:6], "INSERT"):
-				if m := reInsert.FindStringSubmatch(line); m != nil {
-					sum.InsertTables++
-					recordTable(&sum, idx, m[1], lineOff, false)
-				}
-			case len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "COPY "):
-				if m := reCopyHeader.FindStringSubmatch(line); m != nil {
-					sum.CopyBlocks++
-					recordTable(&sum, idx, m[1], lineOff, false)
-					inCopy = true
-				}
-			}
-		}
-
 		if err == io.EOF {
-			break
+			return sum, nil
 		}
 		if err != nil {
 			return sum, err
 		}
-		if maxBytes > 0 && offset > maxBytes {
-			sum.Truncated = true
-			break
+		switch stmt.kind {
+		case "create":
+			sum.CreateTables++
+		case "insert":
+			sum.InsertTables++
+		case "copy":
+			sum.CopyBlocks++
+			err = d.copyRows(stmt.table, nil)
+			if maxBytes > 0 && d.offset > maxBytes {
+				sum.Truncated = true
+				return sum, nil
+			}
+			if err != nil {
+				return sum, err
+			}
+		default:
+			continue
+		}
+		if _, ok := idx[stmt.table]; !ok && len(idx) >= 10000 {
+			return sum, errors.New("dump exceeds the 10,000 table analysis limit")
+		}
+		recordTable(&sum, idx, stmt.table, stmt.start, stmt.kind == "create")
+		if visit != nil {
+			if err := visit(stmt.table, stmt.start, d.offset); err != nil {
+				return sum, err
+			}
 		}
 	}
-	return sum, nil
 }
 
 func recordTable(sum *DumpSummary, idx map[string]int, name string, off int64, isCreate bool) {

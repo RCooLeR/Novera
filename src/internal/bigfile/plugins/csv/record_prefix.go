@@ -19,7 +19,7 @@ func CompleteRecordPrefix(ctx context.Context, data []byte, delimiter rune, maxR
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	reader, logical, err := newBoundedCSVReaderWithState(ctx, bytes.NewReader(data), csvReaderConfig{
+	reader, err := newBoundedCSVReader(ctx, bytes.NewReader(data), csvReaderConfig{
 		Delimiter: delimiter, MaxRecordBytes: maxRecordBytes,
 		FieldsPerRecord: -1, LazyQuotes: false,
 	})
@@ -40,8 +40,8 @@ func CompleteRecordPrefix(ctx context.Context, data []byte, delimiter rune, maxR
 			// parser consumed the final retained byte.
 			if inputEnd >= len(data) &&
 				errors.Is(readErr, stdcsv.ErrQuote) &&
-				logical.inQuotes &&
-				!logical.afterQuote {
+				reader.source.inQuotes &&
+				!reader.source.afterQuote {
 				break
 			}
 			return nil, false, readErr

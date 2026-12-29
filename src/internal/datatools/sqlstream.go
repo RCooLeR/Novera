@@ -38,7 +38,7 @@ func checkContext(ctx context.Context) error {
 // readBoundedSQLLine reads one newline-terminated logical line without allowing
 // bufio.Reader.ReadString to grow an attacker-controlled allocation.
 func readBoundedSQLLine(ctx context.Context, br *bufio.Reader, max int) ([]byte, error) {
-	line := make([]byte, 0, min(max, br.Size()))
+	var line []byte
 	for {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -47,33 +47,14 @@ func readBoundedSQLLine(ctx context.Context, br *bufio.Reader, max int) ([]byte,
 		if len(fragment) > max-len(line) {
 			return nil, fmt.Errorf("%w (%d bytes)", ErrSQLLogicalLineTooLong, max)
 		}
+		if line == nil && !errors.Is(err, bufio.ErrBufferFull) {
+			return fragment, err
+		}
 		line = append(line, fragment...)
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
 		return line, err
-	}
-}
-
-// readSQLLinePrefix drains one complete logical line while retaining only the
-// prefix needed to classify a dump statement. It lets analysis handle huge
-// extended INSERT rows without retaining their values.
-func readSQLLinePrefix(ctx context.Context, br *bufio.Reader) (prefix []byte, bytesRead int64, err error) {
-	prefix = make([]byte, 0, min(maxSQLHeaderBytes, br.Size()))
-	for {
-		if ctxErr := checkContext(ctx); ctxErr != nil {
-			return nil, bytesRead, ctxErr
-		}
-		fragment, readErr := br.ReadSlice('\n')
-		bytesRead += int64(len(fragment))
-		if len(prefix) < maxSQLHeaderBytes {
-			take := min(len(fragment), maxSQLHeaderBytes-len(prefix))
-			prefix = append(prefix, fragment[:take]...)
-		}
-		if errors.Is(readErr, bufio.ErrBufferFull) {
-			continue
-		}
-		return prefix, bytesRead, readErr
 	}
 }
 

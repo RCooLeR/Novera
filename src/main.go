@@ -7,8 +7,12 @@ package main
 
 import (
 	"embed"
+	"errors"
+	"fmt"
 	"log"
 	"os"
+	"slices"
+	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -16,6 +20,7 @@ import (
 	"novera/internal/agent"
 	"novera/internal/artifacts"
 	"novera/internal/bigfile"
+	"novera/internal/bigfile/document"
 	"novera/internal/db"
 	"novera/internal/gitsvc"
 	"novera/internal/jobs"
@@ -39,12 +44,24 @@ var assets embed.FS
 type watcherSelfWriteNotifier struct{ service *watcher.Service }
 
 func (n watcherSelfWriteNotifier) Suppress(abs string) { watcher.Suppress(n.service, abs) }
+func (n watcherSelfWriteNotifier) FinishWrite(abs, revision string) {
+	watcher.FinishWrite(n.service, abs, revision)
+}
+func (n watcherSelfWriteNotifier) ReleaseWatches(abs string) func() {
+	return watcher.ReleaseWatches(n.service, abs)
+}
 
 func main() {
+	defer func() {
+		if recover() != nil {
+			reportHostFailure("panic")
+			os.Exit(1)
+		}
+	}()
 	if err := run(); err != nil {
 		// Log and exit non-zero without an abrupt log.Fatal mid-stack, so any
 		// deferred cleanup in run() can complete.
-		log.Printf("Novera exited with error: %v", err)
+		reportHostFailure(hostFailureKind(err))
 		os.Exit(1)
 	}
 }
@@ -53,11 +70,14 @@ func run() error {
 	ws := workspace.New()
 	secrets := secret.New()
 	set := settings.New(secrets)
+	settings.WireIndexCache(set, document.SetPersistentIndexCache)
 	git := gitsvc.New(ws)
 	dbsvc := db.New(secrets)
 	jobsvc := jobs.New()
 	artsvc := artifacts.New(ws)
 	shell := &Shell{}
+	files := bigfile.NewFileService()
+	term := terminal.New(ws)
 	// Wire the watcher so the workspace's own atomic saves aren't reported back
 	// to the UI as external changes.
 	fsWatcher := watcher.New(ws)
@@ -73,6 +93,22 @@ func run() error {
 	app := application.New(application.Options{
 		Name:        "Novera",
 		Description: "Local-first AI workbench",
+		ErrorHandler: func(err error) {
+			var fatal *application.FatalError
+			if errors.As(err, &fatal) {
+				// Wails forwards unhandled event-loop panics here before exiting.
+				reportHostFailure(hostFailureKind(err))
+				return
+			}
+			log.Print("Novera encountered a desktop runtime error")
+		},
+		Windows: application.WindowsOptions{
+			WndProcInterceptor: func(_ uintptr, message uint32, _, _ uintptr) (uintptr, bool) {
+				return shell.queryEndSession(message, func() bool {
+					return workspace.HasRecoveryDrafts(ws) || len(bigfile.UnsavedEditPaths(files)) > 0
+				})
+			},
+		},
 		ShouldQuit: func() bool {
 			authorized, request := shell.requestNativeClose()
 			if request != nil && mainWindow != nil {
@@ -94,9 +130,10 @@ func run() error {
 		},
 		Services: []application.Service{
 			application.NewService(ws),
-			application.NewService(bigfile.NewFileService()),
+			application.NewService(workspace.NewDraftRecovery(ws)),
+			application.NewService(files),
 			application.NewService(git),
-			application.NewService(terminal.New(ws)),
+			application.NewService(term),
 			application.NewService(fsWatcher),
 			application.NewService(llm.New(set, secrets)),
 			application.NewService(agent.New(set, secrets, ws, git, dbsvc, jobsvc, artsvc)),
@@ -117,12 +154,22 @@ func run() error {
 			ApplicationShouldTerminateAfterLastWindowClosed: true,
 		},
 	})
+	terminal.RegisterRendererAttachment(app, term)
 
-	// Black title bar + dark window chrome on Windows.
-	black := uint32(0x000000)
-	titleText := uint32(0xC9D1D9)
-	border := uint32(0x000000)
-	darkBar := &application.WindowTheme{TitleBarColour: &black, TitleTextColour: &titleText, BorderColour: &border}
+	// Wails sets the native frame theme at window creation. Pass only the
+	// validated preference to the first page so it needn't wait for the bridge.
+	preference := set.Load().Theme
+	frame := application.SystemDefault
+	switch preference {
+	case "dark":
+		frame = application.Dark
+	case "light":
+		frame = application.Light
+	}
+	background := application.NewRGB(243, 245, 248)
+	if frame == application.Dark || (frame == application.SystemDefault && app.Env.IsDarkMode()) {
+		background = application.NewRGB(12, 16, 22)
+	}
 
 	win := app.Window.NewWithOptions(application.WebviewWindowOptions{ //nolint:staticcheck // assigned to mainWindow below
 		Name:             "main",
@@ -131,20 +178,42 @@ func run() error {
 		Height:           820,
 		MinWidth:         900,
 		MinHeight:        600,
-		BackgroundColour: application.NewRGB(13, 17, 23),
+		BackgroundColour: background,
 		DevToolsEnabled:  devToolsEnabled,
-		URL:              "/",
-		Windows: application.WindowsWindow{
-			Theme: application.Dark,
-			CustomTheme: application.ThemeSettings{
-				DarkModeActive:    darkBar,
-				DarkModeInactive:  darkBar,
-				LightModeActive:   darkBar,
-				LightModeInactive: darkBar,
-			},
-		},
+		URL:              "/?theme=" + preference,
+		Windows:          application.WindowsWindow{Theme: frame},
 	})
 	mainWindow = win
+	registerWorkspaceTrust(app, win, ws)
+	app.Event.On("app:frame-theme", func(event *application.CustomEvent) {
+		if event == nil || event.Sender != "main" {
+			return
+		}
+		dark, ok := frameTheme(event.Data)
+		if !ok {
+			return
+		}
+		application.InvokeAsync(func() {
+			if handle := win.NativeWindow(); handle != nil {
+				setNativeFrameTheme(uintptr(handle), dark)
+			}
+		})
+	})
+	shell.nativeClose.showRecovery = func(nonce string) {
+		dialog := app.Dialog.Question().AttachToWindow(win).
+			SetTitle("Novera is not responding").
+			SetMessage("Novera could not check for unsaved work. Quitting may lose edits and stop running tasks. Quit anyway?")
+		// The Windows MessageBox fallback uses these captions for Yes/No.
+		dialog.AddButton("No").SetAsDefault().SetAsCancel().OnClick(func() {
+			shell.nativeClose.finishRecovery(nonce, false)
+		})
+		dialog.AddButton("Yes").OnClick(func() {
+			if shell.nativeClose.finishRecovery(nonce, true) {
+				app.Quit()
+			}
+		})
+		dialog.Show()
+	}
 
 	// Renderer decisions arrive as window-scoped events, so only the main
 	// renderer can answer its nonce. A current dirty answer stays closed; a
@@ -157,6 +226,15 @@ func run() error {
 		if !ok {
 			return
 		}
+		// A reloaded renderer may have no tabs for edits still held by Go.
+		// A clean renderer response alone must never discard those sessions.
+		if !hasUnsavedResources {
+			staged := bigfile.UnsavedEditPaths(files)
+			if len(staged) > 0 && shell.nativeClose.holdForStagedReview(nonce) {
+				showStagedReview(app, win, shell, files, nonce, staged)
+				return
+			}
+		}
 		switch shell.resolveNativeClose(nonce, hasUnsavedResources) {
 		case nativeCloseAuthorized:
 			app.Quit()
@@ -168,8 +246,8 @@ func run() error {
 	// Native title-bar/window-manager close requests do not reliably honour a
 	// WebView beforeunload handler on every platform. Always cancel the first
 	// native request and ask the renderer to inspect its live store. This cannot
-	// be bypassed by a delayed SetUnsavedResources call: only the matching clean
-	// nonce response permits the replay initiated above.
+	// be bypassed by a delayed SetUnsavedResources call. An unresponsive
+	// renderer needs a separate native decision.
 	win.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
 		authorized, request := shell.requestNativeClose()
 		if authorized {
@@ -184,4 +262,58 @@ func run() error {
 	// app.Run blocks until the app quits; returning the error lets main log it
 	// and exit non-zero without an abrupt log.Fatal.
 	return app.Run()
+}
+
+func showStagedReview(app *application.App, win *application.WebviewWindow, shell *Shell, files *bigfile.FileService, nonce string, staged []string) {
+	gate := &shell.nativeClose
+	timer := time.AfterFunc(2*time.Minute, func() { gate.finishRecovery(nonce, false) })
+	dialog := app.Dialog.Question().AttachToWindow(win).
+		SetTitle("Unsaved large-file edits").
+		SetMessage(stagedReviewMessage(staged))
+	dialog.AddButton("No").SetAsDefault().SetAsCancel().OnClick(func() {
+		timer.Stop()
+		gate.finishRecovery(nonce, false)
+	})
+	dialog.AddButton("Yes").OnClick(func() {
+		timer.Stop()
+		unchanged := slices.Equal(staged, bigfile.UnsavedEditPaths(files))
+		if gate.finishRecovery(nonce, unchanged) {
+			app.Quit()
+		}
+	})
+	dialog.Show()
+}
+
+// Only a native button callback can grant workspace trust.
+func registerWorkspaceTrust(app *application.App, win *application.WebviewWindow, ws *workspace.Service) {
+	var review workspaceTrustReview
+	app.Event.On("app:request-workspace-trust", func(event *application.CustomEvent) {
+		if event == nil || event.Sender != "main" {
+			return
+		}
+		request, ok := parseTrustRequest(event.Data)
+		if !ok {
+			return
+		}
+		finish := review.begin(ws, request, func(result trustResult) {
+			win.EmitEvent("app:workspace-trust-result", result)
+		})
+		if finish == nil {
+			return
+		}
+		// A dismissed system dialog may not invoke a button callback.
+		timer := time.AfterFunc(2*time.Minute, func() { finish(false) })
+		dialog := app.Dialog.Question().AttachToWindow(win).
+			SetTitle("Trust this folder?").
+			SetMessage(fmt.Sprintf("Trust this folder until you close or reopen it?\n\n%s\n\nGit and the terminal can run programs. Agent can read project files and send content to your model provider. Only continue if you trust the source of this folder.", request.Root))
+		dialog.AddButton("No").SetAsDefault().SetAsCancel().OnClick(func() {
+			timer.Stop()
+			finish(false)
+		})
+		dialog.AddButton("Yes").OnClick(func() {
+			timer.Stop()
+			finish(true)
+		})
+		dialog.Show()
+	})
 }

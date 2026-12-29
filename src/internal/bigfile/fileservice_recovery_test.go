@@ -166,8 +166,15 @@ func TestRefreshFileRefusesToDiscardStagedEdits(t *testing.T) {
 	if _, err := svc.StageEdit(meta.FileID, 0, 5, "ALPHA"); err != nil {
 		t.Fatal(err)
 	}
+	request, err := svc.BeginSearchRequest(meta.FileID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := svc.RefreshFile(meta.FileID); !errors.Is(err, session.ErrStagedEdits) {
 		t.Fatalf("RefreshFile error = %v, want ErrStagedEdits", err)
+	}
+	if hit, err := svc.FindNextRequest(request, "beta", 0, false, true, false); err != nil || !hit.Found {
+		t.Fatalf("refused refresh interrupted search: %+v, %v", hit, err)
 	}
 	state, err := svc.GetStagingState(meta.FileID)
 	if err != nil {

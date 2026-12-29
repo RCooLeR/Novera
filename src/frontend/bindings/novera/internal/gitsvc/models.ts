@@ -168,6 +168,11 @@ export class Status {
     "unstaged": FileChange[];
     "message": string;
 
+    /**
+     * binds a commit to the staged objects shown in this snapshot
+     */
+    "reviewToken": string;
+
     /** Creates a new Status instance. */
     constructor($$source: Partial<Status> = {}) {
         if (!("available" in $$source)) {
@@ -190,6 +195,9 @@ export class Status {
         }
         if (!("message" in $$source)) {
             this["message"] = "";
+        }
+        if (!("reviewToken" in $$source)) {
+            this["reviewToken"] = "";
         }
 
         Object.assign(this, $$source);

@@ -2,10 +2,10 @@
 
 package secret
 
-import "golang.org/x/sys/windows"
+import "novera/internal/persistfile"
 
-// windows.Rename uses MoveFileEx with replacement semantics, matching Unix
+// The shared replacement helper retries transient sharing errors and matches Unix
 // rename(2) for an atomic same-directory publication over an existing store.
 func replaceSecretFile(oldPath, newPath string) error {
-	return windows.Rename(oldPath, newPath)
+	return persistfile.Rename(oldPath, newPath)
 }

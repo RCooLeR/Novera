@@ -33,6 +33,10 @@ func ExportByteRanges(ctx context.Context, doc document.ReaderAtSize, sourcePath
 	}
 	size := doc.Size()
 	var total int64
+	if opts.SeparateRanges {
+		total = int64(len(ranges) - 1)
+	}
+	total += int64(len(opts.RangePreamble))
 	previousEnd := int64(-1)
 	for index, current := range ranges {
 		start, end := current[0], current[1]
@@ -73,13 +77,41 @@ func ExportByteRanges(ctx context.Context, doc document.ReaderAtSize, sourcePath
 		checksum = sha256.New()
 	}
 	var written int64
-	for _, current := range ranges {
+	if opts.RangePreamble != "" {
+		prefix := []byte(opts.RangePreamble)
+		if n, err := destination.Write(prefix); err != nil {
+			return summary, err
+		} else if n != len(prefix) {
+			return summary, io.ErrShortWrite
+		}
+		if checksum != nil {
+			_, _ = checksum.Write(prefix)
+		}
+		written = int64(len(prefix))
+	}
+	buf := make([]byte, min(total, 1024*1024))
+	for i, current := range ranges {
+		if i > 0 && opts.SeparateRanges {
+			if err := ctx.Err(); err != nil {
+				return summary, err
+			}
+			buf[0] = '\n'
+			if n, err := destination.Write(buf[:1]); err != nil {
+				return summary, err
+			} else if n != 1 {
+				return summary, io.ErrShortWrite
+			}
+			if checksum != nil {
+				_, _ = checksum.Write(buf[:1])
+			}
+			written++
+		}
 		base := written
 		part, copyErr := copyExactRawRange(ctx, doc, current[0], current[1]-current[0], destination, func(done, _ int64) {
 			if opts.Progress != nil {
 				opts.Progress(base+done, total)
 			}
-		}, checksum)
+		}, checksum, buf)
 		written += part
 		summary.BytesWritten = written
 		if copyErr != nil {
@@ -111,9 +143,9 @@ func copyExactRawRange(
 	dst io.Writer,
 	progress func(done int64, total int64),
 	checksum hashWriter,
+	buf []byte,
 ) (int64, error) {
 	reader := io.NewSectionReader(doc, start, total)
-	buf := make([]byte, 1024*1024)
 	var written int64
 	for written < total {
 		if err := ctx.Err(); err != nil {

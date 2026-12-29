@@ -2,6 +2,7 @@ package document
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"unicode/utf8"
 
@@ -32,11 +33,53 @@ func detectMetadata(path string, size int64, sample []byte) Metadata {
 		EncodingConfidence:           enc.Confidence,
 		EncodingRequiresConfirmation: enc.RequiresConfirmation,
 		HasBOM:                       enc.HasBOM,
-		LineEnding:                   detectLineEnding(decodedSample),
+		LineEnding:                   sampleLineEnding(decodedSample, truncatedSample),
 		FileType:                     detectFileType(path, decodedSample, binary),
 		Binary:                       binary,
 		BinaryConfidence:             binaryConfidence,
 	}
+}
+
+// ValidateViewerEncoding rejects incompatible choices before disturbing the
+// current generation. Empty means restore automatic detection.
+func (meta Metadata) ValidateViewerEncoding(encoding string) error {
+	if encoding == "" {
+		return nil
+	}
+	if meta.Binary {
+		return errors.New("binary data cannot be reinterpreted as text. Use hex view")
+	}
+	if meta.HasBOM && meta.Encoding != encoding {
+		return errors.New("the encoding conflicts with the byte order mark. Use automatic detection")
+	}
+	switch encoding {
+	case "UTF-8", "Windows-1251", "Windows-1252":
+	case "UTF-16LE", "UTF-16BE":
+		if meta.Size%2 != 0 {
+			return errors.New("UTF-16 requires complete two-byte units. Choose another encoding")
+		}
+	default:
+		return errors.New("unsupported viewer encoding. Choose UTF-8, UTF-16LE, UTF-16BE, Windows-1251 or Windows-1252")
+	}
+	return nil
+}
+
+// applyViewerEncoding leaves confidence tied to automatic detection. It
+// changes only the interpretation of a fresh document, never the source bytes.
+func applyViewerEncoding(meta *Metadata, encoding string, sample []byte) error {
+	if err := meta.ValidateViewerEncoding(encoding); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(encoding, "UTF-16") && bytes.IndexByte(sample, 0) >= 0 {
+		return errors.New("the file contains NUL bytes. Use UTF-16 or hex view")
+	}
+	decoded := encodingx.DecodeBytesBestEffort(encoding, sample)
+	meta.EncodingOverride = encoding
+	meta.Encoding = encoding
+	meta.EncodingRequiresConfirmation = false
+	meta.LineEnding = sampleLineEnding(decoded, int64(len(sample)) < meta.Size)
+	meta.FileType = detectFileType(meta.Path, decoded, false)
+	return nil
 }
 
 func detectBinary(sample []byte, allowIncompleteUTF8Tail bool) (bool, float64) {
@@ -61,6 +104,14 @@ func detectBinary(sample []byte, allowIncompleteUTF8Tail bool) (bool, float64) {
 		return true, ratio
 	}
 	return false, 0.5
+}
+
+func sampleLineEnding(sample string, truncated bool) string {
+	// A final CR may be the first half of a CRLF outside the sample.
+	if truncated {
+		sample = strings.TrimSuffix(sample, "\r")
+	}
+	return detectLineEnding(sample)
 }
 
 func detectLineEnding(sample string) string {

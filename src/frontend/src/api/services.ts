@@ -1,5 +1,5 @@
 // Friendly re-exports of the generated Wails bindings, plus shared model types.
-import { Service as Workspace } from "../../bindings/novera/internal/workspace";
+import { DraftRecovery, Service as Workspace } from "../../bindings/novera/internal/workspace";
 import { Service as Settings } from "../../bindings/novera/internal/settings";
 import { Service as Git } from "../../bindings/novera/internal/gitsvc";
 import { Service as Term } from "../../bindings/novera/internal/terminal";
@@ -12,7 +12,7 @@ import { Service as Artifacts } from "../../bindings/novera/internal/artifacts";
 import { FileService as BigFile } from "../../bindings/novera/internal/bigfile";
 import { Shell, SecretService } from "../../bindings/novera";
 
-export { Workspace, Settings, Git, Term, LLM, Agent, Db, Watcher, Jobs, Artifacts, BigFile, Shell, SecretService };
+export { Workspace, DraftRecovery, Settings, Git, Term, LLM, Agent, Db, Watcher, Jobs, Artifacts, BigFile, Shell, SecretService };
 
 // Big-file engine (ported from Quarry) — bounded windowed access to large files.
 export type {
@@ -59,6 +59,7 @@ export type {
   TablePage,
   TableQuery,
   FileChunk,
+  RecoveryDraft,
 } from "../../bindings/novera/internal/workspace";
 export type { Settings as SettingsModel, Editor as EditorSettings } from "../../bindings/novera/internal/settings";
 export type { AuditEntry } from "../../bindings/novera/internal/agent";

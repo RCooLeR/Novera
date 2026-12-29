@@ -37,7 +37,7 @@ func TestDumpTableToCSV_MysqldumpInsert(t *testing.T) {
 	}
 	want := "col1,col2,col3\n" +
 		"1,Ada,a@x\n" +
-		"2,Bob,\n" + // NULL → empty
+		"2,Bob,\\N\n" + // Match the PostgreSQL COPY null marker.
 		"3,O'Neil,y\n" + // \' → '
 		"4,tab\there,z\n" // \t → real tab (Go csv doesn't quote tabs)
 	if out.String() != want {
@@ -61,11 +61,17 @@ func TestDumpTableToCSV_InsertWithColumns(t *testing.T) {
 	}
 }
 
-func TestStatementComplete(t *testing.T) {
-	if statementComplete("INSERT INTO t VALUES (1, 'a;b'") {
-		t.Error("a ';' inside a string must not complete the statement")
+func TestAnalyzeSQLDumpFinalLineLimits(t *testing.T) {
+	const sql = "INSERT INTO t VALUES (1, 'a;b');"
+	sum, err := AnalyzeSQLDump(strings.NewReader(sql), int64(len(sql)-1))
+	if err != nil || !sum.Truncated || sum.InsertTables != 0 {
+		t.Fatalf("cut inside last line: %+v, %v", sum, err)
 	}
-	if !statementComplete("INSERT INTO t VALUES (1, 'a;b');") {
-		t.Error("trailing ; should complete the statement")
+	sum, err = AnalyzeSQLDump(strings.NewReader(sql), int64(len(sql)))
+	if err != nil || sum.Truncated || sum.InsertTables != 1 {
+		t.Fatalf("complete statement: %+v, %v", sum, err)
+	}
+	if _, err := AnalyzeSQLDump(strings.NewReader(sql[:len(sql)-1]), 0); err == nil {
+		t.Fatal("semicolon inside string completed statement")
 	}
 }

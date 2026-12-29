@@ -15,10 +15,11 @@ import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Cr
 import * as $models from "./models.js";
 
 /**
- * Commit commits the staged changes with the given subject/body.
+ * Commit publishes only the immutable tree matching the reviewed snapshot. A
+ * later index rewrite cannot change which files or bytes make it into the commit.
  */
-export function Commit(subject: string, body: string): $CancellablePromise<$models.CommitResult> {
-    return $Call.ByID(2656160015, subject, body).then(($result: any) => {
+export function Commit(subject: string, body: string, reviewed: string): $CancellablePromise<$models.CommitResult> {
+    return $Call.ByID(2656160015, subject, body, reviewed).then(($result: any) => {
         return $$createType0($result);
     });
 }
@@ -46,7 +47,8 @@ export function Stage(rel: string): $CancellablePromise<$models.Status> {
 }
 
 /**
- * StageAll stages every change (tracked + untracked).
+ * StageAll leaves workspace metadata for explicit individual review.
+ * Both pathspecs are constants. User-supplied paths always use literal mode.
  */
 export function StageAll(): $CancellablePromise<$models.Status> {
     return $Call.ByID(749129063).then(($result: any) => {

@@ -337,6 +337,9 @@ func (s *FileService) findSearchRequest(requestID, query string, start int64, ba
 	}
 	result, err := s.findRegisteredContext(request.ctx, request.fileID, request.generation, query, start, backward, regex, caseSensitive, wholeWord)
 	if errors.Is(request.ctx.Err(), context.DeadlineExceeded) {
+		if result.TimedOut {
+			return result, nil
+		}
 		return SearchHit{TimedOut: true}, nil
 	}
 	if ctxErr := request.ctx.Err(); ctxErr != nil {
@@ -400,7 +403,7 @@ func (s *FileService) findRegisteredContext(
 	if start < 0 || start > size {
 		return SearchHit{}, fmt.Errorf("search start %d is outside 0..%d", start, size)
 	}
-	if strings.TrimSpace(query) == "" {
+	if query == "" || (backward && start == 0) {
 		return SearchHit{}, nil
 	}
 	pattern, unsupported := prepareSearchPattern(f.Doc.Metadata().Encoding, query, regex, caseSensitive, wholeWord)
@@ -410,9 +413,24 @@ func (s *FileService) findRegisteredContext(
 
 	var results []search.Result
 	var err error
+	if regex && backward && start > 0 {
+		start, err = f.Doc.AlignTextOffsetBackward(start)
+		if err != nil || start == 0 {
+			return SearchHit{}, err
+		}
+	}
+	// A completed chunk is a safe resume point. Include boundary context
+	// again when the previous scan could not prove all crossing matches.
+	resume := start
+	progress := func(p search.Progress) {
+		if p.Matches == 0 {
+			resume = searchContinuation(start, p, backward, regex, len(pattern))
+		}
+	}
 	if regex {
 		results, err = search.CollectRegexp(ctx, f.Doc, pattern, search.RegexOptions{
 			StartOffset:     start,
+			Progress:        progress,
 			MaxHits:         1,
 			Backward:        backward,
 			CaseInsensitive: !caseSensitive,
@@ -420,12 +438,16 @@ func (s *FileService) findRegisteredContext(
 	} else {
 		results, err = search.CollectPlain(ctx, f.Doc, pattern, search.PlainOptions{
 			StartOffset:     start,
+			Progress:        progress,
 			MaxHits:         1,
 			Backward:        backward,
 			CaseInsensitive: !caseSensitive,
 			WholeWord:       wholeWord,
 			ByteAlignment:   plainSearchByteAlignment(f.Doc.Metadata().Encoding),
 		}, 0)
+	}
+	if errors.Is(err, context.DeadlineExceeded) && resume > 0 && resume < size && resume != start {
+		return SearchHit{TimedOut: true, Offset: resume}, nil
 	}
 	if err != nil {
 		return SearchHit{}, err
@@ -440,11 +462,31 @@ func (s *FileService) findRegisteredContext(
 	if err := validateJavaScriptSafeInteger("search match offset", match.Offset); err != nil {
 		return SearchHit{}, err
 	}
-	line, _ := f.Doc.ApproxOffsetToLine(match.Offset)
+	line, approximate := boundedWindowFirstLine(f.Doc, match.Offset)
 	if err := validateJavaScriptSafeInteger("search match line", line); err != nil {
 		return SearchHit{}, err
 	}
-	return SearchHit{Found: true, Offset: match.Offset, Length: match.Length, Line: line}, nil
+	hit := SearchHit{Found: true, Offset: match.Offset, Length: match.Length, Line: line}
+	if approximate {
+		hit.Message = "Estimated line number"
+	}
+	return hit, nil
+}
+
+func searchContinuation(start int64, p search.Progress, backward, regex bool, patternBytes int) int64 {
+	if backward {
+		remaining := p.BytesTotal - p.BytesProcessed
+		if regex {
+			// Backward regexp uses its initial end as a hard right edge.
+			remaining += min(int64(harvestRegexMatchWindow), p.BytesProcessed)
+		}
+		return remaining
+	}
+	if regex {
+		return p.BytesProcessed
+	}
+	// Plain search may retain an incomplete match and two UTF-8 word edges.
+	return max(start, p.BytesProcessed-int64(patternBytes)-8)
 }
 
 func (s *FileService) searchAllRegisteredContext(
@@ -478,7 +520,7 @@ func (s *FileService) searchAllRegisteredContext(
 	if maxHits < 1 || maxHits > maxSearchAllHits {
 		return SearchAllResult{}, fmt.Errorf("search result limit must be between 1 and %d", maxSearchAllHits)
 	}
-	if strings.TrimSpace(query) == "" {
+	if query == "" {
 		return SearchAllResult{}, nil
 	}
 	pattern, unsupported := prepareSearchPattern(f.Doc.Metadata().Encoding, query, regex, caseSensitive, wholeWord)
@@ -488,14 +530,19 @@ func (s *FileService) searchAllRegisteredContext(
 
 	var results []search.Result
 	var err error
+	truncated := false
+	more := func() { truncated = true }
 	if regex {
 		results, err = search.CollectRegexp(ctx, f.Doc, pattern, search.RegexOptions{
 			MaxHits:         maxHits,
+			OnExtraMatch:    more,
 			CaseInsensitive: !caseSensitive,
 		}, 160)
 	} else {
 		results, err = search.CollectPlain(ctx, f.Doc, pattern, search.PlainOptions{
 			MaxHits:         maxHits,
+			OnExtraMatch:    more,
+			PreviewEncoding: f.Doc.Metadata().Encoding,
 			CaseInsensitive: !caseSensitive,
 			WholeWord:       wholeWord,
 			ByteAlignment:   plainSearchByteAlignment(f.Doc.Metadata().Encoding),
@@ -518,13 +565,14 @@ func (s *FileService) searchAllRegisteredContext(
 		}
 		preview := strings.TrimRight(strings.ReplaceAll(match.Preview, "\n", " "), " \t\r")
 		hits = append(hits, SearchAllHit{
-			Offset:  match.Offset,
-			Length:  match.Length,
-			Line:    line,
-			Preview: preview,
+			Approximate: true,
+			Offset:      match.Offset,
+			Length:      match.Length,
+			Line:        line,
+			Preview:     preview,
 		})
 	}
-	return SearchAllResult{Hits: hits, Truncated: len(hits) >= maxHits}, nil
+	return SearchAllResult{Hits: hits, Truncated: truncated}, nil
 }
 
 func validateSearchSourceBefore(ctx context.Context, doc interface{ ValidateUnchanged() error }) error {

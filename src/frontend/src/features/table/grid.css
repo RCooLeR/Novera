@@ -1,0 +1,13 @@
+/* Virtualized grid: it owns its own scroll so the row window can track scrollTop;
+   fixed layout + explicit column widths keep columns from shifting as rows page in. */
+.vgrid { height: 100%; overflow: auto; }
+.vgrid__table { table-layout: fixed; }
+.dbq__error { color: var(--red); font-family: var(--mono); font-size: var(--fs-sm); padding: 14px; white-space: pre-wrap; }
+.dbq__hint { color: var(--text-faint); padding: 18px; font-size: var(--fs-sm); }
+.dbq__table { border-collapse: collapse; font-size: var(--fs-sm); font-family: var(--mono); width: max-content; min-width: 100%; }
+.dbq__table th, .dbq__table td { border: 1px solid var(--border); padding: 4px 10px; text-align: left; white-space: nowrap; max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
+.dbq__table thead th { position: sticky; top: 0; background: var(--bg-elevated); color: var(--text-strong); z-index: 1; }
+.dbq__table tbody tr:nth-child(even) { background: rgba(255,255,255,0.02); }
+.dbq__rownum { color: var(--text-faint); text-align: right; background: var(--bg-panel); }
+.dbq__null { color: var(--text-faint); font-style: italic; }
+.dbq__empty { color: var(--text-faint); text-align: center; padding: 16px; }

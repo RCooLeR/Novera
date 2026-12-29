@@ -6,6 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
+
+	"golang.org/x/text/cases"
 
 	"novera/internal/bigfile/document"
 	"novera/internal/bigfile/exportx"
@@ -16,6 +20,9 @@ import (
 const defaultManifestName = "quarry-sql-extract-manifest.json"
 
 type WriteOptions struct {
+	// SeparateStatements preserves the exact region bytes with LF between them.
+	SeparateStatements bool
+	IncludeWarning     bool
 	PlanOptions
 	ManifestPath  string
 	ComputeSHA256 bool
@@ -111,11 +118,23 @@ func writePreview(ctx context.Context, doc document.ReaderAtSize, sourcePath str
 	if err := os.MkdirAll(opts.OutputDir, 0o700); err != nil {
 		return WriteSummary{}, err
 	}
-	if err := preflightWritePaths(sourcePath, manifestPath, preview.Tables); err != nil {
+	if err := preflightWritePaths(ctx, sourcePath, manifestPath, preview.Tables); err != nil {
 		return WriteSummary{}, err
 	}
 
 	total := previewTotalBytes(preview)
+	preamble := ""
+	if opts.IncludeWarning {
+		preamble = SliceWarning
+		total += int64(len(preamble)) * int64(len(preview.Tables))
+	}
+	if opts.SeparateStatements {
+		for _, table := range preview.Tables {
+			if len(table.Regions) > 1 {
+				total += int64(len(table.Regions) - 1)
+			}
+		}
+	}
 	summary := WriteSummary{
 		Operation:        preview.Operation,
 		SourcePath:       sourcePath,
@@ -141,8 +160,12 @@ func writePreview(ctx context.Context, doc document.ReaderAtSize, sourcePath str
 		completionValidation = composeSourceValidators(opts.ValidateSource, prepared)
 	}
 	completionValidation = composeSourceValidators(completionValidation, opts.ValidateCompletion)
+	partCtx := fileio.WithIntermediatePublication(ctx)
 	done := int64(0)
 	for i, table := range preview.Tables {
+		if err := ctx.Err(); err != nil {
+			return failWrite(summary, err)
+		}
 		if table.OutputPath == "" {
 			return failWrite(summary, fmt.Errorf("table %q has no output path", table.Name))
 		}
@@ -150,8 +173,10 @@ func writePreview(ctx context.Context, doc document.ReaderAtSize, sourcePath str
 			return failWrite(summary, fmt.Errorf("unsafe output path for table %q: %w", table.Name, err))
 		}
 		baseDone := done
-		part, err := exportx.ExportByteRanges(ctx, sourceDoc, sourcePath, table.OutputPath, ByteRanges(table), exportx.Options{
-			ComputeSHA256: opts.ComputeSHA256,
+		part, err := exportx.ExportByteRanges(partCtx, sourceDoc, sourcePath, table.OutputPath, ByteRanges(table), exportx.Options{
+			ComputeSHA256:  opts.ComputeSHA256,
+			SeparateRanges: opts.SeparateStatements,
+			RangePreamble:  preamble,
 			ValidateSource: func(validateCtx context.Context) error {
 				return validateWriteSource(validateCtx, doc, opts.ValidateSource)
 			},
@@ -260,7 +285,16 @@ func validateWriteSource(ctx context.Context, doc document.ReaderAtSize, validat
 }
 
 func writeManifest(ctx context.Context, doc document.ReaderAtSize, validate func(context.Context) error, summary WriteSummary) (retErr error) {
-	data, err := json.MarshalIndent(summary, "", "  ")
+	// A split folder may be shared. Keep machine-specific paths out of the
+	// portable manifest, without modifying the caller's publication receipts.
+	manifest := summary
+	manifest.SourcePath = filepath.Base(summary.SourcePath)
+	manifest.ManifestPath = filepath.Base(summary.ManifestPath)
+	manifest.Outputs = append([]TableRange(nil), summary.Outputs...)
+	for i := range manifest.Outputs {
+		manifest.Outputs[i].OutputPath = filepath.Base(manifest.Outputs[i].OutputPath)
+	}
+	data, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -287,10 +321,13 @@ func writeManifest(ctx context.Context, doc document.ReaderAtSize, validate func
 	})
 }
 
-func preflightWritePaths(sourcePath string, manifestPath string, tables []TableRange) error {
+func preflightWritePaths(ctx context.Context, sourcePath string, manifestPath string, tables []TableRange) error {
 	paths := make([]string, 0, len(tables)+1)
 	paths = append(paths, manifestPath)
 	for _, table := range tables {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if table.OutputPath == "" {
 			return fmt.Errorf("table %q has no output path", table.Name)
 		}
@@ -299,7 +336,14 @@ func preflightWritePaths(sourcePath string, manifestPath string, tables []TableR
 		}
 		paths = append(paths, table.OutputPath)
 	}
-	for i, path := range paths {
+	// All outputs must be absent, so the remaining cross-output conflicts are
+	// path duplicates. Keep the full file-identity check against the source.
+	seen := make(map[string]string, len(paths))
+	fold := cases.Fold()
+	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		sameSource, err := fileio.SamePath(sourcePath, path)
 		if err != nil {
 			return err
@@ -312,15 +356,17 @@ func preflightWritePaths(sourcePath string, manifestPath string, tables []TableR
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		for _, prior := range paths[:i] {
-			same, err := fileio.SamePath(prior, path)
-			if err != nil {
-				return err
-			}
-			if same {
-				return fmt.Errorf("planned SQL extraction paths alias: %q and %q", prior, path)
-			}
+		key, err := filepath.Abs(path)
+		if err != nil {
+			return err
 		}
+		if runtime.GOOS == "windows" {
+			key = fold.String(key)
+		}
+		if prior, exists := seen[key]; exists {
+			return fmt.Errorf("planned SQL extraction paths alias: %q and %q", prior, path)
+		}
+		seen[key] = path
 	}
 	return nil
 }

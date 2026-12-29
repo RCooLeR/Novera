@@ -7,7 +7,9 @@ export function settleAgentPlan(plan: PlanStep[]): PlanStep[] {
 
 export function settlePendingAgentCards(chat: ChatMsg[], runId: string): ChatMsg[] {
   return chat.map((message) =>
-    message.runId === runId && message.approval === "pending" ? { ...message, approval: "denied" } : message,
+    message.runId === runId && message.role === "tool" && message.result === undefined && !message.continuePrompt
+      ? { ...message, approval: message.approval === "pending" ? "denied" : message.approval, outcome: "canceled" }
+      : message.runId === runId && message.approval === "pending" ? { ...message, approval: "denied" } : message,
   );
 }
 

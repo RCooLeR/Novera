@@ -47,6 +47,33 @@ func TestVerifiedDocumentReaderRejectsChangedBlockBeforeReturningBytes(t *testin
 	}
 }
 
+func TestVerifiedDocumentReaderChargesPreviewBlocksOnce(t *testing.T) {
+	path := writeTempFile(t, "previews.txt", bytes.Repeat([]byte{'x'}, int(sourceFingerprintChunkBytes)+1))
+	doc, err := document.OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer doc.Close()
+	expected, err := captureDocumentSourceExpectation(t.Context(), doc, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := newVerifiedDocumentReader(t.Context(), expected, doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.previewBudget = sourceFingerprintChunkBytes
+	var b [1]byte
+	for _, offset := range []int64{0, 15, 400, sourceFingerprintChunkBytes - 1} {
+		if n, err := reader.ReadAt(b[:], offset); n != 1 || err != nil || b[0] != 'x' {
+			t.Fatalf("preview at %d = %d, %v", offset, n, err)
+		}
+	}
+	if n, err := reader.ReadAt(b[:], sourceFingerprintChunkBytes); n != 0 || !errors.Is(err, ErrEditRequestTooLarge) {
+		t.Fatalf("over-budget preview returned %d bytes, %v", n, err)
+	}
+}
+
 func TestSourceFingerprintLayoutHasAbsoluteBound(t *testing.T) {
 	maximum := int64(maxSourceFingerprintChunks) * maxSourceFingerprintChunkBytes
 	chunkSize, chunks, err := boundedSourceFingerprintLayout(maximum)

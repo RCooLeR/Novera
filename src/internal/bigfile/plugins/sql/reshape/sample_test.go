@@ -115,3 +115,22 @@ func TestSampleInsertRowsPreservesSerializedPayloadBytes(t *testing.T) {
 		t.Fatalf("sample = %q, rows=%d, satisfied=%v; want %q", sample, rows, satisfied, want)
 	}
 }
+
+func TestSampleInsertRowsValueIdentifiers(t *testing.T) {
+	for _, sql := range []string{"INSERT INTO t (id,value) VALUES (1,2),(3,4);", "INSERT INTO value (id,value) VALUES (1,2),(3,4);", "INSERT INTO value VALUES (1,2),(3,4);"} {
+		got, n, _, err := SampleInsertRows([]byte(sql), 1)
+		if err != nil || n != 1 || !strings.Contains(string(got), "(1,2);") {
+			t.Fatalf("%q, %d %v", got, n, err)
+		}
+	}
+}
+
+func TestReshapeGuardMultilineClientWordColumns(t *testing.T) {
+	var guard reshapeSafetyGuard
+	input := "CREATE TABLE t (\n remark text,\n rem integer,\n prompt varchar(32),\n go int\n);"
+	for _, c := range []byte(input) {
+		if err := guard.Step(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

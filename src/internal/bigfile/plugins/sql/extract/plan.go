@@ -49,6 +49,12 @@ type ManifestPreview struct {
 	Note             string   `json:",omitempty"`
 }
 
+// SliceWarning travels with the file even if its manifest is discarded.
+const SliceWarning = "-- Partial SQL export. Check the source dump before importing.\n" +
+	"-- Session settings (SET NAMES, TIME_ZONE, SQL_MODE, FOREIGN_KEY_CHECKS) are omitted.\n" +
+	"-- Wrong settings can change text, timestamps, zero IDs and constraint checks.\n" +
+	"-- Later ALTER TABLE keys, indexes, AUTO_INCREMENT settings and triggers are omitted.\n"
+
 const headerlessSliceNote = "Each slice contains only the discovered table's exact CREATE/INSERT/REPLACE regions. Session preamble, ALTER/DROP, triggers, other DML, and footer SQL are omitted. The slice is not a standalone dump unless every required SET NAMES, session setting, and surrounding statement is added explicitly."
 
 const (
@@ -64,8 +70,7 @@ const (
 
 var portableNameFold = cases.Fold()
 
-// detectedCharsets returns the charsets the analyzer saw (sorted), so a caller
-// re-importing a slice knows which SET NAMES to prepend.
+// Table charsets describe storage and cannot establish the client encoding.
 func detectedCharsets(summary analyze.Summary) []string {
 	charsets := make([]string, 0, len(summary.Charsets))
 	for cs := range summary.Charsets {

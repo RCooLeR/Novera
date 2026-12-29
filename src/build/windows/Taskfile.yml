@@ -6,8 +6,8 @@ includes:
 vars:
   # Signing configuration - edit these values for your project
   # SIGN_CERTIFICATE: "path/to/certificate.pfx"
-  # SIGN_THUMBPRINT: "certificate-thumbprint"  # Alternative to SIGN_CERTIFICATE
-  # TIMESTAMP_SERVER: "http://timestamp.digicert.com"
+  # SIGN_THUMBPRINT: "certificate-thumbprint"  # Windows certificate store
+  # TIMESTAMP_SERVER: "http://timestamp.digicert.com"  # RFC 3161
   #
   # Password is stored securely in system keychain. Run: wails3 setup signing
 
@@ -53,7 +53,7 @@ tasks:
       - cmd: rm -f "wails_windows_{{.ARCH | default ARCH}}.syso"
         platforms: [linux, darwin]
     vars:
-      BUILD_FLAGS: '{{if eq .DEV "true"}}{{if .EXTRA_TAGS}}-tags {{.EXTRA_TAGS}} {{end}}-buildvcs=false -gcflags=all="-l" -ldflags="{{.BUILDINFO_LDFLAGS}}"{{else}}-tags production{{if .EXTRA_TAGS}},{{.EXTRA_TAGS}}{{end}} -trimpath -buildvcs=false -ldflags="-w -s -H windowsgui {{.BUILDINFO_LDFLAGS}}"{{end}}'
+      BUILD_FLAGS: '{{if eq .DEV "true"}}{{if .EXTRA_TAGS}}-tags {{.EXTRA_TAGS}} {{end}}-buildvcs=auto -gcflags=all="-l" -ldflags="{{.BUILDINFO_LDFLAGS}}"{{else}}-tags production{{if .EXTRA_TAGS}},{{.EXTRA_TAGS}}{{end}} -trimpath -buildvcs=auto -ldflags="-w -s -H windowsgui {{.BUILDINFO_LDFLAGS}}"{{end}}'
     env:
       GOOS: windows
       CGO_ENABLED: '{{.CGO_ENABLED | default "0"}}'
@@ -112,24 +112,37 @@ tasks:
 
   generate:syso:
     summary: Generates Windows `.syso` file
-    dir: build
+    env:
+      GOOS: '{{OS}}'
+      GOARCH: '{{ARCH}}'
     cmds:
-      - wails3 generate syso -arch {{.ARCH}} -icon windows/icon.ico -manifest windows/wails.exe.manifest -info windows/info.json -out ../wails_windows_{{.ARCH}}.syso
+      - go run ./build/scripts/windowsresources syso "{{.NOVERA_BUILD_VERSION | default "0.1.0-dev"}}" "{{.ARCH}}"
     vars:
       ARCH: '{{.ARCH | default ARCH}}'
 
   create:nsis:installer:
     summary: Creates an NSIS installer
-    dir: build/windows/nsis
-    deps:
+    cmds:
       - task: build
+      - task: assemble:nsis:installer
+
+  assemble:nsis:installer:
+    internal: true
+    dir: build/windows/nsis
+    env:
+      NOVERA_SIGN_THUMBPRINT: '{{.SIGN_THUMBPRINT}}'
+      NOVERA_TIMESTAMP_SERVER: '{{.TIMESTAMP_SERVER}}'
     cmds:
       # Create the Microsoft WebView2 bootstrapper if it doesn't exist
       - wails3 generate webview2bootstrapper -dir "{{.SOURCE_DIR}}/build/windows/nsis"
-      - makensis -DARG_NOVERA_OUTPUT_DIR="{{.BIN_DIR}}" -DARG_WAILS_{{.ARG_FLAG}}_BINARY="{{.BIN_DIR}}/{{.APP_NAME}}.exe" project.nsi
+      - makensis -DARG_NOVERA_OUTPUT_DIR="{{.BIN_DIR}}" -DNOVERA_ICON="{{.BIN_DIR}}/desktop/icon.ico" -DARG_WAILS_{{.ARG_FLAG}}_BINARY="{{.BIN_DIR}}/{{.APP_NAME}}.exe" -DINFO_PRODUCTVERSION="{{.VERSION}}" -DNOVERA_FILE_VERSION="{{.FILE_VERSION}}" {{if eq .SIGNED "true"}}-DNOVERA_SIGN_INSTALLER{{end}} project.nsi
     vars:
       ARCH: '{{.ARCH | default ARCH}}'
       ARG_FLAG: '{{if eq .ARCH "amd64"}}AMD64{{else}}ARM64{{end}}'
+      SIGNED: '{{.SIGNED | default "false"}}'
+      VERSION: '{{.NOVERA_BUILD_VERSION | default "0.1.0-dev"}}'
+      FILE_VERSION:
+        sh: go run "{{.SOURCE_DIR}}/build/scripts/windowsresources/main.go" version "{{.VERSION}}"
 
   run:
     cmds:
@@ -150,15 +163,27 @@ tasks:
         msg: "Either SIGN_CERTIFICATE or SIGN_THUMBPRINT is required. Set it in the vars section at the top of build/windows/Taskfile.yml"
 
   sign:installer:
-    summary: Signs the NSIS installer
+    summary: Builds and signs the Windows app, NSIS uninstaller, and NSIS installer
     desc: |
-      Creates and signs the NSIS installer.
-      Configure SIGN_CERTIFICATE or SIGN_THUMBPRINT in the vars section at the top of this file.
-      Password is retrieved from system keychain (run: wails3 setup signing)
-    deps:
-      - task: create:nsis:installer
+      Run on Windows with SignTool, NSIS 3.08 or later, and a code-signing certificate in the current user's certificate store.
+      Supply SIGN_THUMBPRINT and TIMESTAMP_SERVER for the approved signing environment.
+    platforms: [windows]
+    env:
+      NOVERA_SIGN_THUMBPRINT: '{{.SIGN_THUMBPRINT}}'
+      NOVERA_TIMESTAMP_SERVER: '{{.TIMESTAMP_SERVER}}'
     cmds:
-      - wails3 tool sign --input "{{.BIN_DIR}}/{{.APP_NAME}}-{{.ARCH | default ARCH}}-installer.exe" {{if .SIGN_CERTIFICATE}}--certificate {{.SIGN_CERTIFICATE}}{{end}} {{if .SIGN_THUMBPRINT}}--thumbprint {{.SIGN_THUMBPRINT}}{{end}} {{if .TIMESTAMP_SERVER}}--timestamp {{.TIMESTAMP_SERVER}}{{end}}
+      - task: build
+      - signtool sign /sha1 "$NOVERA_SIGN_THUMBPRINT" /fd SHA256 /tr "$NOVERA_TIMESTAMP_SERVER" /td SHA256 "{{.BIN_DIR}}/{{.APP_NAME}}.exe"
+      - signtool verify /pa /all "{{.BIN_DIR}}/{{.APP_NAME}}.exe"
+      - task: assemble:nsis:installer
+        vars:
+          SIGNED: 'true'
+      - signtool sign /sha1 "$NOVERA_SIGN_THUMBPRINT" /fd SHA256 /tr "$NOVERA_TIMESTAMP_SERVER" /td SHA256 "{{.BIN_DIR}}/{{.APP_NAME}}-{{.ARCH | default ARCH}}-installer.exe"
+      - signtool verify /pa /all "{{.BIN_DIR}}/{{.APP_NAME}}-{{.ARCH | default ARCH}}-installer.exe"
     preconditions:
-      - sh: '[ -n "{{.SIGN_CERTIFICATE}}" ] || [ -n "{{.SIGN_THUMBPRINT}}" ]'
-        msg: "Either SIGN_CERTIFICATE or SIGN_THUMBPRINT is required. Set it in the vars section at the top of build/windows/Taskfile.yml"
+      - sh: '[ "{{.NOVERA_BUILD_VERSION | default "0.1.0-dev"}}" != "0.1.0-dev" ] && [ "{{.NOVERA_BUILD_COMMIT | default "unknown"}}" = "$(git rev-parse HEAD)" ] && [ -z "$(git status --porcelain)" ]'
+        msg: "Signing requires a release version and a clean checkout at NOVERA_BUILD_COMMIT."
+      - sh: 'command -v signtool && command -v makensis'
+        msg: "SignTool and MakeNSIS must be available on PATH."
+      - sh: '[ -n "$NOVERA_SIGN_THUMBPRINT" ] && [ -n "$NOVERA_TIMESTAMP_SERVER" ]'
+        msg: "Set SIGN_THUMBPRINT and TIMESTAMP_SERVER before signing the installer."

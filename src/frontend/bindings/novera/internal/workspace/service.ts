@@ -43,6 +43,14 @@ export function Close(): $CancellablePromise<void> {
 }
 
 /**
+ * CloseTable releases only the browse reader held by this page. A delayed
+ * teardown cannot close a newer lease, even when the same file is reopened.
+ */
+export function CloseTable(rel: string, readerID: string): $CancellablePromise<void> {
+    return $Call.ByID(2596162657, rel, readerID);
+}
+
+/**
  * ConvertCsvToSql streams a CSV/TSV into a SQL file (CREATE TABLE + INSERTs) at a
  * workspace-relative output path.
  */
@@ -80,10 +88,11 @@ export function Current(): $CancellablePromise<$models.Info> {
 }
 
 /**
- * Delete removes a file or directory (recursively) within the workspace.
+ * Delete consumes a review for this workspace incarnation and checks the entry
+ * again. Only a reviewed folder permits recursive removal.
  */
-export function Delete(rel: string): $CancellablePromise<void> {
-    return $Call.ByID(2068037430, rel);
+export function Delete(rel: string, token: string): $CancellablePromise<void> {
+    return $Call.ByID(2068037430, rel, token);
 }
 
 /**
@@ -97,7 +106,7 @@ export function Diagnostics(): $CancellablePromise<$models.DiagnosticsResult> {
 }
 
 /**
- * DumpTableToCsv extracts a table's pg_dump COPY block into a CSV file at outRel.
+ * DumpTableToCsv exports plain MySQL VALUES or pg_dump text COPY data at outRel.
  */
 export function DumpTableToCsv(rel: string, table: string, outRel: string): $CancellablePromise<number> {
     return $Call.ByID(2542638164, rel, table, outRel);
@@ -153,6 +162,14 @@ export function Open(dir: string): $CancellablePromise<$models.Info> {
 }
 
 /**
+ * PrepareDelete checks the kind shown in Explorer before enabling confirmation.
+ * Keep only metadata while the dialog is open, so no handle locks the file.
+ */
+export function PrepareDelete(rel: string, isDir: boolean): $CancellablePromise<string> {
+    return $Call.ByID(972906923, rel, isDir);
+}
+
+/**
  * PreviewCsvToSql returns the SQL (CREATE TABLE + INSERTs) for the first rows of
  * a CSV/TSV file — a glance before writing the full output.
  */
@@ -202,7 +219,17 @@ export function ReadFileRange(rel: string, offset: number, length: number): $Can
 }
 
 /**
- * Rename moves fromRel to toRel within the workspace.
+ * ReadFileWithEncoding reopens a byte-preserving fallback without writing.
+ * It has the same path, size and workspace checks as ReadFile.
+ */
+export function ReadFileWithEncoding(rel: string, selected: string): $CancellablePromise<$models.FileContent> {
+    return $Call.ByID(1857836606, rel, selected).then(($result: any) => {
+        return $$createType10($result);
+    });
+}
+
+/**
+ * Rename moves an entry within the workspace without replacing a destination.
  */
 export function Rename(fromRel: string, toRel: string): $CancellablePromise<void> {
     return $Call.ByID(3533008927, fromRel, toRel);
@@ -260,9 +287,8 @@ export function TransformDump(rel: string, outRel: string, t: datatools$0.DumpTr
 /**
  * WriteFile writes content atomically. If the file already exists and
  * expectedRevision is non-empty, the on-disk revision must match or ErrStale is
- * returned (optimistic concurrency). content is UTF-8; encoding (utf-8,
- * utf-8-bom, utf-16le, utf-16be, latin-1; empty = utf-8) selects the on-disk
- * encoding so a non-UTF-8 file round-trips. Returns the new revision.
+ * returned (optimistic concurrency). Content is UTF-8. The encoding from
+ * ReadFile or ReadFileWithEncoding selects the on-disk representation.
  */
 export function WriteFile(rel: string, content: string, expectedRevision: string, encoding: string): $CancellablePromise<$models.WriteResult> {
     return $Call.ByID(3558372542, rel, content, expectedRevision, encoding).then(($result: any) => {

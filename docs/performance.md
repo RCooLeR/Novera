@@ -18,7 +18,7 @@ needle produced these medians:
 
 This measures a synthetic in-memory pathological case, not general app or disk
 speed. The baseline used the exact pre-edit source with the same toolchain.
-See the [full analysis](project-analysis-2026-09-20.md#performance-evidence),
+See the [historical analysis](project-analysis-2026-09-20.md#performance-evidence),
 [raw before results](benchmarks/2026-09-20-folded-search-before.txt), and
 [raw after results](benchmarks/2026-09-20-folded-search-after.txt).
 

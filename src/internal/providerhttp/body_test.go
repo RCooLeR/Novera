@@ -62,3 +62,14 @@ func TestReadAllRejectsOversizedChunkedResponse(t *testing.T) {
 		t.Fatalf("bounded prefix = %q, want %q", got, "12345")
 	}
 }
+
+func TestReadErrorDetailKeepsBoundedPrefix(t *testing.T) {
+	for _, length := range []int64{-1, 20000} {
+		body := "gateway diagnostic test-key " + strings.Repeat("x", 20000)
+		reader := strings.NewReader(body)
+		got := ReadErrorDetail(&http.Response{Body: io.NopCloser(reader), ContentLength: length}, "test-key")
+		if !strings.HasPrefix(got, "gateway diagnostic [redacted]") || !strings.HasSuffix(got, "[provider response truncated]") || int64(len(body)-reader.Len()) != MaxErrorResponseBytes+1 {
+			t.Fatal("missing bounded diagnostic or wrong acquisition limit")
+		}
+	}
+}

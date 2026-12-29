@@ -9,16 +9,17 @@ import (
 // (`before` = context + removed lines) and the text to put in its place
 // (`after` = context + added lines).
 type patchHunk struct {
-	before string
-	after  string
+	removedAll bool
+	before     string
+	after      string
 }
 
 // parseUnifiedHunks parses the hunks of a unified diff body. It ignores the
-// ---/+++ file headers (the tool takes the path separately) and the @@ line
+// ---/+++ file headers before the first hunk and the @@ line
 // numbers (models routinely get them wrong); each hunk is reduced to before/
 // after text so the applier can anchor by content instead of by offset.
 func parseUnifiedHunks(diff string) ([]patchHunk, error) {
-	lines := strings.Split(diff, "\n")
+	lines := strings.Split(strings.ReplaceAll(diff, "\r\n", "\n"), "\n")
 	// A trailing newline in the patch yields a spurious empty final element;
 	// drop one so it isn't mistaken for a blank context line on the last hunk.
 	if len(lines) > 0 && lines[len(lines)-1] == "" {
@@ -30,7 +31,7 @@ func parseUnifiedHunks(diff string) ([]patchHunk, error) {
 	inHunk := false
 	flush := func() {
 		if inHunk {
-			hunks = append(hunks, patchHunk{before: strings.Join(before, "\n"), after: strings.Join(after, "\n")})
+			hunks = append(hunks, patchHunk{removedAll: len(after) == 0, before: strings.Join(before, "\n"), after: strings.Join(after, "\n")})
 		}
 		before, after = nil, nil
 	}
@@ -39,9 +40,8 @@ func parseUnifiedHunks(diff string) ([]patchHunk, error) {
 		case strings.HasPrefix(ln, "@@"):
 			flush()
 			inHunk = true
-		case strings.HasPrefix(ln, "diff ") || strings.HasPrefix(ln, "index ") ||
-			strings.HasPrefix(ln, "---") || strings.HasPrefix(ln, "+++"):
-			// file headers — ignore
+		case inHunk && (strings.HasPrefix(ln, "diff ") || strings.HasPrefix(ln, "index ")):
+			return nil, fmt.Errorf("apply one file per patch")
 		case strings.HasPrefix(ln, "\\"):
 			// "\ No newline at end of file" — ignore
 		case !inHunk:
@@ -78,17 +78,61 @@ func parseUnifiedHunks(diff string) ([]patchHunk, error) {
 // ones, so overlapping edits still resolve in order.
 func applyHunks(content string, hunks []patchHunk) (string, error) {
 	for i, h := range hunks {
-		if strings.TrimSpace(h.before) == "" && h.before == "" {
-			return "", fmt.Errorf("hunk %d has no context or removed lines to anchor to — include surrounding context", i+1)
+		if h.before == "" {
+			return "", fmt.Errorf("hunk %d needs surrounding context", i+1)
 		}
-		n := strings.Count(content, h.before)
-		if n == 0 {
-			return "", fmt.Errorf("hunk %d did not match the file (its context/removed lines were not found) — the file may have changed; re-read it", i+1)
+		oldText := matchLineEndings(content, h.before)
+		after := matchLineEndings(content, h.after)
+		match := -1
+		for start := 0; start < len(content); {
+			index := strings.Index(content[start:], oldText)
+			if index < 0 {
+				break
+			}
+			index += start
+			end := index + len(oldText)
+			if (index == 0 || content[index-1] == '\n') &&
+				(end == len(content) || content[end] == '\n' || strings.HasPrefix(content[end:], "\r\n")) {
+				if match >= 0 {
+					return "", fmt.Errorf("hunk %d is ambiguous, include more context", i+1)
+				}
+				match = index
+			}
+			start = index + 1
 		}
-		if n > 1 {
-			return "", fmt.Errorf("hunk %d is ambiguous (%d matches) — include more surrounding context", i+1, n)
+		if match < 0 {
+			return "", fmt.Errorf("hunk %d did not match complete lines in the current file", i+1)
 		}
-		content = strings.Replace(content, h.before, h.after, 1)
+		end := match + len(oldText)
+		if h.removedAll {
+			switch {
+			case strings.HasPrefix(content[end:], "\r\n"):
+				end += 2
+			case strings.HasPrefix(content[end:], "\n"):
+				end++
+			case end == len(content) && match > 0:
+				match--
+				if match > 0 && content[match-1] == '\r' {
+					match--
+				}
+			}
+		}
+		content = content[:match] + after + content[end:]
 	}
 	return content, nil
+}
+
+// Use a consistent file's line endings for snippets sent through a provider.
+// Preserve explicit byte choices for files that already mix conventions.
+func matchLineEndings(content, snippet string) string {
+	if !strings.Contains(snippet, "\n") {
+		return snippet
+	}
+	if !strings.Contains(content, "\r\n") {
+		return strings.ReplaceAll(snippet, "\r\n", "\n")
+	}
+	if strings.Count(content, "\n") != strings.Count(content, "\r\n") {
+		return snippet
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(snippet, "\r\n", "\n"), "\n", "\r\n")
 }

@@ -1,0 +1,60 @@
+.bfv { position: absolute; inset: 0; display: flex; flex-direction: column; min-height: 0; background: var(--bg-app); }
+.bfv__bar {
+  display: flex; align-items: center; gap: 8px; flex: none;
+  padding: 5px 10px; background: var(--bg-app); border-bottom: 1px solid var(--border); font-size: var(--fs-xs);
+}
+.bfv__name { color: var(--text-strong); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bfv__badge { color: var(--text-faint); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; flex: none; }
+.bfv__size { color: var(--text-muted); font-family: var(--mono); flex: none; }
+.bfv__approx { color: var(--amber); flex: none; }
+.bfv__spacer { flex: 1; }
+.bfv__search { display: flex; align-items: center; gap: 4px; background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 1px 4px; }
+.bfv__searchicon { color: var(--text-faint); flex: none; }
+.bfv__input { background: none; border: none; color: var(--text); font-size: var(--fs-sm); width: 150px; padding: 3px 2px; }
+.bfv__input::placeholder { color: var(--text-faint); }
+.bfv__goto { width: 100px; background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--radius); font-family: var(--mono); }
+.bfv__opt { font-family: var(--mono); font-size: 11px; color: var(--text-faint); padding: 1px 4px; border-radius: 3px; }
+.bfv__opt.on { background: var(--action); color: var(--on-action); }
+.bfv__btn { color: var(--text-muted); padding: 0 4px; font-size: 13px; }
+.bfv__btn:hover { color: var(--text-strong); }
+.bfv__toggle { width: 26px; height: 24px; display: grid; place-items: center; border-radius: 4px; color: var(--text-muted); flex: none; }
+.bfv__toggle:hover { background: var(--bg-hover); color: var(--text-strong); }
+.bfv__toggle.on { background: var(--accent-subtle); color: var(--accent); }
+.bfv__note { flex: none; padding: 3px 12px; font-size: var(--fs-xs); color: var(--text-muted); background: var(--bg-panel); border-bottom: 1px solid var(--border); }
+.bfv__body {
+  flex: 1; min-height: 0; overflow: auto; padding: 4px 0;
+  font-family: var(--mono); font-size: 12px; line-height: 18px; color: var(--text);
+  white-space: pre; tab-size: 4;
+}
+.bfv__row { display: flex; height: 18px; line-height: 18px; }
+.bfv__row.hit { background: var(--amber-bg); }
+.bfv__gutter {
+  flex: none; width: 72px; padding-right: 12px; text-align: right;
+  color: var(--text-faint); user-select: none; overflow: hidden; white-space: nowrap;
+}
+.bfv__text { flex: 1; white-space: pre; overflow: hidden; user-select: text; padding-right: 16px; }
+.bfv__match { background: var(--match); color: var(--text-strong); border-radius: 2px; }
+.bfv__edge { color: var(--text-faint); font-size: var(--fs-xs); text-align: center; padding: 6px; user-select: none; }
+
+/* big-file editing */
+.bfv__editbanner { display: flex; align-items: center; gap: 8px; flex: none; padding: 6px 12px; background: var(--amber-bg); border-bottom: 1px solid var(--border-strong); font-size: var(--fs-sm); color: var(--amber); }
+.bfv__editbanner .btn { padding: 4px 10px; font-size: var(--fs-xs); }
+.bfv__editwrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.bfv__edittoolbar { display: flex; align-items: center; gap: 8px; flex: none; padding: 5px 10px; background: var(--bg-elevated); border-bottom: 1px solid var(--border); font-size: var(--fs-xs); color: var(--text-muted); }
+.bfv__edittoolbar .btn { padding: 4px 10px; font-size: var(--fs-xs); }
+.bfv__edit { flex: 1; min-height: 0; width: 100%; resize: none; border: none; background: var(--bg-app); color: var(--text); font-family: var(--mono); font-size: 12px; line-height: 18px; padding: 4px 12px; white-space: pre; overflow: auto; tab-size: 4; }
+
+/* per-line syntax highlight (ported from Quarry) */
+.bfv__text .hl-comment { color: var(--syntax-comment); font-style: italic; }
+.bfv__text .hl-string { color: var(--syntax-string); }
+.bfv__text .hl-number { color: var(--syntax-number); }
+.bfv__text .hl-keyword { color: var(--syntax-keyword); }
+.bfv__text .hl-key, .bfv__text .hl-ident { color: var(--syntax-key); }
+.bfv__text .hl-csv-0 { color: var(--red); }
+.bfv__text .hl-csv-1 { color: var(--syntax-number); }
+.bfv__text .hl-csv-2 { color: var(--amber); }
+.bfv__text .hl-csv-3 { color: var(--syntax-string); }
+.bfv__text .hl-csv-4 { color: var(--cyan); }
+.bfv__text .hl-csv-5 { color: var(--syntax-keyword); }
+.bfv__text .hl-csv-6 { color: var(--purple); }
+.bfv__text .hl-csv-7 { color: var(--text-muted); }

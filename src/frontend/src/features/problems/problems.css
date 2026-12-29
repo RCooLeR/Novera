@@ -1,0 +1,9 @@
+.problems { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.problems__bar { display: flex; align-items: center; gap: 10px; padding: 6px 12px; border-bottom: 1px solid var(--border); }
+.problems__summary { flex: 1; font-size: var(--fs-xs); color: var(--text-muted); }
+.problems__list { flex: 1; overflow: auto; min-height: 0; }
+.problems__item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 4px 12px; cursor: pointer; font-size: var(--fs-sm); text-align: left; }
+.problems__item:hover { background: var(--bg-hover); }
+.problems__kind { font-size: 10px; font-weight: 600; color: var(--text-faint); min-width: 48px; }
+.problems__msg { font-family: var(--mono); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.problems__loc { font-size: var(--fs-xs); color: var(--text-faint); white-space: nowrap; }

@@ -281,6 +281,22 @@ func TestStartIndexingMarksEmptyDocumentDone(t *testing.T) {
 	}
 }
 
+func TestIndexingWithoutPersistenceDoesNotFingerprintOrWrite(t *testing.T) {
+	old := persistentIndexCacheEnabled()
+	SetPersistentIndexCache(false)
+	t.Cleanup(func() { SetPersistentIndexCache(old) })
+	doc := openDocumentBytes(t, []byte("a\nb\nc\n"))
+	if err := doc.StartIndexing(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !doc.IndexProgress().Done || doc.indexSampleHash != "" {
+		t.Fatal("disabled persistent cache should only build the in-memory index")
+	}
+	if _, err := os.Stat(indexCachePath(doc.Path())); !os.IsNotExist(err) {
+		t.Fatalf("unexpected cache file or stat failure: %v", err)
+	}
+}
+
 func TestOpenFileLoadsCompletedIndexCache(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cached.txt")
@@ -651,7 +667,7 @@ func TestOpenFileFallsBackToLegacyIndexCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := json.MarshalIndent(indexCacheFile{
-		Version:         indexCacheVersion,
+		Version:         legacyIndexCacheVersion,
 		Path:            path,
 		Size:            info.Size(),
 		ModTimeUnixNano: info.ModTime().UnixNano(),
@@ -754,6 +770,9 @@ func TestOpenFileIgnoresStaleIndexCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stale.Close()
+	if stale.indexSampleHash != "" {
+		t.Fatal("an incompatible cache triggered a full-source digest")
+	}
 	if progress := stale.IndexProgress(); progress.Done {
 		t.Fatalf("progress = %#v, want stale cache ignored", progress)
 	}

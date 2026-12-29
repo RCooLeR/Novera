@@ -3,6 +3,7 @@ package bigfile
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 var ErrServiceStopped = errors.New("big-file service is shutting down")
@@ -42,21 +43,37 @@ func (s *FileService) beginServiceShutdown() (bool, chan struct{}) {
 
 // ServiceShutdown permanently closes service admission, cancels interactive
 // searches and the active transform job, cancels all indexers, then drains
-// every retained document lease. Concurrent calls are idempotent and observe
-// the same terminal error.
+// retained leases. A blocked storage device must not hold the main thread
+// indefinitely. Cleanup keeps ownership of leases if the caller times out.
 func (s *FileService) ServiceShutdown() error {
-	owner, done := s.beginServiceShutdown()
-	if !owner {
-		<-done
-		if s == nil {
-			return nil
-		}
-		s.serviceMu.Lock()
-		err := s.serviceStopErr
-		s.serviceMu.Unlock()
-		return err
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return s.shutdownContext(ctx)
+}
 
+func (s *FileService) shutdownContext(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	owner, done := s.beginServiceShutdown()
+	if owner {
+		go s.drainService(done)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		select {
+		case <-done:
+		default:
+			return ctx.Err()
+		}
+	}
+	s.serviceMu.Lock()
+	defer s.serviceMu.Unlock()
+	return s.serviceStopErr
+}
+
+func (s *FileService) drainService(done chan struct{}) {
 	s.cancelAllSearchRequests()
 	jobDone := s.jobs().stop()
 	registryDone := s.reg.BeginShutdown()
@@ -75,5 +92,4 @@ func (s *FileService) ServiceShutdown() error {
 	s.serviceStopErr = registryErr
 	close(done)
 	s.serviceMu.Unlock()
-	return registryErr
 }

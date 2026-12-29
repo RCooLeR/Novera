@@ -16,6 +16,7 @@ const MARGIN = 200; // rows loaded before the visible start, for scroll slack
 // so the scrollbar spans the whole file and jumps are fast); a filter or sort is
 // computed over the whole file by the backend and served from cache.
 export default function TableView({ rel, sourceVersion = 0 }: { rel: string; sourceVersion?: number }) {
+  const openTableInViewer = useStore((s) => s.openTableInViewer);
   const setStatus = useStore((s) => s.setStatus);
   const [columns, setColumns] = useState<string[]>([]);
   const [sheet, setSheet] = useState("");
@@ -23,6 +24,13 @@ export default function TableView({ rel, sourceVersion = 0 }: { rel: string; sou
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [capped, setCapped] = useState(false);
+  const [columnsTruncated, setColumnsTruncated] = useState(false);
+  const [countError, setCountError] = useState("");
+  const [paged, setPaged] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [jump, setJump] = useState("");
+  const previousPages = useRef<number[]>([]);
+  const requestedStart = useRef(0);
 
   const [windowStart, setWindowStart] = useState(0);
   const [windowRows, setWindowRows] = useState<string[][]>([]);
@@ -61,7 +69,21 @@ export default function TableView({ rel, sourceVersion = 0 }: { rel: string; sou
   // whenever the file, filter, sort, or delimiter changes.
   useEffect(() => {
     let alive = true;
-    let initial = true;
+    let readerId: string | undefined;
+    let pendingPage: ReturnType<typeof query> | undefined;
+    let pendingCount: ReturnType<typeof Workspace.TableInfo> | undefined;
+    const release = (id?: string) => {
+      if (id) void Workspace.CloseTable(rel, id).catch((e) => setStatus(errMessage(e), "error"));
+    };
+    previousPages.current = [];
+    requestedStart.current = 0;
+    setPaged(false);
+    setCapped(false);
+    setColumnsTruncated(false);
+    setCountError("");
+    setSheet("");
+    setDetected("");
+    setJump("");
     clearTimeout(fetchTimer.current);
     setError("");
     setMessage("");
@@ -71,76 +93,113 @@ export default function TableView({ rel, sourceVersion = 0 }: { rel: string; sou
     setTotalRows(-1);
     setHasMore(false);
     const loader = new LatestWindowLoader({
-      query,
+      query: async (offset) => {
+        pendingPage = query(offset);
+        const page = await pendingPage;
+        pendingPage = undefined;
+        // A browse response renews the reader lease even if React disposed
+        // the originating view while the bridge call was still in flight.
+        if (alive) readerId = page.readerId;
+        else release(page.readerId);
+        return page;
+      },
       loaded: (p, offset) => {
-        initial = false;
+        if (p.hasMore && p.rows.length < WINDOW) {
+          // A byte-limited page may be smaller than one screen. Keep one
+          // bounded page and navigate by actual returned lengths, never by
+          // the requested limit or a fixed scroll margin.
+          if (!p.rows.length) {
+            setError("No rows fit in the preview window.");
+            return;
+          }
+          setPaged(true);
+          if (requestedStart.current >= offset + p.rows.length) {
+            windowLoader.current?.request(requestedStart.current);
+            return;
+          }
+        }
         setError("");
         setColumns(p.columns);
         setSheet(p.sheet);
         setDetected(p.delimiter);
         setCapped(p.capped);
+        setColumnsTruncated(Boolean(p.columnsTruncated));
         setMessage(p.message);
         setWindowRows(p.rows);
         setWindowStart(offset);
         setHasMore(p.hasMore);
-        if (p.totalRows >= 0) setTotalRows(p.totalRows); // filter/sort: exact total
+        if (p.totalRows >= 0) setTotalRows(p.totalRows);
+        else if (!p.hasMore && (offset === 0 || p.rows.length > 0)) setTotalRows(offset + p.rows.length);
       },
-      failed: (e) => {
-        if (initial) setError(errMessage(e));
-        else setStatus(errMessage(e), "error");
-      },
+      failed: (e) => setError(errMessage(e)),
       loading: setLoading,
     });
     windowLoader.current = loader;
     loader.request(0);
     if (!filteringOrSorting) {
-      Workspace.TableInfo(rel, delimiter)
+      pendingCount = Workspace.TableInfo(rel, delimiter);
+      pendingCount
         .then((info) => {
           if (alive) setTotalRows(info.rows);
         })
-        .catch(() => {});
+        .catch((e) => { if (alive) setCountError(errMessage(e)); });
     }
     return () => {
       alive = false;
       loader.dispose();
+      void pendingPage?.cancel?.();
+      void pendingCount?.cancel?.();
+      release(readerId);
       windowLoader.current = null;
       clearTimeout(fetchTimer.current);
     };
-  }, [query, filteringOrSorting, rel, delimiter, setStatus]);
+  }, [query, filteringOrSorting, rel, delimiter, setStatus, retry]);
 
   const onVisibleRange = useCallback(
     (start: number, end: number) => {
       clearTimeout(fetchTimer.current);
+      requestedStart.current = start;
       if (start >= windowStart && end <= windowStart + windowRows.length) return; // covered
-      const offset = Math.max(0, start - MARGIN);
-      if (offset === windowStart && windowRows.length > 0) return;
+      let offset = Math.max(0, start - MARGIN);
+      if (offset === windowStart && windowRows.length > 0) {
+        if (start <= windowStart || !hasMore) return;
+        offset = start;
+      }
       // Capture this query's loader. A timer that races effect cleanup cannot
       // issue the previous filter's offset against a replacement query.
       const loader = windowLoader.current;
       fetchTimer.current = setTimeout(() => loader?.request(offset), 90);
     },
-    [windowStart, windowRows.length],
+    [windowStart, windowRows.length, hasMore],
   );
 
-  const baseName = rel.split("/").pop() ?? "data";
+  const baseName = (rel.split(/[\\/]/).pop() || "data").replace(/\.[^.]+$/, "");
+  const first = windowStart + 1;
+  const last = windowStart + windowRows.length;
+  const scope = `rows ${first.toLocaleString()}–${last.toLocaleString()} · ${columns.length} columns`;
+  const canExport = windowRows.length > 0 && !loading && !error && filter === debFilter;
+  const goTo = (offset: number, back = false) => {
+    if (!back) previousPages.current = [...previousPages.current.slice(-49), windowStart];
+    requestedStart.current = offset;
+    windowLoader.current?.request(offset);
+    setJump("");
+  };
   const copyCsv = async () => {
     try {
       await writeClipboardText(toCsv(columns, windowRows));
-      setStatus(`Copied the visible window (${windowRows.length} rows) as CSV.`, "success");
+      setStatus(`Copied ${scope} as CSV.`, "success");
     } catch (error) {
       setStatus(errMessage(error), "error");
     }
   };
   const exportCsv = async () => {
     try {
-      const path = await Shell.SaveTextFile(baseName.replace(/\.[^.]+$/, "") + ".csv", toCsv(columns, windowRows));
-      if (path) setStatus(`Exported the visible window (${windowRows.length} rows) to ${path}`, "success");
+      const path = await Shell.SaveTextFile(`${baseName}-rows-${first}-${last}.csv`, toCsv(columns, windowRows));
+      if (path) setStatus(`Exported ${scope} to ${path}`, "success");
     } catch (e) {
       setStatus(errMessage(e), "error");
     }
   };
-
-  if (error) return <div className="dbq__error">{error}</div>;
 
   // Virtualize over the exact total when known; until the background count lands,
   // use a provisional total that grows with the frontier so forward scroll works.
@@ -148,7 +207,7 @@ export default function TableView({ rel, sourceVersion = 0 }: { rel: string; sou
   const countLabel =
     totalRows >= 0
       ? `${totalRows.toLocaleString()} row${totalRows === 1 ? "" : "s"}${capped ? " (capped — narrow the filter)" : ""}`
-      : `counting… (${(windowStart + windowRows.length).toLocaleString()}+ loaded)`;
+      : countError ? "Total unavailable" : "Counting rows…";
 
   return (
     <div className="dbq">
@@ -159,7 +218,8 @@ export default function TableView({ rel, sourceVersion = 0 }: { rel: string; sou
             className="dbq__filter"
             value={filter}
             spellCheck={false}
-            placeholder="Filter rows (whole file)…"
+            aria-label="Filter rows"
+            placeholder="Filter rows…"
             onChange={(e) => setFilter(e.target.value)}
           />
         </span>
@@ -176,30 +236,60 @@ export default function TableView({ rel, sourceVersion = 0 }: { rel: string; sou
         <span className="dbq__meta">
           {sheet ? `${sheet} · ` : ""}
           {countLabel}
-          {columns.length > 0 ? ` × ${columns.length} col` : ""}
         </span>
-        {columns.length > 0 && (
-          <>
-            <button className="btn" onClick={() => void copyCsv()} title="Copy the visible window as CSV">
-              <Clipboard size={13} /> Copy
-            </button>
-            <button className="btn" onClick={() => void exportCsv()} title="Export the visible window to a CSV file">
-              <Download size={13} /> Export
-            </button>
-          </>
+        {sort && <button className="btn" onClick={() => setSort(null)}>Clear sort</button>}
+        {isDelimited && (error || countError) && (
+          <button type="button" className="btn" onClick={() => openTableInViewer(rel)}>Open in large-file viewer</button>
         )}
       </div>
+      {windowRows.length > 0 && !error && (
+        <div className="dbq__bar">
+          <span className="dbq__meta">Window · {scope}</span>
+          <button className="btn" disabled={!canExport} onClick={() => void copyCsv()} title={`Copy ${scope} as CSV`}>
+            <Clipboard size={13} /> Copy window
+          </button>
+          <button className="btn" disabled={!canExport} onClick={() => void exportCsv()} title={`Export ${scope} as CSV`}>
+            <Download size={13} /> Export window
+          </button>
+        </div>
+      )}
+      {paged && !error && (
+        <form className="dbq__bar" onSubmit={(e) => {
+          e.preventDefault();
+          if (!loading && Number(jump) >= 1) goTo(Number(jump) - 1);
+        }}>
+          <span className="dbq__meta">Wide rows · paged</span>
+          <button type="button" className="btn" disabled={!windowStart || loading}
+            onClick={() => goTo(previousPages.current.pop() ?? 0, true)}>Previous</button>
+          <button type="button" className="btn" disabled={!hasMore || loading || (totalRows >= 0 && last >= totalRows)}
+            onClick={() => goTo(last)}>Next</button>
+          <input className="dbq__limit dbq__jump" type="number" aria-label="Go to row" placeholder="Row"
+            required min={1} max={totalRows > 0 ? totalRows : last} value={jump} onChange={(e) => setJump(e.target.value)} />
+          <button type="submit" className="btn" disabled={loading || !jump}>Go</button>
+        </form>
+      )}
+      {countError && totalRows < 0 && countError !== error && (
+        <div className="dbq__warning" role="status">Row count unavailable. {countError}</div>
+      )}
+      {columnsTruncated && <div className="dbq__warning" role="status">Extra fields omitted. Preview and export cover the first {columns.length} columns.</div>}
+      {message && windowRows.length > 0 && <div className="dbq__warning" role="status">{message}</div>}
       <div className="dbq__results">
-        {message && windowRows.length === 0 ? (
+        {error ? (
+          <div className="dbq__error" role="alert">
+            {error} <button className="btn" onClick={() => setRetry((v) => v + 1)}>Retry</button>
+          </div>
+        ) : message && windowRows.length === 0 ? (
           <div className="dbq__hint">{message}</div>
         ) : columns.length === 0 ? (
           <div className="dbq__hint">Loading…</div>
         ) : (
           <VirtualGrid
+            key={paged ? windowStart : "scroll"}
             columns={columns}
             rows={windowRows}
-            windowStart={windowStart}
-            totalRows={effectiveTotal}
+            windowStart={paged ? 0 : windowStart}
+            rowOffset={paged ? windowStart : 0}
+            totalRows={paged ? undefined : effectiveTotal}
             sort={sort}
             onSort={(i) => setSort((s) => nextSort(s, i))}
             onVisibleRange={onVisibleRange}

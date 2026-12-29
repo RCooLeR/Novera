@@ -54,6 +54,16 @@ let directoryLoadAttemptCounter = 0;
 export const latestDirectoryLoadAttempts = new Map<string, number>();
 export const toolOperation = new ExclusiveOperation();
 export const workspaceSearchRequests = new LatestRequest();
+export const diagnosticsRequests = new LatestRequest();
+export const fileIndexRequests = new LatestRequest();
+
+export function stopWorkspaceScans() {
+  workspaceSearchRequests.invalidate();
+  diagnosticsRequests.invalidate();
+  fileIndexRequests.invalidate();
+  return { searching: false, loadingDiagnostics: false, loadingAllFiles: false };
+}
+
 export const jobsListRequests = new LatestRequest();
 export const artifactListRequests = new LatestRequest();
 export const auditLogRequests = new LatestRequest();

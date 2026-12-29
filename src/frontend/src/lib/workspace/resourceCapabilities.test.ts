@@ -63,6 +63,14 @@ describe("active resource capabilities", () => {
     });
   });
 
+  it.each(["dump.txt", "records.TEXT"])("allows a format choice for %s without guessing a format", (path) => {
+    const capabilities = resourceCapabilities(resource({ path, tooLarge: true }));
+    expect(resourceCommandEligibility(capabilities, false)).toMatchObject({
+      dataTools: true, inferCsvSchema: false, analyzeDump: false,
+    });
+    expect(resourceCommandEligibility(resourceCapabilities(resource({ path, binary: true })), false).dataTools).toBe(false);
+  });
+
   it("keeps large CSV files backend-addressable without claiming they are editor-editable", () => {
     const capabilities = resourceCapabilities(resource({ path: "exports/huge.csv", tooLarge: true }));
     expect(capabilities).toMatchObject({ realFile: true, editable: false, csv: true, largeFile: true });
@@ -107,4 +115,22 @@ describe("active resource capabilities", () => {
       dataTools: true,
     });
   });
+});
+
+describe("table source capabilities", () => {
+  it.each(["data/items.csv", "sales/Q1.TSV"])("enables data actions for the table at %s only", (rel) => {
+    const capabilities = resourceCapabilities(resource({ kind: "table", path: "grid:display", rel }));
+    expect(capabilities).toMatchObject({ path: rel, csv: true, editable: false, realFile: false });
+    expect(resourceCommandEligibility(capabilities, false)).toMatchObject({
+      dataTools: true, inferCsvSchema: true, csvToSql: true, save: false, saveArtifact: false,
+    });
+  });
+
+  it.each(["../data.csv", "file.csv:stream.csv", "/data.csv", "book.xlsx", "dump.sql", "C:/data.csv"])(
+    "refuses a synthetic or unsupported table source %s", (rel) => {
+      expect(resourceCapabilities(resource({ kind: "table", path: "decoy.csv", rel }))).toMatchObject({
+        path: null, csv: false, dump: false,
+      });
+    },
+  );
 });

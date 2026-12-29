@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   writeFile: vi.fn(),
   readFile: vi.fn(),
+  readWithEncoding: vi.fn(),
+  listDir: vi.fn(),
   settingsSave: vi.fn(),
   settingsLoad: vi.fn(),
   settingsLoadError: vi.fn(),
@@ -11,10 +13,13 @@ const mocks = vi.hoisted(() => ({
   secretSetKey: vi.fn(),
   secretDeleteKey: vi.fn(),
   listModels: vi.fn(),
+  formatText: vi.fn(),
 }));
 
+vi.mock("../features/editor/formatText", () => ({ formatText: mocks.formatText }));
+
 vi.mock("../api/services", () => ({
-  Workspace: { WriteFile: mocks.writeFile, ReadFile: mocks.readFile },
+  Workspace: { WriteFile: mocks.writeFile, ReadFile: mocks.readFile, ReadFileWithEncoding: mocks.readWithEncoding, ListDir: mocks.listDir },
   Settings: {
     Save: mocks.settingsSave,
     Load: mocks.settingsLoad,
@@ -36,6 +41,7 @@ vi.mock("../api/services", () => ({
 }));
 
 import { useStore, type Tab } from "./store";
+import { setActiveEditor } from "../features/editor/editorBridge";
 
 const WORKSPACE_A = 101;
 const WORKSPACE_B = 202;
@@ -100,13 +106,14 @@ function installTab(tab = fileTab(), pendingTabClose: string | null = null, work
     pendingTabClose: null,
     pendingTabCloseAttemptToken: null,
     pendingTabCloseSaving: false,
-    isOpen: false,
+    isOpen: true,
     status: null,
   });
   if (pendingTabClose) useStore.getState().requestCloseTab(pendingTabClose);
 }
 
 beforeEach(() => {
+  mocks.listDir.mockResolvedValue([]);
   mocks.readFile.mockRejectedValue(new Error("readFile is not configured for this test"));
   mocks.settingsLoadError.mockResolvedValue("");
   mocks.settingsGetLLMAPIKeyStatus.mockResolvedValue({ state: "missing", message: "" });
@@ -116,9 +123,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setActiveEditor(null);
   useStore.getState().dismissStatus();
   useStore.setState({
     workspaceInstanceId: 0,
+    isOpen: false,
     tabs: [],
     activePath: null,
     pendingTabClose: null,
@@ -130,7 +139,17 @@ afterEach(() => {
     llmAPIKeyStatus: "missing",
     llmAPIKeyStatusMessage: "",
     llmAPIKeyAvailable: false,
+    llmConfigSaving: false,
     models: [],
+    modelsLoaded: false,
+    modelsLoading: false,
+    modelsError: null,
+    chat: [],
+    chatStreaming: false,
+    conversationResetting: false,
+    workspaceTransitioning: false,
+    pendingSaveCopy: null,
+    saveCopyBusy: false,
   });
   mocks.writeFile.mockReset();
   mocks.readFile.mockReset();
@@ -142,6 +161,7 @@ afterEach(() => {
   mocks.secretSetKey.mockReset();
   mocks.secretDeleteKey.mockReset();
   mocks.listModels.mockReset();
+  mocks.formatText.mockReset();
 });
 
 describe("settings saves", () => {
@@ -183,7 +203,7 @@ describe("settings saves", () => {
     expect(useStore.getState().status).toEqual({ message: "master key unavailable", kind: "error" });
   });
 
-  it("restores backend-authoritative LLM settings after a rejected optimistic save", async () => {
+  it("keeps the saved LLM settings visible after a rejected write", async () => {
     const persisted = settingsSnapshot("persisted-model");
     useStore.setState({ settings: persisted });
     mocks.settingsSave.mockRejectedValueOnce(new Error("settings file is corrupt; mutations are blocked"));
@@ -195,6 +215,74 @@ describe("settings saves", () => {
     expect(mocks.settingsLoad).toHaveBeenCalledTimes(2);
     expect(useStore.getState().settings?.llm.model).toBe("persisted-model");
     expect(useStore.getState().status).toEqual({ message: "settings file is corrupt; mutations are blocked", kind: "error" });
+  });
+
+  it("commits the replacement endpoint only after readback and clears the old provider's model", async () => {
+    const initial = settingsSnapshot("old-provider-model");
+    const settingsSaved = deferred<void>();
+    const saved = { ...initial, llm: { ...initial.llm, provider: "openai", baseURL: "https://api.openai.com/v1", model: "" } };
+    useStore.setState({ settings: initial, models: ["old-provider-model"], modelsLoaded: true });
+    mocks.settingsLoad.mockResolvedValueOnce(initial).mockResolvedValueOnce(saved);
+    mocks.settingsSave.mockReturnValueOnce(settingsSaved.promise);
+
+    const pending = useStore.getState().saveLLMConfig({ provider: "openai" });
+    expect(useStore.getState()).toMatchObject({ settings: initial, llmConfigSaving: true, models: [], modelsLoaded: false });
+    await vi.waitFor(() => expect(mocks.settingsSave).toHaveBeenCalledWith(saved));
+    expect(useStore.getState().settings).toEqual(initial);
+
+    settingsSaved.resolve();
+    await expect(pending).resolves.toEqual({ ok: true });
+    expect(useStore.getState()).toMatchObject({ settings: saved, llmConfigSaving: false });
+  });
+
+  it("requires explicit removal before changing a stored credential's exact provider origin", async () => {
+    let stored = { ...settingsSnapshot("model"), llm: { ...settingsSnapshot("model").llm, apiKeyRef: "fixture-ref" } };
+    useStore.setState({ settings: stored, llmAPIKeyStatus: "verified", llmAPIKeyAvailable: true });
+    mocks.settingsLoad.mockImplementation(async () => stored);
+    mocks.secretDeleteKey.mockImplementation(async () => { stored = { ...stored, llm: { ...stored.llm, apiKeyRef: "" } }; });
+    mocks.settingsSave.mockImplementation(async (next) => { stored = next; });
+
+    const result = await useStore.getState().saveLLMConfig({ baseURL: "https://provider.example:443/v1" });
+    expect(result).toMatchObject({ ok: false, message: expect.stringContaining("Remove the saved API key") });
+    expect(mocks.settingsSave).not.toHaveBeenCalled();
+    expect(mocks.secretDeleteKey).not.toHaveBeenCalled();
+
+    await expect(useStore.getState().setApiKey("")).resolves.toBe(true);
+    await expect(useStore.getState().saveLLMConfig({ baseURL: "https://provider.example:443/v1" })).resolves.toEqual({ ok: true });
+    expect(useStore.getState().settings?.llm.baseURL).toBe("https://provider.example:443/v1");
+  });
+
+  it("refreshes credential ownership when the queued save discovers a previously unseen key", async () => {
+    const initial = settingsSnapshot("model");
+    const stored = { ...initial, llm: { ...initial.llm, apiKeyRef: "fixture-ref" } };
+    useStore.setState({ settings: initial });
+    mocks.settingsLoad.mockResolvedValue(stored);
+    mocks.settingsGetLLMAPIKeyStatus.mockResolvedValue({ state: "verified", message: "" });
+
+    await expect(useStore.getState().saveLLMConfig({ provider: "openai" })).resolves.toMatchObject({ ok: false });
+    expect(mocks.settingsSave).not.toHaveBeenCalled();
+    expect(useStore.getState()).toMatchObject({ settings: stored, llmAPIKeyStatus: "verified", llmAPIKeyAvailable: true });
+  });
+
+  it("requires clearing prior turns before switching destinations and allows a manual model on the current one", async () => {
+    let stored = settingsSnapshot("original-model");
+    const chat = [{ id: "previous", role: "user" as const, content: "Prior destination's conversation" }];
+    useStore.setState({ settings: stored, chat });
+    mocks.settingsLoad.mockImplementation(async () => stored);
+    mocks.settingsSave.mockImplementation(async (next) => { stored = next; });
+
+    const result = await useStore.getState().saveLLMConfig({ baseURL: "https://other.example/v1" });
+    expect(result).toMatchObject({ ok: false, message: expect.stringContaining("Clear the assistant conversation") });
+    expect(mocks.settingsSave).not.toHaveBeenCalled();
+    expect(useStore.getState().chat).toEqual(chat);
+
+    useStore.setState({ conversationResetting: true });
+    await expect(useStore.getState().saveLLMConfig({ model: "manual-model" })).resolves.toMatchObject({ ok: false });
+    expect(mocks.settingsSave).not.toHaveBeenCalled();
+
+    useStore.setState({ conversationResetting: false });
+    await expect(useStore.getState().saveLLMConfig({ model: "manual-model", requestTimeoutSec: 600 })).resolves.toEqual({ ok: true });
+    expect(useStore.getState().settings?.llm).toMatchObject({ model: "manual-model", requestTimeoutSec: 600 });
   });
 
   it("serializes independent whole-object saves and merges each patch into its backend predecessor", async () => {
@@ -230,6 +318,29 @@ describe("settings saves", () => {
 });
 
 describe("model discovery", () => {
+  it("drops a response that predates two saved endpoint changes even after returning to the original URL", async () => {
+    let stored = settingsSnapshot("manual-model");
+    const initial = stored;
+    const stale = deferred<string[]>();
+    useStore.setState({ settings: stored });
+    mocks.settingsLoad.mockImplementation(async () => stored);
+    mocks.settingsSave.mockImplementation(async (next) => { stored = next; });
+    mocks.listModels.mockReturnValueOnce(stale.promise).mockResolvedValueOnce(["listed-model"]);
+
+    const pending = useStore.getState().loadModels();
+    expect(useStore.getState().modelsLoading).toBe(true);
+    await useStore.getState().saveLLMConfig({ baseURL: "https://replacement.example/v1" });
+    await useStore.getState().saveLLMConfig({ baseURL: initial.llm.baseURL, model: initial.llm.model });
+    stale.resolve(["stale-model"]);
+    await pending;
+    expect(useStore.getState()).toMatchObject({ models: [], modelsLoading: false, modelsLoaded: false });
+
+    await useStore.getState().loadModels();
+    expect(useStore.getState()).toMatchObject({ models: ["listed-model"], modelsLoaded: true });
+    expect(useStore.getState().settings?.llm.model).toBe("manual-model");
+    expect(mocks.settingsSave).toHaveBeenCalledTimes(2);
+  });
+
   it("discards a delayed result after the provider origin changes", async () => {
     const oldSettings = settingsSnapshot("");
     const currentSettings = {
@@ -269,6 +380,116 @@ describe("model discovery", () => {
 });
 
 describe("tab saves", () => {
+  it("formats and saves the original document when the user changes tabs mid-format", async () => {
+    const original = fileTab();
+    const other = fileTab({ path: "other.txt", name: "other.txt", content: "other draft" });
+    const settings = settingsSnapshot("model");
+    settings.editor.formatOnSave = true;
+    installTab(original);
+    useStore.setState({ tabs: [original, other], settings });
+    const pendingFormat = deferred<void>();
+    const run = vi.fn(async () => {
+      await pendingFormat.promise;
+      useStore.getState().updateContent(original.path, "formatted original");
+    });
+    type Editor = NonNullable<Parameters<typeof setActiveEditor>[0]>["editor"];
+    const editor = { getAction: () => ({ isSupported: () => true, run }) } as unknown as Editor;
+    setActiveEditor({ editor, workspaceInstanceId: WORKSPACE_A, tabInstanceId: original.instanceId });
+    mocks.writeFile.mockResolvedValueOnce({ revision: "saved" });
+
+    const saving = useStore.getState().saveActive();
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    useStore.getState().setActive(other.path);
+    pendingFormat.resolve();
+    await saving;
+
+    expect(mocks.writeFile).toHaveBeenCalledExactlyOnceWith(original.path, "formatted original", original.revision, original.encoding);
+    expect(useStore.getState().tabs[1]).toEqual(other);
+  });
+
+  it("saves available drafts and leaves conflicted files for review", async () => {
+    const first = fileTab();
+    const stale = fileTab({ path: "stale.txt", staleOnDisk: true, staleRevision: "disk-2" });
+    installTab(first);
+    useStore.setState({ isOpen: true, tabs: [first, stale] });
+    mocks.writeFile.mockResolvedValueOnce({ revision: "rev-2" });
+
+    await expect(useStore.getState().saveAll()).resolves.toBe(false);
+
+    expect(mocks.writeFile).toHaveBeenCalledExactlyOnceWith(first.path, first.content, first.revision, first.encoding);
+    expect(useStore.getState().tabs).toMatchObject([{ savedContent: first.content, revision: "rev-2" }, stale]);
+    expect(useStore.getState().status?.message).toContain("Review stale.txt");
+  });
+
+  it("formats an inactive Save All draft with its own language and line endings", async () => {
+    const settings = settingsSnapshot("model");
+    settings.editor.formatOnSave = true;
+    const file = fileTab({ path: "draft.json", language: "json", content: "{\r\n\"a\":1\r\n}" });
+    const other = fileTab({ path: "selected.txt", content: "", savedContent: "" });
+    installTab(file);
+    useStore.setState({ tabs: [file, other], activePath: other.path, settings });
+    const formatted = "{\r\n    \"a\": 1\r\n}";
+    mocks.formatText.mockResolvedValueOnce(formatted);
+    mocks.writeFile.mockResolvedValueOnce({ revision: "saved" });
+
+    await expect(useStore.getState().saveAll()).resolves.toBe(true);
+    expect(mocks.formatText).toHaveBeenCalledWith(file.content, "json", 4, "CRLF");
+    expect(mocks.writeFile).toHaveBeenCalledExactlyOnceWith(file.path, formatted, file.revision, file.encoding);
+    expect(useStore.getState()).toMatchObject({ activePath: other.path, tabs: [{ savedContent: formatted }, other] });
+  });
+
+  it("keeps newer edits when an inactive formatter completes on an older snapshot", async () => {
+    const settings = settingsSnapshot("model");
+    settings.editor.formatOnSave = true;
+    const file = fileTab();
+    installTab(file);
+    useStore.setState({ settings });
+    const pendingFormat = deferred<string>();
+    mocks.formatText.mockReturnValueOnce(pendingFormat.promise);
+    const saving = useStore.getState().saveTab(file.path);
+    await vi.waitFor(() => expect(mocks.formatText).toHaveBeenCalled());
+    useStore.getState().updateContent(file.path, "newer edit");
+    pendingFormat.resolve("formatted earlier edit");
+
+    await expect(saving).resolves.toMatchObject({ ok: false, outcome: "superseded" });
+    expect(mocks.writeFile).not.toHaveBeenCalled();
+    expect(useStore.getState().tabs[0].content).toBe("newer edit");
+  });
+
+  it("saves as a create-only write and retargets the draft after confirmation", async () => {
+    const source = fileTab({ encoding: "utf-16le" });
+    installTab(source);
+    useStore.setState({ isOpen: true, selectedPath: source.path });
+    mocks.writeFile.mockResolvedValueOnce({ revision: "created-1" });
+    useStore.getState().requestSaveCopy("as");
+
+    await expect(useStore.getState().saveCopyTo("saved.txt")).resolves.toBeNull();
+
+    expect(mocks.writeFile).toHaveBeenCalledExactlyOnceWith("saved.txt", source.content, "", "utf-16le");
+    expect(useStore.getState()).toMatchObject({ activePath: "saved.txt", selectedPath: "saved.txt", saveCopyBusy: false });
+    expect(useStore.getState().tabs).toMatchObject([{ path: "saved.txt", savedContent: source.content, revision: "created-1" }]);
+  });
+
+  it("keeps Save Copy open when the destination exists and preserves the source draft", async () => {
+    const source = fileTab();
+    installTab(source);
+    useStore.setState({ isOpen: true });
+    mocks.writeFile.mockRejectedValueOnce(new Error("file changed on disk"));
+    useStore.getState().requestSaveCopy("copy");
+
+    await expect(useStore.getState().saveCopyTo("existing.txt")).resolves.toContain("destination already exists");
+    expect(useStore.getState()).toMatchObject({ tabs: [source], pendingSaveCopy: { mode: "copy" }, saveCopyBusy: false });
+  });
+
+  it("tracks staged edits for a binary tab opened in the large-file viewer", () => {
+    const tab = fileTab({ binary: true, tooLarge: false, content: "", savedContent: "" });
+    installTab(tab);
+    useStore.getState().setLargeFileState(tab.path, { sessionId: "binary-session", dirty: true });
+    useStore.getState().requestCloseTab(tab.path);
+
+    expect(useStore.getState().tabs).toMatchObject([{ largeFileSessionId: "binary-session", largeFileDirty: true }]);
+    expect(useStore.getState().pendingTabClose).toBe(tab.path);
+  });
   it("retains the exact external revision when a dirty editor receives a watcher refresh", async () => {
     installTab();
     mocks.readFile.mockResolvedValueOnce({
@@ -380,6 +601,35 @@ describe("tab saves", () => {
       savedContent: "edited once",
       revision: "rev-2",
     });
+  });
+
+  it("requires a byte-preserving reopen before converting an unknown source", async () => {
+    installTab(fileTab({ content: "Ï", savedContent: "Ï", encoding: "latin-1" }));
+    await expect(useStore.getState().convertEncoding("notes.txt", "utf-8")).resolves.toMatchObject({ ok: false });
+    mocks.readWithEncoding.mockResolvedValueOnce({ revision: "rev-1", content: "П", encoding: "windows-1251" });
+    await useStore.getState().reopenWithEncoding("notes.txt", "windows-1251");
+    expect(mocks.writeFile).not.toHaveBeenCalled();
+    expect(useStore.getState().tabs[0]).toMatchObject({ encoding: "windows-1251", content: "П", savedContent: "П" });
+    mocks.writeFile.mockResolvedValueOnce({ revision: "rev-2" });
+    await useStore.getState().convertEncoding("notes.txt", "utf-8");
+    expect(mocks.writeFile).toHaveBeenCalledWith("notes.txt", "П", "rev-1", "utf-8");
+  });
+
+  it("rejects a changed revision and keeps edits made during a pending reopen", async () => {
+    installTab(fileTab({ content: "Ï", savedContent: "Ï", encoding: "latin-1" }));
+    mocks.readWithEncoding.mockResolvedValueOnce({ revision: "rev-2", content: "changed", encoding: "windows-1251" });
+    await useStore.getState().reopenWithEncoding("notes.txt", "windows-1251");
+    expect(useStore.getState().tabs[0].content).toBe("Ï");
+    const read = deferred<{ content: string; revision: string; encoding: string }>();
+    mocks.readWithEncoding.mockReturnValueOnce(read.promise);
+    const reopening = useStore.getState().reopenWithEncoding("notes.txt", "windows-1251");
+    useStore.getState().updateContent("notes.txt", "newer edit");
+    read.resolve({ content: "П", revision: "rev-1", encoding: "windows-1251" });
+    await reopening;
+    await useStore.getState().reopenWithEncoding("notes.txt", "windows-1251");
+    expect(mocks.readWithEncoding).toHaveBeenCalledTimes(2);
+    expect(useStore.getState().tabs[0]).toMatchObject({ content: "newer edit", encoding: "latin-1" });
+    expect(mocks.writeFile).not.toHaveBeenCalled();
   });
 
   it("keeps newer edits dirty after an encoding save", async () => {
@@ -578,4 +828,14 @@ describe("Save & Close", () => {
     expect(useStore.getState().pendingTabCloseAttemptToken).toBe(reopenedAttemptToken);
     expect(useStore.getState().pendingTabCloseSaving).toBe(false);
   });
+});
+
+it("clears recent folders on Welcome without erasing other saved preferences", async () => {
+  const persisted = { ...settingsSnapshot("existing-model"), lastWorkspace: "last", recentWorkspaces: ["last", "other"] };
+  useStore.setState({ isOpen: false, workspaceTransitioning: false, settings: persisted, recents: persisted.recentWorkspaces });
+  mocks.settingsLoad.mockResolvedValueOnce(persisted);
+  mocks.settingsSave.mockResolvedValueOnce(undefined);
+  await useStore.getState().clearRecentFolders();
+  expect(mocks.settingsSave).toHaveBeenCalledWith({ ...persisted, lastWorkspace: "", recentWorkspaces: [] });
+  expect(useStore.getState().recents).toEqual([]);
 });

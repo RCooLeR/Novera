@@ -1,66 +1,78 @@
 // Package terminal is the Wails service backing the integrated terminal. It
 // runs a real interactive shell on a pseudo-terminal (ConPTY on Windows, a
-// unix PTY elsewhere) and streams output to the frontend over Wails events.
+// unix PTY elsewhere) and streams output to the frontend on demand.
 // Output is base64-encoded so a chunk boundary that splits a multi-byte rune
 // can never corrupt the stream.
 package terminal
 
 import (
-	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
+	"strconv"
 	"sync"
 	"time"
 
 	pty "github.com/aymanbagabas/go-pty"
 	"github.com/wailsapp/wails/v3/pkg/application"
-)
-
-// Event names emitted to the frontend.
-const (
-	EventData = "term:data"
-	EventExit = "term:exit"
+	"novera/internal/workspace"
 )
 
 var (
 	errServiceStopping   = errors.New("terminal service is shutting down")
 	errStartDrainTimeout = errors.New("terminal shutdown timed out waiting for pending starts")
+	errTerminalWait      = errors.New("terminal shell did not exit after closing the console")
+	errTerminalDrain     = errors.New("terminal console did not finish closing")
 )
 
-const terminalStartDrainTimeout = 5 * time.Second
+const (
+	terminalStartDrainTimeout = 5 * time.Second
+	terminalCloseGrace        = 1500 * time.Millisecond
+	terminalOutputDrain       = 2 * time.Second
+	terminalOutputChunk       = 16 * 1024
+	terminalOutputQueue       = 16
+	terminalReadBytes         = 64 * 1024
+	maxTerminalDimension      = 4096
+	maxTerminalInput          = 1024 * 1024
+)
 
-// RootProvider yields the active workspace root (used as the shell's cwd).
-type RootProvider interface{ Root() string }
-
-type dataEvent struct {
-	ID   string `json:"id"`
-	Data string `json:"data"` // base64-encoded bytes
-}
-
-type exitEvent struct {
-	ID       string `json:"id"`
-	Code     int    `json:"code"`     // process exit code (-1 if killed by a signal/unknown)
-	Signaled bool   `json:"signaled"` // true if the shell was terminated by a signal
+// Output is either one bounded batch of base64-encoded PTY bytes or the
+// final exit after all retained bytes have been read.
+type Output struct {
+	Data      string `json:"data"`
+	Exited    bool   `json:"exited"`
+	Code      int    `json:"code"`
+	Signaled  bool   `json:"signaled"`
+	Truncated bool   `json:"truncated"`
 }
 
 type session struct {
-	id        string
-	pty       pty.Pty
-	cmd       *pty.Cmd
-	tree      *terminalProcessTree
-	closeOnce sync.Once
+	id       string
+	pty      pty.Pty
+	cmd      *pty.Cmd
+	tree     *terminalProcessTree
+	stopOnce sync.Once
+	stop     chan struct{}
+	done     chan struct{}
+	closeErr error // written by runSession before closing done
+
+	output      chan []byte
+	abortOutput chan struct{}
+	reader      sync.Mutex
+	exit        Output // published by closing done
 }
 
 // Service is the bound Wails terminal service.
 type Service struct {
 	mu            sync.Mutex
-	roots         RootProvider
+	ws            *workspace.Service
 	sessions      map[string]*session
+	retired       *session
+	rendererEpoch float64
 	seq           int
 	stopping      bool
 	pendingStarts int
@@ -68,6 +80,7 @@ type Service struct {
 
 	// startDrainTimeout is a test seam; zero uses the production deadline.
 	startDrainTimeout time.Duration
+	beforeRootCheck   func()
 
 	// beforeStartCommit is a deterministic test seam reached only after a
 	// process has started and its process tree is owned, but before it can be
@@ -76,14 +89,54 @@ type Service struct {
 }
 
 // New constructs the terminal service.
-func New(roots RootProvider) *Service {
-	return &Service{roots: roots, sessions: map[string]*session{}}
+func New(ws *workspace.Service) *Service {
+	return &Service{ws: ws, sessions: map[string]*session{}}
+}
+
+// RegisterRendererAttachment retires a terminal from the old renderer even
+// when the new renderer never opens its terminal panel.
+func RegisterRendererAttachment(app *application.App, service *Service) {
+	app.Event.On("term:renderer-ready", func(event *application.CustomEvent) {
+		if event == nil || event.Sender != "main" {
+			return
+		}
+		data := event.Data
+		if wrapped, ok := data.([]any); ok && len(wrapped) == 1 {
+			data = wrapped[0]
+		}
+		token, ok := data.(string)
+		if !ok || len(token) > 32 {
+			return
+		}
+		epoch, err := strconv.ParseFloat(token, 64)
+		if err != nil || math.IsNaN(epoch) || math.IsInf(epoch, 0) || epoch <= 0 || !service.attachRenderer(epoch) {
+			return
+		}
+		app.Event.Emit("term:renderer-attached", token)
+	})
+}
+
+func (s *Service) attachRenderer(epoch float64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping || epoch < s.rendererEpoch {
+		return false
+	}
+	if epoch > s.rendererEpoch {
+		s.rendererEpoch = epoch
+		s.retired = nil
+		for _, sess := range s.sessions {
+			sess.requestStop()
+		}
+	}
+	return true
 }
 
 // Start launches a shell on a new pseudo-terminal sized to cols×rows and returns
-// the session id. Output arrives via the "term:data" event.
+// the session id. Read returns output for that session.
 func (s *Service) Start(cols, rows int) (string, error) {
-	if err := s.reserveStart(); err != nil {
+	epoch, err := s.reserveStart()
+	if err != nil {
 		return "", err
 	}
 	// Keep the reservation until every failure path has closed the PTY and, if
@@ -91,11 +144,14 @@ func (s *Service) Start(cols, rows int) (string, error) {
 	// count before returning.
 	defer s.finishStart()
 
-	root := strings.TrimSpace(s.root())
-	if root == "" {
-		return "", errors.New("open a folder before starting a terminal")
+	if s.beforeRootCheck != nil {
+		s.beforeRootCheck()
 	}
-	info, err := os.Stat(root)
+	root, generation, err := workspace.TrustedWorkspaceIdentity(s.ws)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(root)
 	if err != nil {
 		return "", fmt.Errorf("terminal workspace root: %w", err)
 	}
@@ -105,12 +161,15 @@ func (s *Service) Start(cols, rows int) (string, error) {
 	if s.isStopping() {
 		return "", errServiceStopping
 	}
+	if err := s.closePrevious(); err != nil {
+		return "", err
+	}
 	p, err := pty.New()
 	if err != nil {
 		return "", err
 	}
 	if cols > 0 && rows > 0 {
-		_ = p.Resize(cols, rows)
+		_ = p.Resize(min(cols, maxTerminalDimension), min(rows, maxTerminalDimension))
 	}
 	name, args := defaultShell()
 	cmd := p.Command(name, args...)
@@ -121,7 +180,7 @@ func (s *Service) Start(cols, rows int) (string, error) {
 		_ = p.Close()
 		return "", errServiceStopping
 	}
-	if err := cmd.Start(); err != nil {
+	if err := workspace.StartTrustedProcess(s.ws, root, generation, cmd.Start); err != nil {
 		_ = p.Close()
 		return "", err
 	}
@@ -133,28 +192,35 @@ func (s *Service) Start(cols, rows int) (string, error) {
 		return "", fmt.Errorf("terminal process-tree ownership: %w", err)
 	}
 
-	sess := &session{pty: p, cmd: cmd, tree: tree}
+	sess := &session{
+		pty: p, cmd: cmd, tree: tree,
+		stop: make(chan struct{}), done: make(chan struct{}),
+		output: make(chan []byte, terminalOutputQueue), abortOutput: make(chan struct{}),
+	}
 	if s.beforeStartCommit != nil {
 		s.beforeStartCommit(sess)
 	}
 
 	s.mu.Lock()
-	if s.stopping {
+	if s.stopping || s.rendererEpoch != epoch {
+		err := errors.New("terminal renderer changed during start")
+		if s.stopping {
+			err = errServiceStopping
+		}
 		s.mu.Unlock()
-		// Shutdown won after cmd.Start. This session was never visible in the
-		// map, so Start itself must synchronously kill the tree and reap cmd.
-		s.shutdown(sess, false)
-		return "", errServiceStopping
+		// This process was never visible. Close it before releasing Start's reservation.
+		sess.requestStop()
+		s.runSession(sess)
+		return "", errors.Join(err, sess.closeErr)
 	}
 	s.seq++
 	id := fmt.Sprintf("term-%d", s.seq)
 	sess.id = id
 	s.sessions[id] = sess
+	s.retired = nil
 	s.mu.Unlock()
 
-	go s.readLoop(sess)
-	// The process is reaped by shutdown()'s single cmd.Wait(); a separate reaper
-	// goroutine would race that Wait against Kill (it could signal a reused PID).
+	go s.runSession(sess)
 
 	return id, nil
 }
@@ -166,6 +232,7 @@ func (s *Service) Start(cols, rows int) (string, error) {
 func (s *Service) ServiceShutdown() error {
 	s.mu.Lock()
 	s.stopping = true
+	s.retired = nil
 	live := make([]*session, 0, len(s.sessions))
 	for _, sess := range s.sessions {
 		live = append(live, sess)
@@ -177,42 +244,62 @@ func (s *Service) ServiceShutdown() error {
 	}
 	s.mu.Unlock()
 	for _, sess := range live {
-		s.shutdown(sess, false)
+		sess.requestStop()
+	}
+	var closeErr error
+	for _, sess := range live {
+		<-sess.done
+		closeErr = errors.Join(closeErr, sess.closeErr)
 	}
 	if drained == nil {
-		return nil
+		return closeErr
 	}
 	timer := time.NewTimer(drainTimeout)
 	defer timer.Stop()
 	select {
 	case <-drained:
-		return nil
+		return closeErr
 	case <-timer.C:
 		// Avoid reporting a timeout if the final cleanup raced the timer.
 		s.mu.Lock()
 		pending := s.pendingStarts
 		s.mu.Unlock()
 		if pending == 0 {
-			return nil
+			return closeErr
 		}
-		return fmt.Errorf("%w: %d start(s) still cleaning up", errStartDrainTimeout, pending)
+		return errors.Join(closeErr, fmt.Errorf("%w: %d start(s) still cleaning up", errStartDrainTimeout, pending))
 	}
 }
 
 // reserveStart establishes a shutdown-visible reservation before Start reads
 // the workspace root or allocates OS resources. Once stopping is set it is
 // permanent: a late renderer call can never reopen the service lifecycle.
-func (s *Service) reserveStart() error {
+func (s *Service) reserveStart() (float64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopping {
-		return errServiceStopping
+		return 0, errServiceStopping
 	}
-	if s.pendingStarts == 0 {
-		s.startsDrained = make(chan struct{})
+	if s.pendingStarts != 0 {
+		return 0, errors.New("terminal start is already in progress")
 	}
+	s.startsDrained = make(chan struct{})
 	s.pendingStarts++
-	return nil
+	return s.rendererEpoch, nil
+}
+
+func (s *Service) closePrevious() error {
+	s.mu.Lock()
+	var previous *session
+	for _, sess := range s.sessions {
+		previous = sess
+		break
+	}
+	s.mu.Unlock()
+	if previous == nil {
+		return nil
+	}
+	return s.Close(previous.id)
 }
 
 func (s *Service) finishStart() {
@@ -245,6 +332,9 @@ func (s *Service) Write(id, data string) error {
 	if sess == nil {
 		return nil
 	}
+	if len(data) > maxTerminalInput {
+		return errors.New("terminal input exceeds 1 MiB")
+	}
 	_, err := sess.pty.Write([]byte(data))
 	return err
 }
@@ -258,51 +348,86 @@ func (s *Service) Resize(id string, cols, rows int) error {
 	if cols <= 0 || rows <= 0 {
 		return nil
 	}
-	return sess.pty.Resize(cols, rows)
+	return sess.pty.Resize(min(cols, maxTerminalDimension), min(rows, maxTerminalDimension))
 }
 
-// Close terminates a session (UI-initiated). No exit event is emitted — the UI
-// already knows it closed the panel.
+// Close terminates a session (UI-initiated). The UI already knows it closed
+// the panel and can cancel its outstanding Read.
 func (s *Service) Close(id string) error {
 	sess := s.get(id)
 	if sess == nil {
 		return nil
 	}
-	s.shutdown(sess, false)
-	return nil
+	sess.requestStop()
+	<-sess.done
+	return sess.closeErr
 }
 
-// shutdown tears a session down exactly once. emitExit is true only when the
-// shell itself exited (so the UI can show "[process exited]"); it is false for
-// a UI-initiated Close.
-func (s *Service) shutdown(sess *session, emitExit bool) {
-	sess.closeOnce.Do(func() {
-		s.remove(sess.id)
-		if sess.tree != nil {
-			if err := sess.tree.kill(); err != nil && sess.cmd.Process != nil {
-				_ = sess.cmd.Process.Kill()
-			}
-		} else if sess.cmd.Process != nil {
-			_ = sess.cmd.Process.Kill()
-		}
+func (sess *session) requestStop() {
+	sess.stopOnce.Do(func() { close(sess.stop) })
+}
+
+// A process exit is independent of PTY EOF. In particular ConPTY can keep its
+// output pipe open after the shell exits, so wait and drain concurrently.
+func (s *Service) runSession(sess *session) {
+	defer close(sess.done)
+	defer sess.tree.close()
+	readerDone := make(chan struct{})
+	go func(done chan<- struct{}) {
+		s.readLoop(sess)
+		close(done)
+	}(readerDone)
+	processDone := make(chan error, 1)
+	go func() { processDone <- sess.cmd.Wait() }()
+
+	var waitErr error
+	waited := false
+	select {
+	case waitErr = <-processDone:
+		waited = true
+	case <-sess.stop:
+	case <-readerDone:
+	}
+	// Keep the reader active while closing ConPTY. Older Windows versions
+	// can block ClosePseudoConsole until the final output has been consumed.
+	ptyClosed := make(chan struct{})
+	go func(done chan<- struct{}) {
+		defer close(done)
 		_ = sess.pty.Close()
-		// Reap exactly here (once, guarded by closeOnce) so there's no separate
-		// goroutine racing Wait against the Kill above.
-		waitErr := sess.cmd.Wait()
-		if sess.tree != nil {
-			_ = sess.tree.close()
-		}
-		if emitExit {
-			// emitExit is true only on a natural shell exit (the Kill above was a
-			// no-op for an already-gone process), so the Wait result reflects the
-			// shell's own exit status — surface it so the UI can tell a clean exit
-			// from a crash.
-			code, signaled := exitInfo(waitErr)
-			if app := application.Get(); app != nil {
-				app.Event.Emit(EventExit, exitEvent{ID: sess.id, Code: code, Signaled: signaled})
+	}(ptyClosed)
+	if !waited {
+		select {
+		case waitErr = <-processDone:
+		case <-time.After(terminalCloseGrace):
+			// Use the OS process handle for the shell only. An independent GUI
+			// program launched from this shell should still be able to save work.
+			_ = sess.cmd.Process.Kill()
+			select {
+			case waitErr = <-processDone:
+			case <-time.After(terminalCloseGrace):
+				waitErr = errTerminalWait
+				sess.closeErr = waitErr
 			}
 		}
-	})
+	}
+	drain := time.NewTimer(terminalOutputDrain)
+	defer drain.Stop()
+	for readerDone != nil || ptyClosed != nil {
+		select {
+		case <-readerDone:
+			readerDone = nil
+		case <-ptyClosed:
+			ptyClosed = nil
+		case <-drain.C:
+			sess.closeErr = errors.Join(sess.closeErr, errTerminalDrain)
+			close(sess.abortOutput)
+			sess.exit.Truncated = true
+			readerDone, ptyClosed = nil, nil
+		}
+	}
+	sess.exit.Exited = true
+	sess.exit.Code, sess.exit.Signaled = exitInfo(waitErr)
+	s.retire(sess)
 }
 
 // exitInfo derives the process exit code (and whether it was signalled) from a
@@ -320,58 +445,28 @@ func exitInfo(waitErr error) (code int, signaled bool) {
 }
 
 func (s *Service) readLoop(sess *session) {
-	// Coalesce PTY output: a separate emitter batches chunks and emits at most
-	// ~every 16ms (or when ~256 KiB accumulates). The buffered channel applies
-	// backpressure to the reader so a noisy process can't flood the bridge.
-	dataCh := make(chan []byte, 64)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(16 * time.Millisecond)
-		defer ticker.Stop()
-		var pending []byte
-		flush := func() {
-			if len(pending) == 0 {
-				return
-			}
-			enc := base64.StdEncoding.EncodeToString(pending)
-			if app := application.Get(); app != nil {
-				app.Event.Emit(EventData, dataEvent{ID: sess.id, Data: enc})
-			}
-			pending = pending[:0]
-		}
-		for {
-			select {
-			case b, ok := <-dataCh:
-				if !ok {
-					flush()
-					return
-				}
-				pending = append(pending, b...)
-				if len(pending) >= 256*1024 {
-					flush()
-				}
-			case <-ticker.C:
-				flush()
-			}
-		}
-	}()
-
-	buf := make([]byte, 16*1024)
+	buf := make([]byte, terminalOutputChunk)
 	for {
 		n, err := sess.pty.Read(buf)
 		if n > 0 {
-			chunk := make([]byte, n)
-			copy(chunk, buf[:n])
-			dataCh <- chunk // blocks if the emitter is behind → backpressure
+			// Stop queuing when closing. Keep reading so ConPTY can drain and
+			// ClosePseudoConsole can return even without a renderer.
+			select {
+			case <-sess.stop:
+			case <-sess.abortOutput:
+			default:
+				chunk := append([]byte(nil), buf[:n]...)
+				select {
+				case sess.output <- chunk:
+				case <-sess.stop:
+				case <-sess.abortOutput:
+				}
+			}
 		}
 		if err != nil {
 			break
 		}
 	}
-	close(dataCh)
-	<-done
-	s.shutdown(sess, true)
 }
 
 func (s *Service) get(id string) *session {
@@ -380,17 +475,17 @@ func (s *Service) get(id string) *session {
 	return s.sessions[id]
 }
 
-func (s *Service) remove(id string) {
+func (s *Service) retire(sess *session) {
 	s.mu.Lock()
-	delete(s.sessions, id)
-	s.mu.Unlock()
-}
-
-func (s *Service) root() string {
-	if s.roots == nil {
-		return ""
+	defer s.mu.Unlock()
+	delete(s.sessions, sess.id)
+	select {
+	case <-sess.stop:
+	default:
+		// A natural exit may happen before the renderer asks for the final
+		// bytes. Retain at most one bounded queue until the next Start.
+		s.retired = sess
 	}
-	return s.roots.Root()
 }
 
 // defaultShell returns an ABSOLUTE shell path. ConPTY resolves a bare name

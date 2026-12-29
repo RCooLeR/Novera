@@ -1,16 +1,21 @@
 import { Application } from "@wailsio/runtime";
-import { isUnsavedResourceTab, useStore } from "../state/store";
-import type { ViewId } from "../state/store";
-import { Shell } from "../api/services";
-import { formatActiveDocument, runActiveEditorAction } from "../features/editor";
+import { useStore } from "../state/store";
+import { needsCloseReview } from "../state/sessionReview";
+import { errMessage, Shell } from "../api/services";
+import { formatActiveDocument } from "../features/editor";
+import { runEditorCommand } from "../features/editor/editorBridge";
 
 const REPO_URL = "https://github.com/RCooLeR/Novera";
 
 export const APP_MENU_ACTIONS = [
   "open_folder",
+  "close_folder",
   "new_file",
   "new_folder",
   "save",
+  "save_all",
+  "save_as",
+  "save_copy",
   "quit",
   "edit_undo",
   "edit_redo",
@@ -21,6 +26,7 @@ export const APP_MENU_ACTIONS = [
   "format_document",
   "palette",
   "quickopen",
+  "view_tasks",
   "view_explorer",
   "view_search",
   "view_git",
@@ -31,6 +37,10 @@ export const APP_MENU_ACTIONS = [
   "toggle_sidebar",
   "toggle_panel",
   "toggle_assistant",
+  "layout_conversation",
+  "layout_workspace",
+  "layout_workspace_only",
+  "layout_reset",
   "tool_csv_schema",
   "tool_csv_to_sql",
   "tool_dump_analyze",
@@ -61,70 +71,101 @@ function browserEdit(command: string) {
   }
 }
 
-function edit(command: string) {
+export function isEditTarget(target: Element | null): target is HTMLElement {
+  if (!(target instanceof HTMLElement) || !target.isConnected) return false;
+  if (target.isContentEditable || target.closest(".monaco-editor")) return true;
+  if (target instanceof HTMLTextAreaElement) return !target.disabled;
+  return target instanceof HTMLInputElement && !target.disabled &&
+    ["text", "password", "search", "email", "url", "tel", "number"].includes(target.type);
+}
+
+function edit(command: string, target: Element | null) {
+  if (!isEditTarget(target)) return;
+  target.focus();
   const editorAction = editorActionForCommand[command];
-  if (!editorAction) {
+  if (!editorAction || !target.closest(".monaco-editor")) {
     browserEdit(command);
     return;
   }
-  void runActiveEditorAction(editorAction).then((handled) => {
-    if (!handled) browserEdit(command);
-  });
+  if (!runEditorCommand(editorAction, target)) browserEdit(command);
 }
 
-export function runMenuAction(action: AppMenuAction) {
+export function reviewUnsavedChanges() {
+  const state = useStore.getState();
+  if (state.quitReviewOpen || !needsCloseReview(state)) return;
+  // Don't stack focus traps or interrupt a save/discard already in progress.
+  if (document.querySelector('[aria-modal="true"]')) {
+    state.setStatus("Finish the open dialog before reviewing unsaved changes.", "error");
+    return;
+  }
+  state.openQuitReview();
+}
+
+export function runMenuAction(action: AppMenuAction, editTarget: Element | null = document.activeElement) {
   const g = useStore.getState();
-  const showView = (v: ViewId) => {
-    g.setView(v);
-    if (!useStore.getState().sidebarVisible) g.toggleSidebar();
-  };
+  if (g.quitReviewOpen) return;
+  const showView = g.setView;
 
   switch (action) {
     case "open_folder":
       void g.pickAndOpen();
       break;
+    case "close_folder":
+      if (g.isOpen && !g.workspaceTransitioning) void g.requestFolderChange(null);
+      break;
     case "new_file":
-      g.startNewFile("");
+      if (g.isOpen && !g.workspaceTransitioning) g.startNewFile("");
       break;
     case "new_folder":
-      g.startNewFolder("");
+      if (g.isOpen && !g.workspaceTransitioning) g.startNewFolder("");
       break;
     case "save":
       void g.saveActive();
       break;
+    case "save_all":
+      void g.saveAll();
+      break;
+    case "save_as":
+      g.requestSaveCopy("as");
+      break;
+    case "save_copy":
+      g.requestSaveCopy("copy");
+      break;
     case "quit":
-			if (g.tabs.some(isUnsavedResourceTab)) {
-				g.setStatus("Save or explicitly discard all unsaved changes before quitting.", "error");
-				break;
-			}
-      void Application.Quit();
+      if (needsCloseReview(g)) reviewUnsavedChanges();
+      else void Application.Quit();
       break;
     case "edit_undo":
-      edit("undo");
+      edit("undo", editTarget);
       break;
     case "edit_redo":
-      edit("redo");
+      edit("redo", editTarget);
       break;
     case "edit_cut":
-      edit("cut");
+      edit("cut", editTarget);
       break;
     case "edit_copy":
-      edit("copy");
+      edit("copy", editTarget);
       break;
     case "edit_paste":
-      edit("paste");
+      edit("paste", editTarget);
       break;
     case "edit_select_all":
-      edit("selectAll");
+      edit("selectAll", editTarget);
       break;
     case "format_document":
-      void formatActiveDocument();
+      void formatActiveDocument().then((formatted) => {
+        if (!formatted) g.setStatus("No document formatter is available for the active file.", "info");
+      }).catch((error: unknown) => g.setStatus(String(error), "error"));
       break;
     case "palette":
       g.openPalette("commands");
       break;
     case "quickopen":
       g.openPalette("files");
+      break;
+    case "view_tasks":
+      showView("tasks");
       break;
     case "view_explorer":
       showView("explorer");
@@ -142,7 +183,7 @@ export function runMenuAction(action: AppMenuAction) {
       showView("artifacts");
       break;
     case "view_settings":
-      showView("settings");
+      g.openSettings();
       break;
     case "view_problems":
       g.showProblems();
@@ -163,16 +204,20 @@ export function runMenuAction(action: AppMenuAction) {
       g.openDataTools();
       break;
     case "tool_save_artifact":
-      void g.saveActiveAsArtifact("file");
+      g.saveActiveAsArtifact("file");
       break;
     case "help_about":
       g.openAbout();
       break;
     case "help_docs":
-      void Shell.OpenExternal(`${REPO_URL}#readme`);
+      void Shell.OpenExternal(`${REPO_URL}#readme`).catch((error: unknown) => {
+        g.setStatus(`Could not open documentation. ${errMessage(error)}`, "error");
+      });
       break;
     case "help_issues":
-      void Shell.OpenExternal(`${REPO_URL}/issues`);
+      void Shell.OpenExternal(`${REPO_URL}/issues`).catch((error: unknown) => {
+        g.setStatus(`Could not open issue reporting. ${errMessage(error)}`, "error");
+      });
       break;
     case "toggle_sidebar":
       g.toggleSidebar();
@@ -182,6 +227,18 @@ export function runMenuAction(action: AppMenuAction) {
       break;
     case "toggle_assistant":
       g.toggleAssistant();
+      break;
+    case "layout_conversation":
+      g.setLayoutPreset("conversation");
+      break;
+    case "layout_workspace":
+      g.setLayoutPreset("workspace");
+      break;
+    case "layout_workspace_only":
+      g.showWorkspaceOnly();
+      break;
+    case "layout_reset":
+      g.resetLayout();
       break;
   }
 }

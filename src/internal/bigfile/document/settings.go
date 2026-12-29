@@ -26,8 +26,15 @@ func currentCacheMaxBytes() int {
 	return documentSettings.cacheMaxBytes
 }
 
+// SetPersistentIndexCache controls reads and writes of on-disk line indexes.
+// Existing files are retained until the user requests ClearIndexCache.
 func SetPersistentIndexCache(enabled bool) {
+	indexCachePublication.Lock()
+	defer indexCachePublication.Unlock()
 	documentSettings.mu.Lock()
+	if documentSettings.persistIndexCache != enabled {
+		indexCacheEpoch.Add(1)
+	}
 	documentSettings.persistIndexCache = enabled
 	documentSettings.mu.Unlock()
 }

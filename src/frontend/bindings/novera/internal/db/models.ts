@@ -103,6 +103,11 @@ export class Profile {
      */
     "password"?: string;
 
+    /**
+     * input only, cleared before persistence
+     */
+    "removePassword"?: boolean;
+
     /** Creates a new Profile instance. */
     constructor($$source: Partial<Profile> = {}) {
         if (!("id" in $$source)) {
@@ -200,12 +205,22 @@ export class QueryResult {
     "columns": string[];
     "rows": string[][];
     "nulls": boolean[][];
+
+    /**
+     * true for binary values shown as hexadecimal
+     */
+    "binary"?: boolean[][];
+
+    /**
+     * true for a retained cell prefix
+     */
+    "clipped"?: boolean[][];
     "rowCount": number;
     "truncated": boolean;
 
     /**
-     * TruncationReason is "row_limit" or "byte_limit" when Truncated is true.
-     * Column-count and per-cell violations are errors instead of partial success.
+     * TruncationReason identifies the row, serialized byte, or value limit.
+     * Clipped cells retain a prefix. SQLite can also stop before a full row.
      */
     "truncationReason": string;
     "elapsedMs": number;
@@ -244,6 +259,8 @@ export class QueryResult {
         const $$createField0_0 = $$createType0;
         const $$createField1_0 = $$createType1;
         const $$createField2_0 = $$createType3;
+        const $$createField3_0 = $$createType3;
+        const $$createField4_0 = $$createType3;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("columns" in $$parsedSource) {
             $$parsedSource["columns"] = $$createField0_0($$parsedSource["columns"]);
@@ -253,6 +270,12 @@ export class QueryResult {
         }
         if ("nulls" in $$parsedSource) {
             $$parsedSource["nulls"] = $$createField2_0($$parsedSource["nulls"]);
+        }
+        if ("binary" in $$parsedSource) {
+            $$parsedSource["binary"] = $$createField3_0($$parsedSource["binary"]);
+        }
+        if ("clipped" in $$parsedSource) {
+            $$parsedSource["clipped"] = $$createField4_0($$parsedSource["clipped"]);
         }
         return new QueryResult($$parsedSource as Partial<QueryResult>);
     }

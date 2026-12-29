@@ -4,27 +4,43 @@ const csvField = (v: string) => {
   // Neutralise spreadsheet formula injection: a cell starting with = + - @ (or
   // a tab/CR) can execute as a formula when the CSV is opened in Excel/Sheets,
   // so prefix it with an apostrophe to force text.
-  const cell = /^[=+\-@\t\r]/.test(v) ? `'${v}` : v;
+  const formula = /^[\t\r\n]|^\s*[=+\-@]/.test(v);
+  const number = /^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v);
+  const cell = formula && !number ? `'${v}` : v;
   return /[",\n\r]/.test(cell) ? `"${cell.replace(/"/g, '""')}"` : cell;
 };
 
-export function toCsv(columns: string[], rows: string[][]): string {
+export function toCsv(columns: string[], rows: string[][], nulls?: boolean[][]): string {
   const lines = [columns.map(csvField).join(",")];
-  for (const r of rows) lines.push(r.map(csvField).join(","));
+  rows.forEach((row, i) => {
+    lines.push(row.map((value, col) => {
+      if (nulls?.[i]?.[col]) return "";
+      if (nulls && !value) return '""'; // distinguish empty SQL text from a missing value
+      return csvField(value);
+    }).join(","));
+  });
   return lines.join("\n");
 }
 
 export type Sort = { col: number; dir: 1 | -1 } | null;
 
-function asNumber(s: string): number | null {
-  const t = s.trim();
-  if (t === "") return null;
-  // Only treat plain decimals as numbers — no hex (0x…), no exponent (1e3), no
-  // leading zeros (e.g. "007"), which usually denote identifiers/codes that
-  // should sort lexicographically rather than be coerced.
-  if (!/^-?(0|[1-9]\d*)(\.\d+)?$/.test(t)) return null;
-  const n = Number(t);
-  return Number.isFinite(n) ? n : null;
+// Compare decimal strings without converting them to IEEE-754. Keep codes
+// with leading zeroes in a separate text group to preserve transitivity.
+function decimal(value: string) {
+  const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?$/.exec(value.trim());
+  if (!match) return null;
+  const fraction = match[3] ?? "";
+  const negative = match[1] === "-" && (match[2] !== "0" || /[1-9]/.test(fraction));
+  return { negative, integer: match[2], fraction };
+}
+
+function compareDecimals(a: NonNullable<ReturnType<typeof decimal>>, b: NonNullable<ReturnType<typeof decimal>>) {
+  if (a.negative !== b.negative) return a.negative ? -1 : 1;
+  let cmp = a.integer.length - b.integer.length || a.integer.localeCompare(b.integer);
+  for (let i = 0; !cmp && i < Math.max(a.fraction.length, b.fraction.length); i++) {
+    cmp = (a.fraction.charCodeAt(i) || 48) - (b.fraction.charCodeAt(i) || 48);
+  }
+  return a.negative ? -cmp : cmp;
 }
 
 // sortIndices returns the row order produced by a sort, so a caller can reorder
@@ -33,13 +49,15 @@ export function sortIndices(rows: string[][], sort: Sort): number[] {
   const order = rows.map((_, i) => i);
   if (!sort) return order;
   const { col, dir } = sort;
+  const numbers = rows.map((row) => decimal(row[col] ?? ""));
   return order.sort((ia, ib) => {
     const av = rows[ia][col] ?? "";
     const bv = rows[ib][col] ?? "";
-    const an = asNumber(av);
-    const bn = asNumber(bv);
-    const cmp = an !== null && bn !== null ? an - bn : av.localeCompare(bv);
-    return cmp * dir;
+    const a = numbers[ia];
+    const b = numbers[ib];
+    if (a && b) return compareDecimals(a, b) * dir;
+    if (a || b) return (a ? 1 : -1) * dir;
+    return av.localeCompare(bv) * dir;
   });
 }
 

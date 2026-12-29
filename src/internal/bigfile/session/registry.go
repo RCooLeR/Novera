@@ -10,7 +10,10 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"novera/internal/bigfile/document"
 	"novera/internal/bigfile/manualedit"
@@ -60,6 +63,19 @@ type File struct {
 	releaseOnce sync.Once
 }
 
+const (
+	noEdits uint32 = iota
+	unsavedEdits
+	savedEdits
+)
+
+// HasStagedEdits reports the last completed edit lease's status, including
+// revisions already saved to a separate copy. Reading it never waits for an
+// edit job or requires a nested lease during a registry transition.
+func (f *File) HasStagedEdits() bool {
+	return f != nil && f.entry != nil && f.entry.editStatus.Load() != noEdits
+}
+
 // Release relinquishes this operation's ownership of the document generation.
 // It is safe to call more than once.
 func (f *File) Release() {
@@ -68,6 +84,14 @@ func (f *File) Release() {
 	}
 	f.releaseOnce.Do(func() {
 		if f.editLocked {
+			status := noEdits
+			if f.Edit.HasEdits() {
+				status = unsavedEdits
+				if f.Edit.SavedCopy() {
+					status = savedEdits
+				}
+			}
+			f.entry.editStatus.Store(status)
 			f.entry.editMu.Unlock()
 		}
 		f.entry.mu.Lock()
@@ -128,20 +152,23 @@ type entry struct {
 	id         string
 	path       string
 	doc        *document.FileDocument
+	identity   os.FileInfo // descriptor identity for deduplication, never a freshness check
 	generation uint64
-	leases     int
+	owners     int // successful opens, protected by Registry.mu
+	leases     int // short-lived operations on this generation
 	transition bool
 	closing    bool
 
-	editMu sync.Mutex
-	edit   *manualedit.Session
+	editMu     sync.Mutex
+	edit       *manualedit.Session
+	editStatus atomic.Uint32
 
 	cancelIndex context.CancelFunc
 	indexWG     sync.WaitGroup
 }
 
-func newEntry(id, path string, doc *document.FileDocument) *entry {
-	e := &entry{id: id, path: path, doc: doc, generation: 1}
+func newEntry(id, path string, doc *document.FileDocument, identity os.FileInfo) *entry {
+	e := &entry{id: id, path: path, doc: doc, identity: identity, generation: 1, owners: 1}
 	e.cond = sync.NewCond(&e.mu)
 	return e
 }
@@ -193,6 +220,8 @@ func NewWithLimit(maxOpen int) *Registry {
 // Open opens path as a streaming document. Aliases of an already retained
 // regular file are identity-deduplicated and return a lease on the existing
 // session instead of consuming another descriptor/cache/indexer slot.
+// Each successful Open needs both Release for this lease and a matching
+// Close when its owner is done, even if another owner has the same ID.
 func (r *Registry) Open(path string) (*File, error) {
 	r.mu.Lock()
 	if r.stopping {
@@ -230,16 +259,9 @@ func (r *Registry) Open(path string) (*File, error) {
 			e.mu.Lock()
 			available := !e.closing && e.doc != nil
 			if available {
-				existingInfo, statErr := e.doc.OpenedFileInfo()
-				if statErr != nil {
-					e.mu.Unlock()
-					r.mu.Unlock()
-					return nil, errors.Join(
-						fmt.Errorf("session: stat existing opened file %q: %w", e.path, statErr),
-						doc.Close(),
-					)
-				}
-				if os.SameFile(existingInfo, candidateInfo) {
+				// An unavailable drive must not stall or reject unrelated opens.
+				// The retained descriptor's identity changes only on Reopen.
+				if os.SameFile(e.identity, candidateInfo) && doc.CanShareIdentity(e.doc) {
 					if e.transition {
 						if r.candidateTransitionHook != nil {
 							r.candidateTransitionHook()
@@ -248,13 +270,21 @@ func (r *Registry) Open(path string) (*File, error) {
 						e.mu.Unlock()
 						break
 					}
+					if !e.doc.OriginalFileState().Equal(doc.OriginalFileState()) {
+						e.mu.Unlock()
+						r.mu.Unlock()
+						return nil, errors.Join(fmt.Errorf("%w. Reload the existing viewer before opening the file again", document.ErrSourceChanged), doc.Close())
+					}
+					// Reserve the owner before unlocking. Even closing a redundant
+					// descriptor can block on a disconnected share.
+					e.owners++
 					e.leases++
 					f := e.snapshotLocked(false)
 					e.mu.Unlock()
 					r.mu.Unlock()
 					if closeErr := doc.Close(); closeErr != nil {
 						f.Release()
-						return nil, fmt.Errorf("session: close redundant handle for %q: %w", path, closeErr)
+						return nil, errors.Join(fmt.Errorf("session: close redundant handle for %q: %w", path, closeErr), r.Close(f.ID))
 					}
 					return f, nil
 				}
@@ -287,9 +317,9 @@ func (r *Registry) Open(path string) (*File, error) {
 		}
 
 		r.seq++
-		e := newEntry(fmt.Sprintf("f%d", r.seq), path, doc)
+		e := newEntry(fmt.Sprintf("f%d", r.seq), path, doc, candidateInfo)
 		e.mu.Lock()
-		e.startIndexingLocked()
+		e.startIndexingLocked(0)
 		e.leases = 1
 		f := e.snapshotLocked(false)
 		e.mu.Unlock()
@@ -310,182 +340,6 @@ func (r *Registry) finishOpening() {
 		r.openingDone = nil
 	}
 	r.mu.Unlock()
-}
-
-// Reopen reloads the document from disk under the same id.
-func (r *Registry) Reopen(id string) (*File, error) {
-	transition, err := r.BeginTransition(id)
-	if err != nil {
-		return nil, err
-	}
-	return transition.Reopen(false)
-}
-
-// ReopenIfClean reloads only when no edits are staged.
-func (r *Registry) ReopenIfClean(id string) (*File, error) {
-	transition, err := r.BeginTransition(id)
-	if err != nil {
-		return nil, err
-	}
-	return transition.Reopen(true)
-}
-
-// Transition is a two-phase refresh barrier. BeginTransition immediately
-// blocks new leases; callers may then close registration in service-owned job
-// systems, cancel existing work, and only afterwards wait for leases to drain.
-type Transition struct {
-	entry *entry
-	id    string
-	once  sync.Once
-}
-
-func (r *Registry) BeginTransition(id string) (*Transition, error) {
-	r.mu.Lock()
-	if r.stopping {
-		r.mu.Unlock()
-		return nil, ErrRegistryStopped
-	}
-	e, ok := r.files[id]
-	if !ok {
-		r.mu.Unlock()
-		return nil, fmt.Errorf("%w %q", ErrUnknownFile, id)
-	}
-	e.mu.Lock()
-	r.mu.Unlock()
-	defer e.mu.Unlock()
-	if e.closing {
-		return nil, fmt.Errorf("%w %q", ErrFileClosing, id)
-	}
-	if e.transition {
-		return nil, fmt.Errorf("%w for %q", ErrTransitioning, id)
-	}
-	e.transition = true
-	e.cond.Broadcast()
-	return &Transition{entry: e, id: id}, nil
-}
-
-// Abort releases an unused transition. It is idempotent.
-func (t *Transition) Abort() {
-	if t == nil || t.entry == nil {
-		return
-	}
-	t.once.Do(func() {
-		t.entry.mu.Lock()
-		if t.entry.transition {
-			t.entry.transition = false
-			t.entry.cond.Broadcast()
-		}
-		t.entry.mu.Unlock()
-	})
-}
-
-// Reopen drains old leases and installs one new generation. The returned File
-// is the caller's lease on that generation.
-func (t *Transition) Reopen(requireClean bool) (result *File, retErr error) {
-	if t == nil || t.entry == nil {
-		return nil, ErrInvalidTransition
-	}
-	ran := false
-	t.once.Do(func() {
-		ran = true
-		result, retErr = t.reopen(requireClean)
-	})
-	if !ran {
-		return nil, ErrInvalidTransition
-	}
-	return result, retErr
-}
-
-func (t *Transition) reopen(requireClean bool) (*File, error) {
-	e := t.entry
-	clearTransition := func() {
-		e.mu.Lock()
-		if e.transition {
-			e.transition = false
-			e.cond.Broadcast()
-		}
-		e.mu.Unlock()
-	}
-
-	e.mu.Lock()
-	for e.leases > 0 && !e.closing {
-		e.cond.Wait()
-	}
-	if e.closing {
-		e.transition = false
-		e.cond.Broadcast()
-		e.mu.Unlock()
-		return nil, fmt.Errorf("%w %q", ErrFileClosing, t.id)
-	}
-	if requireClean {
-		e.editMu.Lock()
-		dirty := e.edit != nil && e.edit.HasEdits()
-		e.editMu.Unlock()
-		if dirty {
-			e.transition = false
-			e.cond.Broadcast()
-			e.mu.Unlock()
-			return nil, ErrStagedEdits
-		}
-	}
-	if e.generation >= MaxBridgeFileGeneration {
-		e.transition = false
-		e.cond.Broadcast()
-		e.mu.Unlock()
-		return nil, fmt.Errorf("%w for %q", ErrFileGenerationExhausted, t.id)
-	}
-	path := e.path
-	oldGeneration := e.generation
-	e.mu.Unlock()
-
-	doc, err := document.OpenFile(path)
-	if err != nil {
-		clearTransition()
-		return nil, err
-	}
-
-	e.mu.Lock()
-	if e.closing {
-		e.transition = false
-		e.cond.Broadcast()
-		e.mu.Unlock()
-		_ = doc.Close()
-		return nil, fmt.Errorf("%w %q", ErrFileClosing, t.id)
-	}
-	cancel := e.cancelIndex
-	e.cancelIndex = nil
-	old := e.doc
-	e.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	e.indexWG.Wait()
-	if old != nil {
-		_ = old.Close()
-	}
-
-	e.mu.Lock()
-	if e.closing {
-		e.doc = nil
-		e.transition = false
-		e.cond.Broadcast()
-		e.mu.Unlock()
-		_ = doc.Close()
-		return nil, fmt.Errorf("%w %q", ErrFileClosing, t.id)
-	}
-	e.doc = doc
-	e.editMu.Lock()
-	e.edit = nil
-	e.editMu.Unlock()
-	e.generation = oldGeneration + 1
-	e.startIndexingLocked()
-	e.leases = 1
-	f := e.snapshotLocked(false)
-	e.transition = false
-	e.cond.Broadcast()
-	e.mu.Unlock()
-	return f, nil
 }
 
 // Get acquires a read-only operation lease for id.
@@ -542,6 +396,21 @@ func (r *Registry) IsCurrentGeneration(id string, generation uint64) bool {
 	return current
 }
 
+// UnsavedEditPaths returns the original open path of each live session whose
+// latest completed edit lease left unsaved changes. It performs no file I/O.
+func (r *Registry) UnsavedEditPaths() []string {
+	r.mu.Lock()
+	var paths []string
+	for _, e := range r.files {
+		if e.editStatus.Load() == unsavedEdits {
+			paths = append(paths, e.path)
+		}
+	}
+	r.mu.Unlock()
+	slices.Sort(paths)
+	return paths
+}
+
 // GetEdit acquires an operation lease and the file's staging lock.
 func (r *Registry) GetEdit(id string) (*File, bool) {
 	f, ok := r.Get(id)
@@ -553,178 +422,6 @@ func (r *Registry) GetEdit(id string) (*File, bool) {
 	f.Edit = f.entry.edit
 	return f, true
 }
-
-// CloseHandle owns the detached second half of Close. Finish waits for every
-// existing lease/transition, joins the indexer, and closes the exact retained
-// descriptor. It is safe to call concurrently or repeatedly.
-type CloseHandle struct {
-	registry *Registry
-	entry    *entry
-	id       string
-	once     sync.Once
-	err      error
-}
-
-func (r *Registry) newCloseHandleLocked(e *entry, id string) *CloseHandle {
-	h := &CloseHandle{registry: r, entry: e, id: id}
-	r.closing[h] = struct{}{}
-	return h
-}
-
-// BeginClose removes id and rejects new leases without waiting. Service code
-// uses this barrier before canceling registered work.
-func (r *Registry) BeginClose(id string) (*CloseHandle, error) {
-	r.mu.Lock()
-	if r.stopping {
-		r.mu.Unlock()
-		return nil, ErrRegistryStopped
-	}
-	e, ok := r.files[id]
-	if !ok {
-		r.mu.Unlock()
-		return nil, fmt.Errorf("%w %q", ErrUnknownFile, id)
-	}
-	e.mu.Lock()
-	e.closing = true
-	delete(r.files, id)
-	e.cond.Broadcast()
-	e.mu.Unlock()
-	h := r.newCloseHandleLocked(e, id)
-	r.mu.Unlock()
-	e.cancelIndexing()
-	return h, nil
-}
-
-func (h *CloseHandle) Finish() error {
-	if h == nil || h.entry == nil {
-		return ErrInvalidTransition
-	}
-	h.once.Do(func() {
-		defer h.releaseOpenSlot()
-		e := h.entry
-		e.mu.Lock()
-		for e.leases > 0 || e.transition {
-			e.cond.Wait()
-		}
-		doc := e.doc
-		e.doc = nil
-		e.editMu.Lock()
-		e.edit = nil
-		e.editMu.Unlock()
-		e.mu.Unlock()
-
-		e.indexWG.Wait()
-		if doc != nil {
-			h.err = doc.Close()
-		}
-	})
-	return h.err
-}
-
-func (h *CloseHandle) releaseOpenSlot() {
-	if h.registry == nil {
-		return
-	}
-	h.registry.mu.Lock()
-	if h.registry.openCount > 0 {
-		h.registry.openCount--
-	}
-	delete(h.registry.closing, h)
-	h.registry.mu.Unlock()
-}
-
-func (r *Registry) Close(id string) error {
-	h, err := r.BeginClose(id)
-	if err != nil {
-		return err
-	}
-	return h.Finish()
-}
-
-// BeginShutdown raises an irreversible admission barrier, detaches every ID,
-// synchronously cancels all indexers, and starts bounded lease-drain workers.
-// The returned channel closes only after retained descriptors and opens that
-// were already in flight have settled.
-func (r *Registry) BeginShutdown() <-chan struct{} {
-	r.mu.Lock()
-	if r.stopping {
-		done := r.shutdownDone
-		r.mu.Unlock()
-		return done
-	}
-	r.stopping = true
-	r.shutdownDone = make(chan struct{})
-	done := r.shutdownDone
-
-	openDone := make(chan struct{})
-	if r.opening == 0 {
-		close(openDone)
-	} else {
-		r.openingDone = openDone
-	}
-	for id, e := range r.files {
-		e.mu.Lock()
-		e.closing = true
-		e.cond.Broadcast()
-		e.mu.Unlock()
-		r.newCloseHandleLocked(e, id)
-		delete(r.files, id)
-	}
-	handles := make([]*CloseHandle, 0, len(r.closing))
-	for h := range r.closing {
-		handles = append(handles, h)
-	}
-	r.mu.Unlock()
-
-	for _, h := range handles {
-		h.entry.cancelIndexing()
-	}
-
-	go func() {
-		errs := make(chan error, len(handles))
-		var wg sync.WaitGroup
-		for _, h := range handles {
-			h := h
-			wg.Go(func() {
-				if err := h.Finish(); err != nil {
-					errs <- err
-				}
-			})
-		}
-		wg.Wait()
-		<-openDone
-		close(errs)
-		var shutdownErr error
-		for err := range errs {
-			shutdownErr = errors.Join(shutdownErr, err)
-		}
-		r.mu.Lock()
-		r.shutdownErr = shutdownErr
-		close(done)
-		r.mu.Unlock()
-	}()
-	return done
-}
-
-// Shutdown begins irreversible shutdown and waits only as long as ctx permits.
-// Drain workers continue after a deadline so released leases are still closed.
-func (r *Registry) Shutdown(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	done := r.BeginShutdown()
-	select {
-	case <-done:
-		r.mu.Lock()
-		err := r.shutdownErr
-		r.mu.Unlock()
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (r *Registry) CloseAll(ctx context.Context) error { return r.Shutdown(ctx) }
 
 // Paths returns stable path spellings for the currently registered sessions.
 func (r *Registry) Paths() []string {
@@ -760,12 +457,29 @@ func (e *entry) snapshotLocked(edit bool) *File {
 	return f
 }
 
+// Wait for two follow polls to pass before scanning a growing file again.
+// Size and identity alone cannot prove that earlier bytes are unchanged.
+const growingFileIndexDelay = 3 * time.Second
+
 // startIndexingLocked builds the sparse line index in the background.
-func (e *entry) startIndexingLocked() {
+func (e *entry) startIndexingLocked(delay time.Duration) {
+	if e.doc.IndexDeferred() {
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	doc := e.doc
 	e.cancelIndex = cancel
 	e.indexWG.Go(func() {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+		}
+		// StartIndexing records the terminal error for ResolveLine/retry.
 		_ = doc.StartIndexing(ctx)
 	})
 }

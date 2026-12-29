@@ -3,6 +3,7 @@ package search
 import (
 	"bytes"
 	"context"
+	"regexp"
 	"testing"
 )
 
@@ -27,5 +28,46 @@ func BenchmarkFindPlain32MiB(b *testing.B) {
 		if matches != 1 {
 			b.Fatalf("matches = %d, want 1", matches)
 		}
+	}
+}
+
+func BenchmarkSparseLogSearch(b *testing.B) {
+	row := []byte("2026-08-14T09:30:00 INFO worker=3 route=/jobs latency=12ms response=200\n")
+	body := bytes.Repeat(row, (8<<20)/len(row))
+	const step = 256 << 10
+	const marker = "ALERT-123456"
+	for i := step; i < len(body); i += step {
+		copy(body[i-4:], marker)
+	}
+	reader := bytes.NewReader(body)
+	for _, name := range []string{"FoldedPlain", "Regex", "FoldedRegex"} {
+		b.Run(name, func(b *testing.B) {
+			pattern := "ALERT-[0-9]{6}"
+			if name == "FoldedRegex" {
+				pattern = "(?i)" + pattern
+			}
+			re := regexp.MustCompile(pattern)
+			b.SetBytes(reader.Size())
+			b.ReportAllocs()
+			for b.Loop() {
+				hits := 0
+				emit := func(m Match) error {
+					hits++
+					if m.Offset != int64(hits*step-4) || m.Length != len(marker) {
+						b.Fatalf("unexpected match: %+v", m)
+					}
+					return nil
+				}
+				var err error
+				if name == "FoldedPlain" {
+					err = FindPlain(b.Context(), reader, []byte(marker), PlainOptions{CaseInsensitive: true}, emit)
+				} else {
+					err = FindRegexp(b.Context(), reader, re, RegexOptions{}, emit)
+				}
+				if err != nil || hits != len(body)/step {
+					b.Fatalf("matches = %d, error = %v", hits, err)
+				}
+			}
+		})
 	}
 }

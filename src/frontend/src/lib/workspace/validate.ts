@@ -9,9 +9,8 @@ const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
 // elsewhere): the path separators plus < > : " | ? *.
 const ILLEGAL = /[<>:"|?*\\/]/;
 
-export function validateFileName(raw: string): string {
-  const name = raw.trim();
-  if (!name) return "A name is required.";
+export function validateFileName(name: string): string {
+  if (!name.trim()) return "A name is required.";
   if (name === "." || name === "..") return "That name is reserved.";
   if (name.includes("/") || name.includes("\\")) return "Name can't contain a path separator.";
   if (ILLEGAL.test(name)) return 'Name can\'t contain any of < > : " | ? *';

@@ -35,17 +35,34 @@ background indexes, cached metadata, very long records, transform state, OS
 cache, output files, and recovery data can grow with the source or operation.
 Features:
 
-- **True line numbers** — a sparse line index is built in the background; numbers
-  are approximate (shown with `≈`) until it completes, then exact.
+- **Line numbers** — a sparse line index builds in the background for local
+  files. The gutter marks estimates with `≈`. Jumping to a distant line can
+  take several bounded scans. Resume the lookup to continue from its last
+  position. If indexing fails, use the retry control in the viewer.
 - **In-file search** — find next/previous with regex and match-case, encoding
   aware, time-bounded.
 - **Go to** line number, `0x` byte offset, or percent.
-- **Hex view** (automatic for binaries) and **follow-tail** for live logs.
+- **Viewer encoding** shows the automatic guess and confidence. Choose
+  UTF-8, UTF-16LE, UTF-16BE, Windows-1251 or Windows-1252 for reading and
+  search. Ambiguous text opens in hex until you choose. A byte order mark
+  takes precedence. Finish editing, clear staged changes and close other
+  views of this file before switching. Return to Auto to use eligible
+  editing and transform tools.
+- **Hex view** opens automatically for binaries. When you follow a growing
+  log, the viewer waits three seconds after a growth refresh to start a new
+  line index. Repeated refreshes cancel the pending scan. Line estimates
+  may persist while the file grows.
 - **Per-line syntax highlighting** for ~45 languages plus a dedicated SQL
   highlighter ([lineHighlight.ts](../src/frontend/src/features/bigfile/viewer/lineHighlight.ts)),
   tokenised per line so a collapsed/truncated long line never bleeds colour.
 
 ### Search semantics and remaining limit
+
+Search and Harvest accept regular expressions whose maximum match fits in
+1 MiB of UTF-8. Use finite repeats such as `id=\d{1,20}` or `error.{0,200}timeout`.
+Unbounded repeats (`*`, `+`, `{n,}`), empty matches and boundary assertions
+(`^`, `$`, `\A`, `\z`, `\b`, `\B`) are unavailable. Plain Search All counts
+overlapping matches, so `aa` in `aaaa` gives three literal hits and two regex hits.
 
 Forward bounded regex search preserves whole-buffer non-overlapping match
 alignment across chunks. Whole-word plain search preserves multibyte delimiter
@@ -121,37 +138,79 @@ source once. At most four prepared edit sessions may be retained. Subsequent
 `StageEdit` calls authenticate only the bounded source blocks they consume;
 they do not hide another whole-file scan behind every keystroke.
 
+**Edit** opens at the first visible row. **Earlier** and **Later** stage
+the current text before moving through the edited file. **Done** returns
+to the original file. Use **Compare the last edited window** to inspect
+both versions, or **Resume** to return to the most recent edit.
+
 Edits are **staged** in a bounded piece table. The editor exposes **Save as
 copy** (`SaveCopyViaDialog`), which asks the native save dialog for the
 destination and streams the edited file to a new atomic output while leaving
 the source untouched. The dialog approval binds the exact file generation,
 piece-table session, and edit revision; changes made while the dialog is open
 invalidate that approval. Leaving edit mode calls `ReleaseCleanEditSession`.
-Only a clean session can be released; dirty staged content is preserved until
-the user saves or explicitly discards it.
+A saved copy marks its revision clean. The viewer keeps staged edits
+available until discard or release.
+
+If another program changes the source, saving a complete copy is blocked.
+Use **Recover staged edits** to copy surviving replacements in UTF-8 pages
+of up to 64 KiB. **Copy with offsets** includes the original half-open byte
+range and replacement text as JSON. A deletion has an empty replacement.
+Copy any unstaged typing separately from the editor before discarding.
+Recovery reads only staged bytes and cannot reconstruct the old file.
 
 Direct in-place replacement is not exposed in the product UI. The internal
 `SavePatch` RPC remains only as a hard-disabled compatibility boundary and
 rejects before looking up a file session. Normal browsing, search, preview, and
 save-as-copy do not mutate the source.
 
+## CSV and TSV table previews
+
+Browsing, sorting and background row counting enforce the same 16 MiB
+logical record ceiling as the streaming tools, including quoted newlines.
+A UTF-8 BOM is skipped only at the start of the file. Index offsets still
+refer to the original bytes. If parsing or counting fails, choose **Open
+in large-file viewer** to inspect the source in text or hex. Use the
+encoding selector for a file that requires a different interpretation.
+
 ## Data tools (`BigToolsModal`)
 
-**Tools → Data Tools (big-file CSV/SQL)…** opens the active CSV or SQL file in
-the engine and offers streaming transforms that each write a *new* file via a
-native save dialog:
+**Tools → Data Tools (big-file CSV/SQL)…** opens the active CSV or SQL file.
+For a text file with a `.txt` or `.text` extension, select **Read as** to choose CSV or
+SQL. Each transform writes a new file. Choose an unused name even when the
+native save dialog offers to replace an existing file.
 
-- **CSV** — filter, dedupe, sample, keep-columns, redact/anonymise, CSV→SQL,
+- **CSV** — filter, dedupe, sample, keep columns, mask cells, CSV to MySQL,
   JSONL export, column profile. SQLite/XLSX controls are intentionally absent.
 - **SQL dumps** — lint, extract table (whole / schema-only / data-only), split by
   table, reshape INSERTs, sample fixture, and serialization-aware plain
   find/replace. Regex replacement and cleanup presets are intentionally absent.
 - **Supported CSV/SQL files** — regex harvest (one match per line).
 
-The panel materializes bounded column, warning, profile, and table pages rather
-than building unbounded DOM controls. SQL extraction is based on analyzed
-CREATE/INSERT/REPLACE regions and may omit preamble, ALTER/DROP, triggers,
-routines, and other DML; the generated copy must be reviewed before import.
+The panel limits the number of columns, warnings, profiles and tables shown
+at once. Check the delimiter and header before exporting. A mask can leave
+identifying information, including email domains or repeated values.
+
+SQL analysis accepts up to 10,000 tables and 1,000,000 statement regions.
+Use a single UTF-8 database dump. Client scripts, stored routines, custom
+delimiters and unsupported executable comments can stop the whole analysis.
+Extracts, splits and fixtures carry a warning in SQL comments. They omit
+session state, later indexes, ALTER statements, triggers and routines.
+Restore the original client encoding, time zone, SQL mode and constraint
+settings before importing. Table character sets alone cannot tell you the
+encoding of the statements. Fixtures contain real rows.
+
+A completed split writes `quarry-sql-extract-manifest.json` for compatibility.
+It lists filenames without directories, source offsets and SHA-256 checksums
+of the exported files. Review table and file names before sharing it.
+If a split stops early, completed files remain. Retry in a new folder.
+
+On Windows, the system removes unfinished staged exports when their writer
+process exits. A power loss, an interruption during final publication or a
+crash on another platform can still leave a file beside the destination as
+`.<filename>.novera-*` or `.novera-bigfile-*.tmp`. Check for active jobs
+in all instances before inspecting these files. Their contents may be
+incomplete and can include sensitive source data.
 
 "Streaming" describes source acquisition, not a universal constant-memory
 guarantee. Exact deduplication uses a bounded in-memory key set: the default
@@ -166,7 +225,7 @@ CSV inspect, schema, preview, profile, and grid responses carry the retained
 file generation. Grid cursors are authenticated to the file, generation,
 delimiter, and logical-record position; transforms reject a missing or stale
 generation before opening a save dialog and revalidate it before publication.
-The grid can decode UTF-8, UTF-16LE/BE, and Windows-1251 windows. Artifact
+The grid can decode UTF-8, UTF-16LE/BE, Windows-1251 and Windows-1252. Artifact
 transforms currently require UTF-8/ASCII input and fail before output creation
 for unsupported source encodings instead of producing a corrupt copy.
 
@@ -175,11 +234,45 @@ RPCs, and two-source SQL schema-diff RPC are implemented and bound, but dedicate
 Big Tools controls for those optional surfaces are not currently exposed. The
 visible CSV-to-SQL action uses the simpler conversion path.
 
-Plain SQL find/replace operates only inside decoded single-quoted SQL values.
-It recalculates native PHP/WordPress serialized byte lengths, preserves
-comments, identifiers, and untouched literals, and writes a new copy. Regex,
-custom-delimiter/routine contexts, ambiguous SQL escapes, malformed
-serialization, and opaque serialized formats fail without publishing output.
+Plain SQL find/replace checks decoded single-quoted text in UTF-8 dumps and
+writes a new copy. The receipt counts replacements and the text values checked.
+It also counts skipped comments, quoted or bracketed regions and binary
+literals. These are counts of regions, not matches. Double-quoted MySQL values
+and PostgreSQL array contents inside brackets are outside the search.
+
+For supported PHP/WordPress serialization, Novera updates string values and
+recalculates byte lengths while preserving keys, property names, class names
+and enum identities. It does not search inside decoded Base64, hex or JSON
+escapes. Check the output before using it for a migration.
+
+Editing a backslash-escaped value requires a recognized MySQL or MariaDB dump
+banner. Replacement text cannot contain backslashes, NUL or Control-Z. Regex,
+detected custom delimiters and routines, ambiguous escapes and malformed
+matching serialized payloads stop the export. A decoded literal is limited to
+32 MiB. Error offsets are zero-based bytes in the original dump unless the
+message explicitly refers to decoded bytes. Ignore case applies to ASCII.
+Whole word checks adjacent characters only at word-character edges, so a
+URL ending in a slash can match the start of a longer path.
+
+## Index storage and remote files
+
+Opening a file can read up to 1 MiB for the initial sample. For detected
+network files Novera defers the full line scan until you explicitly request
+it. That index stays in memory for the current version. A Windows cloud
+placeholder marked offline must be made available locally first. Filesystems
+and sync clients can hide their remote status. Searching, editing and data
+tools may still read the whole source.
+
+In **Settings → Large files**, disable **Keep line indexes on this device**
+to stop saving new indexes. Existing caches remain until you clear them.
+**Clear saved indexes** removes recognized managed indexes across folders
+and leaves source files, unrelated files and legacy storage alone. Current
+indexes omit the source path and use a source-specific fingerprint. Older
+indexes can contain full source paths. Novera skips a cache write if it
+would exceed 256 saved indexes or 256 MiB in the managed index folder.
+The in-memory index still works. Clear saved indexes to reclaim space,
+including for sources that have moved or been deleted. A plausible cache
+hit still requires reading the source to verify its contents.
 
 ## State location and legacy migration
 
@@ -203,12 +296,9 @@ missing, the engine treats those locations as read-only migration input:
   non-regular settings/log inputs are rejected, and malformed log lines are
   skipped when diagnostics are read.
 
-Recovery/output suffixes such as `.quarry.*` intentionally remain compatible.
-They describe an on-disk recovery protocol, not the current product identity,
-and renaming them without a dual-reader migration could make recovery evidence
-unreadable. Recovery evidence is inspection/open-only in the product: the
-frontend exposes no resume, apply, temporary-file deletion, or manifest deletion
-controls.
+Novera leaves legacy `.quarry.*` recovery files untouched. The application
+does not discover or open them for recovery and has no controls to resume,
+apply or delete an interrupted replacement.
 
 The Big Tools export panel exposes JSONL only. SQLite and XLSX publication
 remains fail-closed and those controls are intentionally absent until their

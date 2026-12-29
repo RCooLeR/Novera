@@ -38,7 +38,7 @@ type Info struct {
 
 // Current returns the embedded identity. When a development build was created
 // without linker flags, available Go module/VCS metadata fills only unknown
-// fields; explicit release values always win.
+// fields. Only the build task knows the build date. vcs.time is the commit date.
 func Current() Info {
 	info := Info{
 		ProductName:  ProductName,
@@ -65,10 +65,6 @@ func Current() Info {
 			case "vcs.revision":
 				if info.Commit == unknownBuildValue {
 					info.Commit = clean(setting.Value)
-				}
-			case "vcs.time":
-				if info.BuildDate == unknownBuildValue {
-					info.BuildDate = clean(setting.Value)
 				}
 			case "vcs.modified":
 				info.Dirty = strings.EqualFold(strings.TrimSpace(setting.Value), "true")

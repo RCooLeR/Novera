@@ -9,7 +9,12 @@ export interface ActiveBigFileJob {
   note: string;
 }
 
-export type BigFileJobEventType = "start" | "progress" | "end";
+export type BigFileJobEventType = "start" | "progress" | "end" | "idle";
+
+export interface BigFileJobState {
+  bigFileJob: ActiveBigFileJob | null;
+  bigFileJobSequence: number;
+}
 
 const MAX_SAFE_PROGRESS = Number.MAX_SAFE_INTEGER;
 const MAX_NOTE_LENGTH = 160;
@@ -35,7 +40,7 @@ function note(value: unknown, fallback = ""): string {
 // Delayed progress/end events for job A cannot mutate or clear successor B.
 export function reduceBigFileJobEvent(
   current: ActiveBigFileJob | null,
-  type: BigFileJobEventType,
+  type: Exclude<BigFileJobEventType, "idle">,
   payload: Record<string, unknown>,
 ): ActiveBigFileJob | null {
   const id = text(payload.id).trim();
@@ -81,7 +86,31 @@ export function reduceBigFileJobEvent(
   };
 }
 
-function formatBytes(value: number): string {
+// Events and the startup snapshot travel independently. A completed sequence
+// remains final even if a delayed snapshot or start arrives after its end.
+export function reconcileBigFileJob(
+  state: BigFileJobState,
+  type: BigFileJobEventType,
+  payload: Record<string, unknown>,
+): BigFileJobState {
+  const sequence = eventSequence(payload.sequence);
+  if (sequence == null || sequence < state.bigFileJobSequence) return state;
+  const current = state.bigFileJob;
+  if (sequence === state.bigFileJobSequence) {
+    if (!current || (type !== "idle" && payload.id !== current.id)) return state;
+    if (type === "start") return state;
+  }
+  if (type === "idle" || type === "end") {
+    return { bigFileJob: null, bigFileJobSequence: sequence };
+  }
+  // The bridge validates the full event for progress as well as start.
+  const event = sequence > state.bigFileJobSequence ? "start" : "progress";
+  const job = reduceBigFileJobEvent(current, event, payload);
+  if (!job || job === current) return state;
+  return { bigFileJob: job, bigFileJobSequence: sequence };
+}
+
+export function formatBytes(value: number): string {
   if (value < 1024) return `${value} B`;
   const units = ["KiB", "MiB", "GiB", "TiB", "PiB"];
   let scaled = value / 1024;

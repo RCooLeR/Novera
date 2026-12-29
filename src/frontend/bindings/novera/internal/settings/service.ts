@@ -63,12 +63,29 @@ export function LoadError(): $CancellablePromise<string> {
 
 /**
  * RememberWorkspace records path as the last-opened workspace and pushes it to
- * the front of the recents list, returning the updated settings.
+ * the front of the recents list. An empty path returns to Welcome on the next
+ * launch without removing the closed folder from Recent.
  */
 export function RememberWorkspace(path: string): $CancellablePromise<$models.Settings> {
     return $Call.ByID(2975979585, path).then(($result: any) => {
         return $$createType1($result);
     });
+}
+
+/**
+ * ResetUnreadableCredentials preserves all encrypted records in a private
+ * sibling directory. A settings read failure must never authorize recovery.
+ */
+export function ResetUnreadableCredentials(): $CancellablePromise<string> {
+    return $Call.ByID(2033390877);
+}
+
+/**
+ * RetryLoad rechecks the same primary file after the user repairs it or
+ * restores access. A failed retry cannot authorize a later write.
+ */
+export function RetryLoad(): $CancellablePromise<void> {
+    return $Call.ByID(3374829347);
 }
 
 /**

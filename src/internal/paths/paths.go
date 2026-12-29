@@ -1,13 +1,12 @@
 // Package paths provides workspace-rooted path resolution with containment.
 //
-// Every relative path coming from the UI is resolved against the open
-// workspace root using securejoin, which evaluates symlinks while guaranteeing
-// the result stays inside the root. This closes the symlink-escape gaps that
-// existed in the previous (Fyne) generation's path resolvers.
+// Resolution checks the existing components at lookup time. A returned path
+// does not pin those entries against concurrent filesystem changes.
 package paths
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -28,10 +27,28 @@ var ErrEscapesWorkspace = errors.New("path escapes the workspace")
 // points; we refuse it rather than guess.
 var ErrRootNotAbsolute = errors.New("workspace root must be an absolute path")
 
-// Resolve joins rel onto root and returns an absolute path guaranteed to be
-// contained within root. Symlinks are evaluated; any component that would point
-// outside root is clamped, so the returned path can never escape.
+// Resolve evaluates symlinks with root as the filesystem boundary. Whitespace
+// is part of the filename, including at the ends of a UI path.
 func Resolve(root, rel string) (string, error) {
+	return resolve(root, rel, workspaceFS{})
+}
+
+// ResolveEntry returns the entry itself for create, rename and delete. Never
+// follow a link in the parent path or reinterpret a final link as its target.
+func ResolveEntry(root, rel string) (string, error) {
+	rel = filepath.FromSlash(rel)
+	parent, name := filepath.Split(rel)
+	if !filepath.IsLocal(rel) || name == "" || name == "." || name == ".." || !validComponent(name) {
+		return "", ErrEscapesWorkspace
+	}
+	dir, err := resolve(root, parent, workspaceFS{noLinks: true})
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, name), nil
+}
+
+func resolve(root, rel string, vfs workspaceFS) (string, error) {
 	if strings.TrimSpace(root) == "" {
 		return "", ErrNoWorkspace
 	}
@@ -42,13 +59,74 @@ func Resolve(root, rel string) (string, error) {
 	if !filepath.IsAbs(root) {
 		return "", ErrRootNotAbsolute
 	}
-	// Normalise separators so callers can pass forward-slash UI paths on Windows.
-	rel = filepath.FromSlash(strings.TrimSpace(rel))
-	joined, err := securejoin.SecureJoin(root, rel)
-	if err != nil {
-		return "", err
+	// SecureJoin clamps absolute and escaping paths to the root. Refuse
+	// those inputs instead of silently selecting a different workspace file.
+	if rel != "" && !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return "", ErrEscapesWorkspace
 	}
-	return joined, nil
+	if vfs.noLinks {
+		info, err := os.Lstat(root)
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", ErrEscapesWorkspace
+		}
+	}
+	return securejoin.SecureJoinVFS(root, rel, vfs)
+}
+
+type workspaceFS struct {
+	noLinks bool
+}
+
+// Win32 can silently strip trailing spaces or periods and address a sibling.
+func validComponent(name string) bool {
+	if runtime.GOOS != "windows" {
+		return true
+	}
+	return filepath.IsLocal(name) && !windowsDeviceName(name) && !strings.ContainsAny(name, `<>:"|?*`) &&
+		strings.IndexFunc(name, func(r rune) bool { return r < 32 }) < 0 &&
+		!strings.HasSuffix(name, " ") && !strings.HasSuffix(name, ".")
+}
+
+// Reserve device stems even if the host currently supports opening a
+// literal file with that spelling. Extension handling varies by Win32 API.
+func windowsDeviceName(name string) bool {
+	stem, _, _ := strings.Cut(name, ".")
+	stem = strings.ToUpper(strings.TrimRight(stem, " "))
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+	if strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT") {
+		switch stem[3:] {
+		case "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³":
+			return true
+		}
+	}
+	return false
+}
+
+func (vfs workspaceFS) Lstat(name string) (os.FileInfo, error) {
+	if !validComponent(filepath.Base(name)) {
+		return nil, ErrEscapesWorkspace
+	}
+	info, err := os.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	// Since Go 1.23 a Windows junction is irregular, not a symlink.
+	// Check every component, including those reached via a symbolic link.
+	if info.Mode()&os.ModeIrregular != 0 && !info.IsDir() ||
+		vfs.noLinks && info.Mode()&os.ModeSymlink != 0 {
+		return nil, ErrEscapesWorkspace
+	}
+	return info, nil
+}
+
+func (workspaceFS) Readlink(name string) (string, error) {
+	return os.Readlink(name)
 }
 
 // Rel returns the slash-separated path of abs relative to root, or an error if

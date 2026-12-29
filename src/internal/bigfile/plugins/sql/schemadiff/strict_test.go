@@ -118,3 +118,14 @@ func TestStrictDiffDoesNotFoldColumnIdentityCase(t *testing.T) {
 		t.Fatalf("case-distinct columns were folded together: %+v", result)
 	}
 }
+
+func TestSchemaIgnoresNextIDAndAllowsPostgresVarcharCast(t *testing.T) {
+	if _, err := ParseColumnsStrict([]byte("CREATE TABLE t (name character varying DEFAULT 'x'::character varying);")); err != nil {
+		t.Fatal(err)
+	}
+	a := ParseTable([]byte("CREATE TABLE t (id INT AUTO_INCREMENT) AUTO_INCREMENT=25;"))
+	b := ParseTable([]byte("CREATE TABLE t (id INT AUTO_INCREMENT) AUTO_INCREMENT=300;"))
+	if len(a.Options) == 0 || len(b.Options) == 0 || len(diffOptions(a, b)) > 0 {
+		t.Fatalf("counter should not count as DDL change: %+v %+v", a, b)
+	}
+}

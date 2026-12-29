@@ -9,18 +9,52 @@ Wails v3. The backend owns filesystem, Git, terminal, database, LLM, and
 mutation safety. The frontend provides the editor/workbench UI with Monaco,
 xterm.js, virtualized grids, and generated Wails bindings.
 
+## Daylight workspace
+
+Start in **Tasks** to keep the conversation beside the active file. The left
+sidebar also opens Files, Search, Source Control, Database and Artifacts.
+Use the workspace controls to adjust pane widths, hide the conversation or
+open the bottom panel. On narrow windows the navigation opens as a drawer.
+Settings offers system, light and dark themes. Use **Settings → Large files**
+to control local line-index storage or clear saved indexes. Workspace Search
+and Problems report skipped files and folders and include a stop button.
+Closing Go to File cancels an unfinished directory scan.
+
+Source Control commits the staged snapshot you reviewed. A change to the
+branch, staged paths, modes or file contents requires a refresh and another
+review. Use Terminal when the repository requires hooks or commit signing.
+Stage All excludes the workspace's `.novera` directory. Novera creates a
+local `.gitignore` in new registry directories and preserves existing rules.
+This does not remove previously tracked or staged files from Git.
+
+**New task** keeps the current conversation, plan and draft in this folder
+for the rest of the session. Switch after the current response finishes or
+stop it first. The session holds up to eight tasks. Review the warning before
+changing folders or quitting. Closing the folder or app clears these tasks.
+
 ## Current Capabilities
 
 - Workspace explorer with lazy tree loading, new file/folder, rename, delete,
   stale-save protection, encoding conversion, and large/binary file handling.
 - Monaco editor tabs, diff viewer, breadcrumbs, status bar, in-app
   File/Edit/View/Tools/Help menus, command palette, quick-open, and global
-  workspace search.
-- Big-file engine with bounded read/bridge windows for large files: a windowed
-  viewer with true line numbers, in-file search, go-to
-  line/offset/percent, hex view, follow-tail, and encoding detection; per-line
-  syntax highlighting (~45 languages + SQL) and rainbow-CSV grids; and
-  copy-only staged editing that leaves the source untouched. Practical limits
+  workspace search. Save All writes eligible drafts. Save As and Save Copy
+  require a new file name inside the workspace.
+- For **Unknown 8-bit** text, use the encoding menu in the editor footer
+  to reopen the original bytes as Windows-1250, Windows-1251, Windows-1252,
+  Latin-1, Shift JIS or GBK. Check the decoded text before saving in a
+  different encoding. Reopening requires an unchanged, clean buffer.
+- The running desktop host keeps bounded copies of eligible unsaved text
+  tabs in memory. After a renderer reload, recover them as separate drafts
+  and use Save As. Recovery covers up to 16 buffers, 512 KiB each and
+  4 MiB total including metadata. Sensitive paths, binary data and large
+  files are excluded. Recent keystrokes may still be pending. Closing the
+  folder, switching to another folder or exiting the host clears the copies.
+- The large-file viewer has bounded windows, approximate and exact line
+  numbers, search, line and byte jumps, hex view, follow-tail, automatic
+  detection and a read-only encoding override. It includes per-line syntax
+  highlighting, color-coded CSV grids and staged editing that leaves the
+  source untouched. Practical limits
   depend on the operation, file structure, filesystem, memory, and free disk
   space. See [Large-file engine](docs/big-files.md).
 - Animated boot splash shown over startup until the backend finishes
@@ -30,7 +64,7 @@ xterm.js, virtualized grids, and generated Wails bindings.
 - Integrated terminal backed by a native PTY/ConPTY.
 - Problems panel for TODO/FIXME/HACK/XXX and merge-conflict markers.
 - AI Ask mode for chat against Ollama, OpenAI, or a custom OpenAI-compatible
-  endpoint, with active-file context.
+  endpoint. Use the attachment control to include the active text file.
 - AI Agent mode with contextual tool selection, approval-gated mutations,
   approval-gated HTTP requests, visible plan updates, audit log, Jobs log
   integration, and configurable runtime limits for slow local models.
@@ -42,8 +76,9 @@ xterm.js, virtualized grids, and generated Wails bindings.
   lint/extract/split/reshape/sample, serialization-aware plain SQL
   find/replace, and regex harvesting. Large-file SQLite/XLSX export, structural
   cleanup presets, and regex SQL replacement remain disabled.
-- Database connections for SQLite/Postgres/MySQL with encrypted credentials,
-  schema browsing, guarded read-only queries, and virtualized result grids.
+- SQLite file selection, schema browsing, read-only queries and virtualized
+  results. PostgreSQL and MySQL profiles support connection testing. Queries
+  and schema browsing on those network connections are disabled.
 - Artifact registry for produced files and lineage/freshness tracking.
 
 ## Stack
@@ -123,6 +158,19 @@ The executable is written to:
 bin/Novera.exe
 ```
 
+For a local unsigned installer build, install MakeNSIS and run `task package`
+on Windows. Setup checks for the Microsoft Edge WebView2 Evergreen Runtime and
+uses Microsoft's online bootstrapper when the runtime is missing. The portable
+executable also requires WebView2. Uninstall removes the installed app and keeps
+the Novera profile in `%APPDATA%\Novera` (including encrypted credentials,
+settings, history and audit records), the WebView2 profile in
+`%APPDATA%\Novera.exe`, and each workspace's `.novera` directory. To remove
+saved credentials, clear them in the app before uninstalling.
+
+For native Windows on ARM use `task windows:package ARCH=arm64`. Choose the
+installer matching the machine architecture. ARM64 install and upgrade tests
+remain outstanding.
+
 ### Target support status
 
 - Windows, macOS, and Linux desktop source builds are the maintained CI targets.
@@ -135,7 +183,7 @@ bin/Novera.exe
   and the remaining Wails mobile-host/security blocker.
 - Windows MSIX packaging is disabled until a reviewed Wails v3 configuration,
   signing identity, and clean-machine install/upgrade checks are committed. NSIS
-  is the only selectable Windows package format in the current task source.
+  is the only selectable Windows package format. The MSIX files are placeholders.
 - Linux ARM64 Docker builds use a target-platform image and reject runtime,
   compiler-target, or output-ELF mismatches. A real/emulated ARM64 launch test is
   still required before claiming platform support.
@@ -159,20 +207,14 @@ GitHub Actions runs CI on `master` and pull requests across Windows, macOS, and
 Linux. Each runner installs the pinned Go, Node, Task, and Wails versions, then
 runs backend tests, frontend checks, and a production build.
 
-`.github/workflows/release.yml` describes the intended tag packaging flow, but
-publication is deliberately blocked by a failing release gate. Do not expect a
-tag to publish until exact-commit validation, version/platform identity checks,
-signing, SBOM, and provenance gates are implemented and the freeze is reviewed.
-The eventual tag shape is:
+Publication remains frozen. The release workflow at the current commit has a
+failing gate and prepares a draft only after that gate. The historical local
+`v0.1.0` tag points to an older workflow that lacks the gate. Leave historical
+tags untouched during release preparation.
 
-```powershell
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-Once that gate is deliberately enabled, the workflow is intended to build
-native artifacts on each OS, upload them, and let GoReleaser publish verified
-prebuilt assets. The current workflow must not be represented as release-ready.
+Follow the [release checklist](docs/release-checklist.md) to prepare a native
+candidate from the exact reviewed commit. The repository owner chooses an
+unused version tag and approves publication after validation.
 
 ## Project Layout
 
@@ -221,11 +263,12 @@ Novera is local-first and intentionally conservative around user data:
 
 - Workspace paths are resolved through containment checks before reads/writes.
 - Saves are atomic and guarded by a revision hash to avoid stale clobbers.
-- Secrets are stored in the OS secret store, not plaintext settings.
+- Windows protects saved credentials with per-user DPAPI. See [Local data and privacy](#local-data-and-privacy).
 - Agent file mutations, shell commands, sensitive DB reads, and outbound HTTP
   requests require explicit approval.
-- Agent tool results are clipped, logged, and audited; raw tool bodies are not
-  shown in the assistant log.
+- Expand a tool outcome in the conversation to inspect its bounded output.
+  The action audit stores operation metadata. Review the workspace, target
+  and complete request before allowing a change.
 - Denied agent actions stop the run cleanly instead of attempting fallback
   mutations.
 - Database user queries pass `sqlguard` and run through read-only execution
@@ -233,11 +276,68 @@ Novera is local-first and intentionally conservative around user data:
 
 See [Agent Runtime](docs/agent-runtime.md) for Agent mode behavior and tuning.
 
+## Local data and privacy
+
+**Before opening a folder**, check who controls it. The editor and local
+search work with restricted folders. Trust enables capabilities such as
+running Git, starting a terminal and using the Agent. A command runs with
+your user permissions and may read files or contact services outside the
+folder. Approval does not sandbox it.
+
+**Before sending a message**, check the provider address and model shown
+above the composer. Ask sends your request, recent Ask history in this task
+and any text you attach. An attachment can include the path and the first
+24,000 UTF-16 code units of the file. Agent can automatically read workspace
+files and send their contents, tool results and task history to that provider.
+Keep private data out of the workspace. A remote provider applies its own
+retention rules. Clearing local history cannot recall a request already sent.
+Review generated edits, queries and answers for errors before using them.
+
+- Windows stores user configuration under %APPDATA%/Novera. The encrypted
+  values in `secrets.json` use Windows DPAPI for the current account. Programs
+  running as that user can decrypt them. They do not appear in Windows
+  Credential Manager. On other
+  supported desktop systems the application uses an encrypted store with
+  a master key in the OS keyring. Remove saved keys or passwords through the
+  respective provider or connection controls.
+- On Welcome, **Clear list** removes saved recent folder paths and the last
+  startup path. It leaves files on disk. **Clear task** removes the selected
+  conversation, draft and plan. It does not revert work already performed.
+- The Agent audit stores action metadata in agent-audit.jsonl in the user
+  configuration directory. It compacts from 8 MiB to a recent 4 MiB window.
+  Open **Agent audit log → Clear history** to clear the retained log across
+  folders after stopping active Agent work.
+- Some exports and artifact actions record file names and source information
+  in .novera/artifacts.json under the workspace. Review that file before
+  sharing a workspace. Data exports and sample fixtures may contain real
+  source values. Check the output before sharing it, including row one and
+  any columns left unmasked.
+- [Large-file storage](docs/big-files.md) describes local indexes and caches.
+  [Diagnostics](docs/diagnostics-policy.md) describes support data. Uninstalling
+  the program can leave user configuration and workspace data in place.
+
+This development build has no automatic updater. Use **About → Releases** to
+check published versions. Report sensitive issues privately following
+[SECURITY.md](SECURITY.md). For an unsafe Agent result, stop the task and
+provide the build identity, the action type and a small synthetic example.
+Omit actual paths, data, credentials and conversations from reports.
+
 ## Runtime Settings
 
 Settings are stored under the OS user config directory, for example
 `%AppData%/Novera/settings.json` on Windows. Credential material is stored
-separately by the secret service.
+separately by the secret service. If Novera cannot read the settings, it
+keeps the existing file and blocks provider requests. Restore access or use
+a compatible settings file, then retry in Settings. Settings from an older
+unversioned installation are supported.
+
+If credential storage reports that `secrets.json` is unreadable, first
+check access under the original user account and restart Novera. For a
+confirmed corrupt or undecryptable store, **Back up and reset credentials**
+moves the original file into a new `credentials-unreadable-…` folder next to
+it. It leaves connections and workspaces in place. You must re-enter all
+required provider keys and database passwords. Protect that backup like
+the original file. A transient read failure does not enable this action.
 
 Large-file engine state is stored separately under the same OS config root at
 `Novera/bigfile` and can be redirected with `NOVERA_BIGFILE_HOME`. On first use,
@@ -248,8 +348,8 @@ the legacy log is imported. Existing canonical state wins, legacy inputs are
 never modified, malformed settings/caches are not imported, non-regular inputs
 are rejected, and malformed log lines are skipped when diagnostics are read.
 Setting `NOVERA_BIGFILE_HOME` disables implicit `~/.quarry` discovery unless
-`QUARRY_HOME` is also set explicitly. Existing `.quarry.*` recovery sidecars
-remain readable so an upgrade does not strand recovery data.
+`QUARRY_HOME` is also set explicitly. Novera leaves existing `.quarry.*`
+recovery sidecars untouched. It has no recovery viewer or resume controls.
 
 Important local-LLM controls:
 
@@ -288,5 +388,5 @@ temporary LLM/tool scratch files.
 - [Release checklist](docs/release-checklist.md)
 - [Wails runtime containment and upgrade policy](docs/wails-runtime-policy.md)
 - [Large-file performance evidence](docs/performance.md)
-- [Project analysis and dependency migration, 2026-09-20](docs/project-analysis-2026-09-20.md)
+- [Historical project analysis, 2026-09-20](docs/project-analysis-2026-09-20.md)
 - [Diagnostics and support-data policy](docs/diagnostics-policy.md)

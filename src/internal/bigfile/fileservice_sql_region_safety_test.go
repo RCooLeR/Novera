@@ -92,14 +92,15 @@ func TestSQLServiceExactRegionsExcludeUnrelatedDML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "CREATE TABLE `records` (`id` int);" +
-		"INSERT INTO `records` VALUES (1);" +
+	want := "CREATE TABLE `records` (`id` int);\n" +
+		"INSERT INTO `records` VALUES (1);\n" +
 		"REPLACE INTO `records` VALUES (2);"
-	if string(got) != want {
+	_, statements, ok := strings.Cut(string(got), "and triggers are omitted.\n")
+	if !ok || !strings.Contains(string(got), "TIME_ZONE") || statements != want {
 		t.Fatalf("exact-region table output = %q, want %q", got, want)
 	}
 	for _, excluded := range []string{"SET NAMES", "UPDATE", "DELETE", "ALTER TABLE"} {
-		if strings.Contains(string(got), excluded) {
+		if strings.Contains(statements, excluded) {
 			t.Fatalf("exact-region output retained unrelated %s statement", excluded)
 		}
 	}

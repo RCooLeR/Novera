@@ -124,7 +124,7 @@ export function SaveProfileReconciled(p: $models.Profile): $CancellablePromise<$
 }
 
 /**
- * TestProfile opens the connection and pings it.
+ * TestProfile checks connectivity and verifies that SQLite can read the schema.
  */
 export function TestProfile(id: string): $CancellablePromise<$models.TestResult> {
     return $Call.ByID(2774820891, id).then(($result: any) => {

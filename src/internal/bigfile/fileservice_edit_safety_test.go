@@ -51,6 +51,35 @@ func TestSaveCopyUsesExactCopyOnlyPublicationAndPreservesStaging(t *testing.T) {
 	}
 }
 
+func TestSaveCopyImmediatelyAfterInsertBeforeStagedText(t *testing.T) {
+	const original = "ab"
+	source := writeTempFile(t, "source.txt", []byte(original))
+	output := filepath.Join(t.TempDir(), "edited.txt")
+	svc := NewFileService()
+	t.Cleanup(func() { _ = svc.ServiceShutdown() })
+	meta, err := svc.OpenFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareEditSessionForTest(t, svc, meta.FileID)
+	if _, err := svc.StageEdit(meta.FileID, 0, 2, "aXb"); err != nil {
+		t.Fatal(err)
+	}
+	const want = "aYXb"
+	if _, err := svc.StageEdit(meta.FileID, 0, 3, want); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.saveCopy(meta.FileID, output); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(output); err != nil || string(got) != want {
+		t.Fatalf("copy = %q, %v, want %q", got, err, want)
+	}
+	if got, err := os.ReadFile(source); err != nil || string(got) != original {
+		t.Fatalf("source = %q, %v, want %q", got, err, original)
+	}
+}
+
 func TestSaveCopyRejectsSourceAliasWithoutMutation(t *testing.T) {
 	sourcePath := writeTempFile(t, "save-copy-alias.txt", []byte("alpha bravo"))
 	svc := NewFileService()

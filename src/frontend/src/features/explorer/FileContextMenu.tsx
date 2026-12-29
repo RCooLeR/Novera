@@ -69,7 +69,7 @@ export default function FileContextMenu() {
       <button ref={(el) => { itemRefs.current[2] = el; }} role="menuitem" className="ctxmenu__item" onClick={() => startRename(menu.rel, menu.name)}>
         <Pencil size={14} /> Rename
       </button>
-      <button ref={(el) => { itemRefs.current[3] = el; }} role="menuitem" className="ctxmenu__item ctxmenu__item--danger" onClick={() => requestDelete(menu.rel, menu.name)}>
+      <button ref={(el) => { itemRefs.current[3] = el; }} role="menuitem" className="ctxmenu__item ctxmenu__item--danger" onClick={() => void requestDelete(menu.rel, menu.name, menu.isDir)}>
         <Trash2 size={14} /> Delete
       </button>
     </div>

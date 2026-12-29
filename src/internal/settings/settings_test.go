@@ -12,6 +12,48 @@ import (
 	"time"
 )
 
+func TestRememberClosedWorkspace(t *testing.T) {
+	s := &Service{path: filepath.Join(t.TempDir(), "settings.json")}
+	for _, path := range []string{"first", "second", ""} {
+		if _, err := s.RememberWorkspace(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := s.Load()
+	if saved.LastWorkspace != "" || len(saved.RecentWorkspaces) != 2 ||
+		saved.RecentWorkspaces[0] != "second" || saved.RecentWorkspaces[1] != "first" {
+		t.Fatal("closing should keep both recent folders in order without restoring either")
+	}
+}
+
+func TestThemePreference(t *testing.T) {
+	s := &Service{path: filepath.Join(t.TempDir(), "settings.json")}
+	if got := s.Load().Theme; got != "system" {
+		t.Fatalf("new profile theme = %q", got)
+	}
+	for _, theme := range []string{"light", "system", "dark"} {
+		next := s.Load()
+		next.Theme = theme
+		if err := s.Save(next); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.Load().Theme; got != theme {
+			t.Fatalf("reloaded %q as %q", theme, got)
+		}
+	}
+	next := s.Load()
+	next.Theme = "unknown"
+	if err := s.Save(next); err == nil || s.Load().Theme != "dark" {
+		t.Fatal("invalid save replaced an existing theme")
+	}
+	if err := os.WriteFile(s.path, []byte(`{"theme":"legacy","uiFontSize":16}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Load(); got.Theme != "system" || got.UIFontSize != 16 || s.LoadError() != "" {
+		t.Fatal("legacy theme prevented settings recovery")
+	}
+}
+
 type fakeSecretStore struct {
 	values       map[string]string
 	setErr       error
@@ -148,21 +190,29 @@ func TestSanitizeBaseURLRemovesCredentialsFromMalformedAuthority(t *testing.T) {
 	}
 }
 
-func TestSaveDoesNotPersistCredentialsFromMalformedBaseURL(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "settings.json")
-	svc := &Service{path: path}
-	in := defaults()
-	in.LLM.Provider = "custom"
-	in.LLM.BaseURL = "https://user:plaintext-secret@[/v1"
-	if err := svc.Save(in); err != nil {
-		t.Fatal(err)
+func TestSaveRejectsUnsafeProviderBaseURL(t *testing.T) {
+	for _, base := range []string{
+		"https://user:plaintext-secret@[/v1", "https://user:plaintext-secret@example.test/v1",
+		"https://example.test/v1?key=plaintext-secret", "https://example.test/v1#plaintext-secret",
+		"http://192.168.11.12:11434/v1", "https://[fd00::1]/v1",
+	} {
+		svc := &Service{path: filepath.Join(t.TempDir(), "settings.json")}
+		in := defaults()
+		in.LLM.Provider = "custom"
+		in.LLM.BaseURL = base
+		err := svc.Save(in)
+		if err == nil || strings.Contains(err.Error(), "plaintext-secret") {
+			t.Fatal("unsafe URL accepted or leaked in error")
+		}
+		if _, err := os.Stat(svc.path); !os.IsNotExist(err) {
+			t.Fatal("unexpected settings write")
+		}
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(raw, []byte("plaintext-secret")) || !bytes.Contains(raw, []byte(`"baseURL": "https://[/v1"`)) {
-		t.Fatalf("persisted settings retained malformed URL credentials: %s", raw)
+}
+
+func TestLegacyURLSecretsAreRemoved(t *testing.T) {
+	if got := sanitizeBaseURL("https://u:p@example.test/v1?k=hidden#fragment"); got != "https://example.test/v1" {
+		t.Fatal("legacy URL was not sanitized")
 	}
 }
 

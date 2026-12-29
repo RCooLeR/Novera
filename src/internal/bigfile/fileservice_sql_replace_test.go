@@ -41,6 +41,28 @@ func assertNoBigFileOutput(t *testing.T, outputPath string) {
 	}
 }
 
+func TestSQLReplaceReceiptDescribesSkippedRegions(t *testing.T) {
+	const input = "-- 'old'\nSELECT 'old',\"old\",ARRAY['old'],_binary 'old', X'6f6c64', 'a:1:{s:3:\"old\";s:3:\"old\";}';"
+	s := NewFileService()
+	t.Cleanup(func() { _ = s.ServiceShutdown() })
+	meta, err := s.OpenFile(writeTempFile(t, "scope.sql", []byte(input)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "out.sql")
+	installSQLSaveDialog(t, func(string, string) (string, error) { return path, nil })
+	result, err := s.SqlReplaceViaDialog(meta.FileID, "old", "new", false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{"Replacements 2", "Single-quoted values checked 2", "quoted or bracketed regions 2", "Binary literals skipped 2", "Comments skipped 1"} {
+		if !strings.Contains(result.Note, part) {
+			t.Errorf("missing %q in %q", part, result.Note)
+		}
+	}
+	assertBigFileBytes(t, path, []byte("-- 'old'\nSELECT 'new',\"old\",ARRAY['old'],_binary 'old', X'6f6c64', 'a:1:{s:3:\"old\";s:3:\"new\";}';"))
+}
+
 func TestSqlReplaceViaDialogRecountsWordPressSerializedStringLengths(t *testing.T) {
 	dir := t.TempDir()
 	// `.dump` is one of the canonical SQL plugin patterns. Keep this regression
@@ -173,14 +195,21 @@ func TestSqlReplaceViaDialogRejectsMalformedSerializationWithoutPublishing(t *te
 	}
 	t.Cleanup(func() { _ = service.CloseFile(meta.FileID) })
 	installSQLSaveDialog(t, func(string, string) (string, error) { return outputPath, nil })
-
+	_, err = service.SqlReplaceViaDialog(meta.FileID, "old.test", "new.example", false, false, false)
+	if err == nil {
+		t.Fatal("existing destination accepted")
+	}
+	assertBigFileBytes(t, outputPath, existing)
+	outputPath = filepath.Join(dir, "fresh.sql")
 	_, err = service.SqlReplaceViaDialog(meta.FileID, "old.test", "new.example", false, false, false)
 	if err == nil || !strings.Contains(err.Error(), "unsupported or malformed PHP/WordPress serialized data") {
 		t.Fatalf("error = %v, want malformed serialization rejection", err)
 	}
 	assertBigFileBytes(t, sourcePath, source)
-	assertBigFileBytes(t, outputPath, existing)
-	temps, globErr := filepath.Glob(filepath.Join(dir, ".novera-bigfile-*.tmp"))
+	if _, err := os.Lstat(outputPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("published invalid SQL: %v", err)
+	}
+	temps, globErr := filepath.Glob(filepath.Join(dir, ".fresh.sql.novera-*"))
 	if globErr != nil {
 		t.Fatal(globErr)
 	}

@@ -45,6 +45,7 @@ type Metadata struct {
 	Path                         string
 	Size                         int64
 	Encoding                     string
+	EncodingOverride             string
 	EncodingConfidence           float64
 	EncodingRequiresConfirmation bool
 	HasBOM                       bool

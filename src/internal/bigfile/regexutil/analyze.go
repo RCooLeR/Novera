@@ -26,9 +26,9 @@ const MaxExactMatchWindowBytes = 16 * 1024 * 1024
 const MaxPatternBytes = 64 * 1024
 
 var (
-	ErrUnboundedRegex       = errors.New("regex has no finite maximum match width")
+	ErrUnboundedRegex       = errors.New("regex has no finite maximum match width. Use a bounded repeat such as .{0,200} instead of .* or [0-9]{1,20} instead of [0-9]+")
 	ErrRegexExceedsWindow   = errors.New("regex maximum match width exceeds the configured window")
-	ErrRegexBoundaryContext = errors.New("regex boundary assertions are unsupported in exact chunked mode")
+	ErrRegexBoundaryContext = errors.New(`regex boundary assertions are unsupported in large files. Remove anchors (^, $) and word boundaries (\b) or search for literal text`)
 	ErrRegexResourceLimit   = errors.New("regex resource limit exceeded")
 )
 
@@ -103,15 +103,30 @@ func CompileBounded(pattern []byte, caseInsensitive bool, maxMatchWindow int) (*
 // ValidateCompiledBounded applies the same exactness proof to an already
 // compiled regex.
 func ValidateCompiledBounded(re *regexp.Regexp, maxMatchWindow int) error {
+	_, err := CompiledMatchWindow(re, maxMatchWindow)
+	return err
+}
+
+// CompiledMatchWindow validates the configured ceiling before returning the
+// proven byte bound needed to stream this particular expression.
+func CompiledMatchWindow(re *regexp.Regexp, maxMatchWindow int) (int, error) {
 	if re == nil {
-		return errors.New("nil regexp")
+		return 0, errors.New("nil regexp")
 	}
 	expression := re.String()
-	if len(expression) > MaxPatternBytes {
-		return fmt.Errorf("%w: pattern has %d bytes, maximum is %d", ErrRegexResourceLimit, len(expression), MaxPatternBytes)
+	// Compile adds this flag outside the caller's pattern size budget.
+	folded := len(expression) > MaxPatternBytes && strings.HasPrefix(expression, "(?i)")
+	if folded {
+		expression = strings.TrimPrefix(expression, "(?i)")
 	}
-	_, _, err := CompileBounded([]byte(expression), false, maxMatchWindow)
-	return err
+	if len(expression) > MaxPatternBytes {
+		return 0, fmt.Errorf("%w: pattern has %d bytes, maximum is %d", ErrRegexResourceLimit, len(expression), MaxPatternBytes)
+	}
+	_, analysis, err := CompileBounded([]byte(expression), folded, maxMatchWindow)
+	if err != nil {
+		return 0, err
+	}
+	return max(1, int(analysis.MaxMatchBytes)), nil
 }
 
 // Compile validates and compiles a regex pattern under Novera's bounded-regex

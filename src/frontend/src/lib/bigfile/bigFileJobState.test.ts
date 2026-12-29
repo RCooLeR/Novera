@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bigFileJobProgressLabel, reduceBigFileJobEvent, type ActiveBigFileJob } from "./bigFileJobState";
+import { bigFileJobProgressLabel, reconcileBigFileJob, reduceBigFileJobEvent, type ActiveBigFileJob } from "./bigFileJobState";
 
 const start = (id = "job1", sequence = 1) => ({
   id,
@@ -46,6 +46,33 @@ describe("reduceBigFileJobEvent", () => {
   it("clears only an exact terminal event", () => {
     const current = reduceBigFileJobEvent(null, "start", start())!;
     expect(reduceBigFileJobEvent(current, "end", { id: "job1", sequence: 1 })).toBeNull();
+  });
+});
+
+describe("reconcileBigFileJob", () => {
+  const empty = { bigFileJob: null, bigFileJobSequence: 0 };
+
+  it("recovers progress when the renderer missed start and ignores the older snapshot", () => {
+    const recovered = reconcileBigFileJob(empty, "progress", { ...start(), completed: 9 });
+    expect(recovered.bigFileJob?.completed).toBe(9);
+    expect(reconcileBigFileJob(recovered, "start", start())).toBe(recovered);
+  });
+
+  it("does not resurrect a job if its end raced the startup request", () => {
+    for (const event of ["idle", "end"] as const) {
+      const ended = reconcileBigFileJob(empty, event, start());
+      expect(ended.bigFileJob).toBeNull();
+      expect(reconcileBigFileJob(ended, "start", start())).toBe(ended);
+      expect(reconcileBigFileJob(ended, "progress", start())).toBe(ended);
+    }
+  });
+
+  it("keeps a successor when an old snapshot or cancellation arrives late", () => {
+    const current = reconcileBigFileJob(empty, "start", start("job2", 2));
+    expect(reconcileBigFileJob(current, "idle", { sequence: 1 })).toBe(current);
+    expect(reconcileBigFileJob(current, "end", start())).toBe(current);
+    expect(reconcileBigFileJob(current, "end", start("job1", 2))).toBe(current);
+    expect(reconcileBigFileJob(current, "idle", { sequence: 2 }).bigFileJob).toBeNull();
   });
 });
 

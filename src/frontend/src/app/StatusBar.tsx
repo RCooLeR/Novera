@@ -1,50 +1,73 @@
-import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, CircleAlert, X } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, ChevronDown, CircleAlert, X } from "lucide-react";
+import { Breadcrumb } from "../features/editor";
 import { nextLinearIndex, type LinearNavigationKey } from "../lib/ui/keyboardNavigation";
+import { lineEnding } from "../lib/workspace/lineEndings";
+import { encodingChoices, encodingLabel, unknownEncoding } from "../lib/workspace/encodingChoices";
 import { useStore } from "../state/store";
 
-// Encodings the user can convert a file to from the status bar.
-const ENCODINGS: { id: string; label: string }[] = [
-  { id: "utf-8", label: "UTF-8" },
-  { id: "utf-8-bom", label: "UTF-8 with BOM" },
-  { id: "utf-16le", label: "UTF-16 LE" },
-  { id: "utf-16be", label: "UTF-16 BE" },
-  { id: "latin-1", label: "Latin-1" },
-];
-const encLabel = (id?: string) => ENCODINGS.find((e) => e.id === id)?.label ?? "UTF-8";
+const LANGUAGE_LABELS: Record<string, string> = {
+  css: "CSS", go: "Go", html: "HTML", javascript: "JavaScript", json: "JSON", plaintext: "Plain text",
+  sql: "SQL", typescript: "TypeScript", xml: "XML", yaml: "YAML",
+};
+
+// Also used outside the dock while the workspace is hidden.
+export function StatusNotice() {
+  const status = useStore((s) => s.status);
+  const dismissStatus = useStore((s) => s.dismissStatus);
+  if (!status) return null;
+
+  const style = status.kind === "error"
+    ? { background: "var(--red-bg)", color: "var(--red)" }
+    : status.kind === "success" ? { background: "var(--green-bg)", color: "var(--green-text)" } : undefined;
+
+  return (
+    <div className="statusbar statusbar--notice" style={style}>
+      <span className="statusbar__message" role={status.kind === "error" ? "alert" : "status"}>
+        {status.message}
+      </span>
+      {status.kind === "error" && (
+        <button type="button" className="statusbar__btn" title="Dismiss status" aria-label="Dismiss status" onClick={dismissStatus}>
+          <X size={12} aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  );
+}
 
 export default function StatusBar() {
-  const status = useStore((s) => s.status);
-  const isOpen = useStore((s) => s.isOpen);
-  const wsName = useStore((s) => s.wsName);
+  const hasStatus = useStore((s) => Boolean(s.status));
+  if (hasStatus) return <StatusNotice />;
+  return <div className="statusbar idle">No folder open</div>;
+}
+
+export function WorkspaceFooter({ visible }: { visible: boolean }) {
   const tab = useStore((s) => s.tabs.find((t) => t.path === s.activePath) ?? null);
-  const gitStatus = useStore((s) => s.gitStatus);
   const diagnostics = useStore((s) => s.diagnostics);
   const showProblems = useStore((s) => s.showProblems);
-  const dismissStatus = useStore((s) => s.dismissStatus);
+  const reopenWithEncoding = useStore((s) => s.reopenWithEncoding);
   const convertEncoding = useStore((s) => s.convertEncoding);
   const [encMenu, setEncMenu] = useState(false);
   const encTriggerRef = useRef<HTMLButtonElement | null>(null);
   const encItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
+  const editable = !!tab && tab.kind === "file" && !tab.recovery && !tab.binary && !tab.tooLarge;
+  const text = editable ? tab.content : undefined;
+  const eol = useMemo(() => text === undefined ? null : lineEnding(text), [text]);
   const enc = tab?.encoding || "utf-8";
+  const choices = useMemo(() => encodingChoices(enc), [enc]);
   const nonUtf8 = enc !== "utf-8";
-
-  const style =
-    status?.kind === "error"
-      ? { background: "var(--red)", color: "#fff" }
-      : status?.kind === "success"
-        ? { background: "var(--green)", color: "#06140a" }
-        : undefined;
 
   const errors = diagnostics?.items.filter((d) => d.severity === "error").length ?? 0;
   const warnings = diagnostics?.items.filter((d) => d.severity !== "error").length ?? 0;
 
+  useLayoutEffect(() => { setEncMenu(false); }, [tab?.instanceId, visible]);
+
   useEffect(() => {
     if (!encMenu) return;
-    const current = Math.max(0, ENCODINGS.findIndex((item) => item.id === enc));
+    const current = Math.max(0, choices.findIndex((item) => item.id === enc));
     encItemRefs.current[current]?.focus();
-  }, [enc, encMenu]);
+  }, [choices, enc, encMenu]);
 
   const closeEncodingMenu = (restoreFocus = false) => {
     setEncMenu(false);
@@ -52,66 +75,49 @@ export default function StatusBar() {
   };
 
   const navigateEncodingMenu = (index: number, key: LinearNavigationKey) => {
-    const next = nextLinearIndex(index, ENCODINGS.length, key);
+    const next = nextLinearIndex(index, choices.length, key);
     encItemRefs.current[next]?.focus();
   };
 
+  if (!tab && errors + warnings === 0) return null;
+
   return (
-    <div className={status ? "statusbar" : "statusbar idle"} style={style}>
-      {status && (
-        <span
-          className="sr-only"
-          role={status.kind === "error" ? "alert" : "status"}
-          aria-live={status.kind === "error" ? "assertive" : "polite"}
-        >
-          {status.message}
-        </span>
-      )}
-      {isOpen && gitStatus?.available && (
-        <span className="statusbar__item" title="Current branch">
-          ⎇ {gitStatus.branch}
-        </span>
-      )}
-      {isOpen && diagnostics && (
-        <button className="statusbar__item statusbar__btn" onClick={showProblems} title="Show Problems">
-          <CircleAlert size={12} /> {errors}
-          <AlertTriangle size={12} style={{ marginLeft: 6 }} /> {warnings}
+    <footer className="workspace-dock__footer">
+      <div className="workspace-dock__path"><Breadcrumb /></div>
+      {errors + warnings > 0 && (
+        <button type="button" className="statusbar__item statusbar__btn" onClick={showProblems} title="Show Problems" aria-label={`Show Problems (${errors} errors, ${warnings} warnings)`}>
+          {errors > 0 && <><CircleAlert size={12} aria-hidden="true" /> {errors}</>}
+          {warnings > 0 && <><AlertTriangle size={12} aria-hidden="true" /> {warnings}</>}
         </button>
       )}
-      <span className="statusbar__item">
-        {status ? status.message : isOpen ? wsName : "No folder open"}
-      </span>
-      {status?.kind === "error" && (
-        <button className="statusbar__item statusbar__btn" title="Dismiss" onClick={dismissStatus}>
-          <X size={12} />
-        </button>
-      )}
-      <span className="statusbar__spacer" />
-      {tab && !tab.binary && !tab.tooLarge && tab.kind === "file" && (
+      {tab?.language && <span className="workspace-dock__language">{LANGUAGE_LABELS[tab.language] ?? tab.language}</span>}
+      {eol && <span className="workspace-dock__eol" title={`Buffer line endings: ${eol}`}>{eol}</span>}
+      {tab?.recovery && <span className="statusbar__item">{encodingLabel(enc)}</span>}
+      {editable && !tab.recovery && (
         <span className="statusbar__encwrap">
           <button
             ref={encTriggerRef}
+            type="button"
             className="statusbar__item statusbar__btn"
             style={nonUtf8 ? { color: "var(--amber)", fontWeight: 600 } : undefined}
-            title={
-              nonUtf8
-                ? `This file is ${encLabel(enc)} (not UTF-8). Click to save it in another encoding.`
-                : "File encoding — click to change"
-            }
+            title={enc === unknownEncoding
+              ? "Check the source encoding before converting. Reopening leaves the file unchanged."
+              : "File encoding options"}
             aria-haspopup="menu"
-            aria-expanded={encMenu}
+            aria-expanded={visible && encMenu}
             onClick={() => setEncMenu((o) => !o)}
           >
-            {nonUtf8 && <AlertTriangle size={12} style={{ marginRight: 4 }} />}
-            {encLabel(enc)}
+            {nonUtf8 && <AlertTriangle size={12} aria-hidden="true" />}
+            {encodingLabel(enc)}
+            <ChevronDown size={11} aria-hidden="true" />
           </button>
-          {encMenu && (
+          {visible && encMenu && (
             <>
               <div className="statusbar__encbackdrop" aria-hidden="true" onClick={() => closeEncodingMenu()} />
               <div
                 className="statusbar__encmenu"
                 role="menu"
-                aria-label="Save with encoding"
+                aria-label="File encoding"
                 onKeyDown={(event) => {
                   if (event.key === "Escape" || event.key === "Tab") {
                     if (event.key === "Escape") event.preventDefault();
@@ -119,9 +125,12 @@ export default function StatusBar() {
                   }
                 }}
               >
-                <div className="statusbar__encmenu-title" aria-hidden="true">Save with encoding</div>
-                {ENCODINGS.map((e, index) => (
+                <div className="statusbar__encmenu-title" aria-hidden="true">
+                  {enc === unknownEncoding ? "Choose source encoding" : "File encoding"}
+                </div>
+                {choices.map((e, index) => (
                   <button
+                    type="button"
                     ref={(element) => {
                       encItemRefs.current[index] = element;
                     }}
@@ -137,10 +146,12 @@ export default function StatusBar() {
                     }}
                     onClick={() => {
                       closeEncodingMenu(true);
-                      if (e.id !== enc) void convertEncoding(tab.path, e.id);
+                      if (e.id === enc) return;
+                      if (e.reopen) void reopenWithEncoding(tab.path, e.id);
+                      else void convertEncoding(tab.path, e.id);
                     }}
                   >
-                    {e.label}
+                    {e.reopen ? "Reopen as " : "Save as "}{e.label}
                     {e.id === enc ? " ✓" : ""}
                   </button>
                 ))}
@@ -149,11 +160,6 @@ export default function StatusBar() {
           )}
         </span>
       )}
-      {tab && !tab.binary && !tab.tooLarge && tab.kind === "file" && (
-        <span className="statusbar__item" style={{ textTransform: "capitalize" }}>
-          {tab.language}
-        </span>
-      )}
-    </div>
+    </footer>
   );
 }

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
@@ -55,6 +56,7 @@ type activeJob struct {
 	completed       int64
 	total           int64
 	note            string
+	lastProgress    time.Time
 	cancelRequested bool
 	committed       bool
 	done            chan struct{}
@@ -212,6 +214,27 @@ func emitJobEventSafely(emit func(string, any), name string, data any) {
 	emit(name, data)
 }
 
+// JobSnapshot describes the same service-wide job as the live events. Keep the
+// sequence even when idle so a delayed start cannot revive a completed job.
+type JobSnapshot struct {
+	Sequence int64          `json:"sequence"`
+	Active   map[string]any `json:"active,omitempty"`
+}
+
+// GetJobSnapshot lets a newly attached renderer recover progress and cancel by
+// exact ID. Copy the event fields while the manager still owns the job.
+func (s *FileService) GetJobSnapshot() JobSnapshot {
+	manager := s.jobs()
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+
+	snapshot := JobSnapshot{Sequence: manager.seq}
+	if manager.active != nil {
+		snapshot.Active = jobEventData(manager.active)
+	}
+	return snapshot
+}
+
 func jobEventData(job *activeJob) map[string]any {
 	return map[string]any{
 		"id":        job.id,
@@ -269,8 +292,16 @@ func (manager *jobManager) report(jobID string, completed, total int64, note str
 		manager.mu.Unlock()
 		return
 	}
+	previousPhase, _, _ := strings.Cut(job.note, " · ")
+	phase, _, _ := strings.Cut(note, " · ")
 	job.completed = completed
 	job.note = note
+	// Snapshots and the terminal event always include the latest counters.
+	if phase == previousPhase && time.Since(job.lastProgress) < 100*time.Millisecond {
+		manager.mu.Unlock()
+		return
+	}
+	job.lastProgress = time.Now()
 	payload := jobEventData(job)
 	emit := manager.emit
 	manager.mu.Unlock()
@@ -355,96 +386,6 @@ func (manager *jobManager) stop() <-chan struct{} {
 	return done
 }
 
-type serviceJobPublicationBoundary func(func() (bool, error)) error
-
-type serviceJobPublicationContextKey struct{}
-type serviceJobIdentityContextKey struct{}
-
-func serviceJobID(ctx context.Context) (string, bool) {
-	if ctx == nil {
-		return "", false
-	}
-	id, ok := ctx.Value(serviceJobIdentityContextKey{}).(string)
-	return id, ok && id != ""
-}
-
-// commit serializes an in-memory job result with cancellation. It is used for
-// exact edit preparation: cancellation first prevents session installation;
-// installation first makes a later cancel stale.
-func (manager *jobManager) commit(jobID string, install func() bool) bool {
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	job := manager.active
-	if job == nil || job.id != jobID || job.cancelRequested || job.ctx.Err() != nil {
-		return false
-	}
-	if install == nil || !install() {
-		return false
-	}
-	job.committed = true
-	return true
-}
-
-// publishOutput serializes the irreversible publication point with every
-// cancellation path. Cancellation that wins the lock prevents publication;
-// publication that wins makes a later cancel stale. The bool returned by
-// publish records whether the complete final output became visible even when a
-// later durability step returned an error.
-func (manager *jobManager) publishOutput(jobID string, publish func() (bool, error)) error {
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	job := manager.active
-	if job == nil || job.id != jobID || job.cancelRequested || job.ctx.Err() != nil {
-		return errors.Join(ErrJobCancelled, context.Canceled)
-	}
-	published, err := publish()
-	if manager.afterOutputPublication != nil {
-		manager.afterOutputPublication(jobID, err)
-	}
-	if published {
-		job.committed = true
-	}
-	return err
-}
-
-// publishAtomicOutput owns AtomicOutput's final-name publication point. A
-// successful publication, or PublicationError evidence that an artifact may
-// already be visible, makes cancellation stale for the remainder of the job.
-func (manager *jobManager) publishAtomicOutput(jobID string, publish func() error) error {
-	manager.mu.Lock()
-	defer manager.mu.Unlock()
-	job := manager.active
-	if job == nil || job.id != jobID || job.cancelRequested || job.ctx.Err() != nil {
-		return errors.Join(ErrJobCancelled, context.Canceled)
-	}
-	err := publish()
-	if manager.afterOutputPublication != nil {
-		manager.afterOutputPublication(jobID, err)
-	}
-	var publication *fileio.PublicationError
-	if err == nil || errors.As(err, &publication) {
-		job.committed = true
-	}
-	return err
-}
-
-func publishServiceJobOutput(ctx context.Context, publish func() (bool, error)) error {
-	if publish == nil {
-		return errors.New("output publication callback is required")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if boundary, ok := ctx.Value(serviceJobPublicationContextKey{}).(serviceJobPublicationBoundary); ok && boundary != nil {
-		return boundary(publish)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	_, err := publish()
-	return err
-}
-
 func (manager *jobManager) cancelID(jobID string) error {
 	manager.mu.Lock()
 	job := manager.active
@@ -510,8 +451,13 @@ func (service *FileService) runServiceJob[T any](spec jobSpec, callback func(con
 	ctx = context.WithValue(ctx, serviceJobPublicationContextKey{}, serviceJobPublicationBoundary(func(publish func() (bool, error)) error {
 		return service.jobs().publishOutput(job.id, publish)
 	}))
-	ctx = fileio.WithPublicationBoundary(ctx, func(publish func() error) error {
+	ctx = fileio.WithPublicationBoundaries(ctx, func(publish func() error) error {
 		return service.jobs().publishAtomicOutput(job.id, publish)
+	}, func(publish func() error) error {
+		return service.jobs().publishOutput(job.id, func() (bool, error) {
+			// A retained table is visible, but the split is still cancellable.
+			return false, publish()
+		})
 	})
 	panicked := false
 	defer func() {
@@ -524,7 +470,9 @@ func (service *FileService) runServiceJob[T any](spec jobSpec, callback func(con
 		if errors.Is(retErr, context.Canceled) {
 			var zero T
 			result = zero
-			retErr = errors.Join(ErrJobCancelled, context.Canceled)
+			if !errors.Is(retErr, ErrJobCancelled) {
+				retErr = errors.Join(ErrJobCancelled, retErr)
+			}
 		}
 		service.jobs().finish(job, jobStatus(retErr, panicked))
 	}()
@@ -536,7 +484,12 @@ func (service *FileService) runServiceJob[T any](spec jobSpec, callback func(con
 }
 
 func (s *FileService) withFileJob(fileID, title string, callback func(context.Context, func(int64, string)) (TransformResult, error)) (TransformResult, error) {
-	return s.withFileJobResult(fileID, title, jobKindTransform, callback)
+	result, err := s.withFileJobResult(fileID, title, jobKindTransform, callback)
+	if publication, ok := errors.AsType[*fileio.PublicationError](err); ok && publication.FinalPath != "" && !publication.LocationUncertain {
+		result.OutputPath = publication.FinalPath
+		return transformResultAfterPublication(result, err)
+	}
+	return result, err
 }
 
 func (service *FileService) withJobResult[T any](title string, callback func(context.Context, func(int64, string)) (T, error)) (T, error) {

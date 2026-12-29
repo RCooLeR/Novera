@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -26,6 +27,21 @@ func (m memReaderAt) ReadAt(p []byte, off int64) (int, error) {
 
 func (m memReaderAt) Size() int64 {
 	return int64(len(m.data))
+}
+
+func TestFindPlainRetainsOverlapsAcrossSeveralReads(t *testing.T) {
+	for chunk := 1; chunk <= 8; chunk++ {
+		source := memReaderAt{data: []byte("ababaBABababa")}
+		opts := PlainOptions{StartOffset: 1, ChunkSize: chunk, CaseInsensitive: true}
+		var got []int64
+		err := FindPlain(t.Context(), source, []byte("ababa"), opts, func(m Match) error {
+			got = append(got, m.Offset)
+			return nil
+		})
+		if err != nil || !slices.Equal(got, []int64{2, 4, 6, 8}) {
+			t.Fatalf("chunk %d: offsets %v, err %v", chunk, got, err)
+		}
+	}
 }
 
 func TestFindPlainBoundary(t *testing.T) {
@@ -295,6 +311,25 @@ func TestFindPlainBackwardCaseInsensitiveUsesByteStableASCIIFold(t *testing.T) {
 	wantOffset := int64(strings.Index(text, "KELVIN"))
 	if len(offsets) != 1 || offsets[0] != wantOffset {
 		t.Fatalf("offsets = %#v, want [%d]", offsets, wantOffset)
+	}
+}
+
+func TestFindPlainWholeWordPunctuationEdges(t *testing.T) {
+	for _, tc := range []struct {
+		text, find string
+		want       int64
+	}{
+		{"xhttp://old/ http://old/about", "http://old/", 13},
+		{"abc.old 🐦.oldest", ".old", 3},
+		{"a_foo foo_1 foo", "foo", 12},
+	} {
+		for _, search := range []func(context.Context, ReaderAtSize, []byte, PlainOptions, func(Match) error) error{FindPlain, FindPlainBackward} {
+			var offsets []int64
+			err := search(t.Context(), memReaderAt{data: []byte(tc.text)}, []byte(tc.find), PlainOptions{ChunkSize: len(tc.find) + 5, WholeWord: true}, func(m Match) error { offsets = append(offsets, m.Offset); return nil })
+			if err != nil || len(offsets) != 1 || offsets[0] != tc.want {
+				t.Fatalf("pattern %q offsets %v, err %v", tc.find, offsets, err)
+			}
+		}
 	}
 }
 

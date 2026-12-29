@@ -7,29 +7,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"novera/internal/workspace"
 )
-
-type fixedRoot string
-
-func (r fixedRoot) Root() string { return string(r) }
-
-type singleUseRoot struct {
-	t     *testing.T
-	root  string
-	calls int
-}
-
-func (r *singleUseRoot) Root() string {
-	r.t.Helper()
-	r.calls++
-	if r.calls > 1 {
-		r.t.Fatalf("workspace root was recaptured during one operation (%d calls)", r.calls)
-	}
-	return r.root
-}
 
 func helperGitCommand(ctx context.Context, _ string, args ...string) *exec.Cmd {
 	helperArgs := append([]string{"-test.run=^TestGitHelperProcess$", "--"}, args...)
@@ -39,7 +24,77 @@ func helperGitCommand(ctx context.Context, _ string, args ...string) *exec.Cmd {
 func testGitService(t *testing.T) *Service {
 	t.Helper()
 	t.Setenv("NOVERA_GIT_HELPER", "1")
-	return &Service{roots: fixedRoot(t.TempDir()), command: helperGitCommand}
+	ws := workspace.New()
+	if _, err := ws.Open(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	trustGitWorkspace(t, ws)
+	return &Service{ws: ws, command: helperGitCommand}
+}
+
+func trustGitWorkspace(t *testing.T, ws *workspace.Service) {
+	t.Helper()
+	root, generation := workspace.ApprovalWorkspaceIdentity(ws)
+	if err := workspace.TrustWorkspace(ws, root, generation); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGitInspectionProtectsStatusAndDiff(t *testing.T) {
+	svc := testGitService(t)
+	svc.command = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		verb := firstSubcommand(args)
+		i := slices.Index(args, verb)
+		for _, setting := range []string{"core.fsmonitor=false", "safe.bareRepository=explicit"} {
+			pos := slices.Index(args, setting)
+			if pos < 1 || pos >= i || args[pos-1] != "-c" {
+				t.Fatalf("missing Git read override %s: %q", setting, args)
+			}
+		}
+		if verb == "diff" || verb == "show" {
+			for _, flag := range []string{"--no-ext-diff", "--no-textconv", "--submodule=short"} {
+				pos := slices.Index(args, flag)
+				if end := slices.Index(args, "--"); pos <= i || (end >= 0 && pos >= end) {
+					t.Fatalf("missing diff option %s: %q", flag, args)
+				}
+			}
+		}
+		return helperGitCommand(ctx, name, args...)
+	}
+	if _, err := svc.Status(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UnifiedDiff("file.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Diff("file.txt", "", true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGitEnvironmentDropsInheritedRepositoryOverrides(t *testing.T) {
+	base := []string{
+		"Git_Dir=elsewhere", "git_work_tree=elsewhere", "GIT_INDEX_FILE=other",
+		"GIT_COMMON_DIR=other", "GIT_NAMESPACE=other", "GIT_OBJECT_DIRECTORY=other",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=other", "GIT_SHALLOW_FILE=other",
+		"GIT_CONFIG=other", "git_config_parameters=other", "GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=core.fsmonitor", "GIT_CONFIG_VALUE_0=other",
+		"GIT_EXTERNAL_DIFF=other", "git_no_lazy_fetch=0",
+		"GIT_CEILING_DIRECTORIES=elsewhere", "GIT_DISCOVERY_ACROSS_FILESYSTEM=1",
+		"GIT_EXEC_PATH=elsewhere", "GIT_ATTR_SOURCE=other", "GIT_GRAFT_FILE=other",
+		"GIT_REPLACE_REF_BASE=other", "GIT_NO_REPLACE_OBJECTS=1",
+	}
+	env := nonInteractiveEnv(append(base, "PATH=bin", "GIT_AUTHOR_NAME=Example"))
+	for _, inherited := range base {
+		if slices.Contains(env, inherited) {
+			t.Fatalf("inherited %q", inherited)
+		}
+	}
+	for _, want := range []string{"PATH=bin", "GIT_AUTHOR_NAME=Example", "GIT_NO_LAZY_FETCH=1", "GIT_OPTIONAL_LOCKS=0"} {
+		if !slices.Contains(env, want) {
+			t.Fatalf("missing %q", want)
+		}
+	}
 }
 
 func TestStatusPropagatesGitStatusFailure(t *testing.T) {
@@ -73,19 +128,135 @@ func TestStatusDistinguishesProbeFailureFromNonRepository(t *testing.T) {
 			t.Fatalf("Status = (%+v, %v), want unavailable non-repository", status, err)
 		}
 	})
+
+	t.Run("git unavailable", func(t *testing.T) {
+		svc := testGitService(t)
+		svc.command = func(ctx context.Context, _ string, _ ...string) *exec.Cmd {
+			return exec.CommandContext(ctx, "novera-test-missing-git-tool")
+		}
+		status, err := svc.Status()
+		if err != nil || status.Available || !strings.Contains(status.Message, "Install Git") {
+			t.Fatalf("Status = (%+v, %v), want missing Git help", status, err)
+		}
+	})
 }
 
 func TestMutationPinsOneWorkspaceRoot(t *testing.T) {
-	t.Setenv("NOVERA_GIT_HELPER", "1")
-	roots := &singleUseRoot{t: t, root: t.TempDir()}
-	svc := &Service{roots: roots, command: helperGitCommand}
-
-	status, err := svc.StageAll()
-	if err != nil {
-		t.Fatalf("StageAll: %v", err)
+	svc := testGitService(t)
+	svc.command = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		// Switch between command construction and process creation, including
+		// a fresh trust grant for the same path.
+		if _, err := svc.ws.Open(svc.ws.Root()); err != nil {
+			t.Fatal(err)
+		}
+		trustGitWorkspace(t, svc.ws)
+		return helperGitCommand(ctx, name, args...)
 	}
-	if !status.Available || roots.calls != 1 {
-		t.Fatalf("status available=%v root calls=%d, want true and 1", status.Available, roots.calls)
+	if _, err := svc.StageAll(); !errors.Is(err, workspace.ErrWorkspaceChanged) {
+		t.Fatalf("StageAll after reopen: %v", err)
+	}
+}
+
+func TestSourceControlRequiresRepositoryRoot(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("Git is unavailable")
+	}
+	root := t.TempDir()
+	if output, err := exec.Command(git, "-C", root, "init").CombinedOutput(); err != nil {
+		t.Fatalf("initialize test repository: %v: %s", err, output)
+	}
+	subfolder := filepath.Join(root, "subfolder")
+	if err := os.Mkdir(subfolder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ws := workspace.New()
+	if _, err := ws.Open(subfolder); err != nil {
+		t.Fatal(err)
+	}
+	trustGitWorkspace(t, ws)
+	svc := New(ws)
+	svc.command = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		if firstSubcommand(args) != "rev-parse" {
+			t.Fatalf("repository command escaped the subfolder guard: %v", args)
+		}
+		return exec.CommandContext(ctx, name, args...)
+	}
+	if status, err := svc.Status(); err != nil || status.Available || !strings.Contains(status.Message, "repository root") {
+		t.Fatalf("Status in subfolder = %+v, %v", status, err)
+	}
+	if _, err := svc.StageAll(); !errors.Is(err, errRepositorySubfolder) {
+		t.Fatalf("StageAll in subfolder: %v", err)
+	}
+	if _, err := svc.Stage("file.txt"); !errors.Is(err, errRepositorySubfolder) {
+		t.Fatalf("Stage in subfolder: %v", err)
+	}
+	if _, err := svc.Commit("example", "", "reviewed"); !errors.Is(err, errRepositorySubfolder) {
+		t.Fatalf("Commit in subfolder: %v", err)
+	}
+}
+
+func TestGitRefusesUntrustedReadsAndWrites(t *testing.T) {
+	ws := workspace.New()
+	if _, err := ws.Open(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(ws)
+	svc.command = func(context.Context, string, ...string) *exec.Cmd {
+		t.Fatal("constructed a Git command in a restricted workspace")
+		return nil
+	}
+	status, err := svc.Status()
+	if err != nil || status.Available || status.Message != workspace.ErrUntrusted.Error() {
+		t.Fatalf("background status = %+v, %v", status, err)
+	}
+	if _, err := svc.UnifiedDiff(""); !errors.Is(err, workspace.ErrUntrusted) {
+		t.Fatalf("diff = %v", err)
+	}
+	if _, err := svc.Stage("example"); !errors.Is(err, workspace.ErrUntrusted) {
+		t.Fatalf("stage = %v", err)
+	}
+	if _, err := svc.Commit("subject", "", "reviewed"); !errors.Is(err, workspace.ErrUntrusted) {
+		t.Fatalf("commit = %v", err)
+	}
+	if _, err := svc.git(statusTimeout, "status"); !errors.Is(err, workspace.ErrUntrusted) {
+		t.Fatalf("internal command = %v", err)
+	}
+}
+
+func TestAgentFileDiffIsLiteralAndSingleFile(t *testing.T) {
+	svc := testGitService(t)
+	if err := os.Mkdir(filepath.Join(svc.ws.Root(), "folder"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	svc.command = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		if !slices.Contains(args, "--literal-pathspecs") {
+			t.Fatalf("missing literal pathspec: %v", args)
+		}
+		if firstSubcommand(args) == "diff" {
+			if !slices.Contains(args, "--no-renames") || args[len(args)-2] != "--" {
+				t.Fatalf("unsafe diff arguments: %v", args)
+			}
+			if path := args[len(args)-1]; path != "file.txt" && path != " [abc].txt" {
+				t.Fatalf("unexpected or altered path: %q", path)
+			}
+		}
+		return helperGitCommand(ctx, name, args...)
+	}
+	for _, rel := range []string{"", ".", "../outside", "folder", ":(glob)**"} {
+		if _, err := FileDiff(svc, rel); err == nil {
+			t.Fatalf("accepted %q", rel)
+		}
+	}
+	if got, err := FileDiff(svc, "file.txt"); err != nil || got == "" {
+		t.Fatalf("single file diff = %q, %v", got, err)
+	}
+	if got, err := FileDiff(svc, " [abc].txt"); err == nil || got != "" {
+		t.Fatalf("returned an unrelated file = %q, %v", got, err)
+	}
+	t.Setenv("NOVERA_GIT_DIFF_MODE", "extra-file")
+	if got, err := FileDiff(svc, "file.txt"); err == nil || got != "" {
+		t.Fatalf("returned a second file = %q, %v", got, err)
 	}
 }
 
@@ -103,12 +274,12 @@ func TestParseStatusCapsChangeAmplification(t *testing.T) {
 	var raw strings.Builder
 	raw.Grow((maxStatusChanges + 1) * 5)
 	for i := 0; i <= maxStatusChanges; i++ {
-		raw.WriteString("?? x\x00")
+		raw.WriteString("? x\x00")
 	}
 
-	changes, _, err := parseStatusZ(raw.String())
-	if !errors.Is(err, errGitOutputTooLarge) || changes != nil {
-		t.Fatalf("parseStatusZ = (%d changes, %v), want nil and errGitOutputTooLarge", len(changes), err)
+	snapshot, err := parseStatusZ(raw.String())
+	if !errors.Is(err, errGitOutputTooLarge) || snapshot.changes != nil {
+		t.Fatalf("parseStatusZ = (%d changes, %v), want nil and errGitOutputTooLarge", len(snapshot.changes), err)
 	}
 }
 
@@ -144,29 +315,16 @@ func TestUnifiedDiffSupportsUnbornRepository(t *testing.T) {
 	}
 }
 
-func TestCommitPropagatesStatFailure(t *testing.T) {
+func TestCommitPropagatesStatusFailure(t *testing.T) {
 	svc := testGitService(t)
-	t.Setenv("NOVERA_GIT_STAT_MODE", "fail")
+	t.Setenv("NOVERA_GIT_STATUS_MODE", "fail")
 
-	result, err := svc.Commit("subject", "")
-	if err == nil || !strings.Contains(err.Error(), "inspect staged changes") {
-		t.Fatalf("Commit error = %v, want staged-stat failure", err)
+	result, err := svc.Commit("subject", "", "reviewed")
+	if err == nil || !strings.Contains(err.Error(), "read git status") {
+		t.Fatalf("Commit error = %v, want staged status failure", err)
 	}
 	if result.Message == "No staged changes to commit." {
 		t.Fatal("a failed stat command masqueraded as an empty index")
-	}
-}
-
-func TestCommitPreservesConfirmedSuccessWhenRefreshFails(t *testing.T) {
-	svc := testGitService(t)
-	t.Setenv("NOVERA_GIT_HEAD_MODE", "fail")
-
-	result, err := svc.Commit("subject", "")
-	if err != nil {
-		t.Fatalf("Commit returned an ambiguous error after success: %v", err)
-	}
-	if !result.Committed || result.RefreshError == "" || !strings.Contains(result.Message, "succeeded") {
-		t.Fatalf("Commit result = %+v, want confirmed success with refresh diagnostic", result)
 	}
 }
 
@@ -275,7 +433,7 @@ func TestGitHelperProcess(t *testing.T) {
 			writeRepeated(os.Stdout, maxGitOutput+4096)
 			os.Exit(0)
 		default:
-			fmt.Fprint(os.Stdout, "## main\x00")
+			fmt.Fprint(os.Stdout, "# branch.oid (initial)\x00# branch.head main\x00")
 		}
 	case containsArg(args, "diff"):
 		if containsArg(args, "--stat") {
@@ -298,7 +456,10 @@ func TestGitHelperProcess(t *testing.T) {
 			fmt.Fprintln(os.Stdout, "unborn cached diff")
 			os.Exit(0)
 		}
-		fmt.Fprint(os.Stdout, "diff --git a/file b/file\n")
+		fmt.Fprint(os.Stdout, "diff --git a/file.txt b/file.txt\n")
+		if os.Getenv("NOVERA_GIT_DIFF_MODE") == "extra-file" {
+			fmt.Fprint(os.Stdout, "diff --git a/other b/other\n")
+		}
 	case containsArg(args, "branch"):
 		fmt.Fprintln(os.Stdout, "main")
 	case containsArg(args, "rev-parse"):
@@ -332,9 +493,7 @@ func TestGitHelperProcess(t *testing.T) {
 		default:
 			fmt.Fprint(os.Stdout, "content")
 		}
-	case containsArg(args, "commit"):
-		fmt.Fprintln(os.Stdout, "committed")
-	case containsArg(args, "add"), containsArg(args, "restore"):
+	case containsArg(args, "add"), containsArg(args, "restore"), containsArg(args, "ls-files"):
 		os.Exit(0)
 	default:
 		fmt.Fprintf(os.Stderr, "unexpected helper args: %q", args)

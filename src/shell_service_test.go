@@ -2,10 +2,11 @@ package main
 
 import (
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -26,30 +27,25 @@ func deterministicNativeCloseGate(now *time.Time, nonces ...string) nativeCloseG
 	}
 }
 
-func TestWriteTextAtomicReplacesCompleteDestination(t *testing.T) {
+func TestWriteTextAtomicNeverReplacesDestination(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "export.txt")
-	if err := os.WriteFile(path, []byte("previous"), 0o751); err != nil {
+	if err := writeTextAtomic(path, []byte("first export")); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeTextAtomic(path, []byte("complete replacement")); err != nil {
+	if err := writeTextAtomic(path, []byte("excerpt")); err == nil {
+		t.Fatal("overwrote existing export")
+	}
+	other := filepath.Join(dir, "other.txt")
+	if err := os.WriteFile(other, []byte("staged"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if err := publishNewExport(other, path); err == nil {
+		t.Fatal("replacement raced with publication")
 	}
 	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "complete replacement" {
-		t.Fatalf("destination = %q", got)
-	}
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if gotPerm := info.Mode().Perm(); gotPerm != 0o751 {
-			t.Fatalf("destination mode = %o, want 751", gotPerm)
-		}
+	if err != nil || string(got) != "first export" {
+		t.Fatalf("original export changed %q %v", got, err)
 	}
 	leftovers, err := filepath.Glob(filepath.Join(dir, ".novera-export-*.tmp"))
 	if err != nil {
@@ -188,6 +184,56 @@ func TestNativeCloseGateNonceFailureCancels(t *testing.T) {
 	}
 }
 
+func TestUnresponsiveRendererRequiresExplicitNativeDecision(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		prompts := make(chan string, 2)
+		g := nativeCloseGate{showRecovery: func(nonce string) { prompts <- nonce }}
+		for _, quit := range []bool{false, true} {
+			authorized, request := g.requestClose()
+			if authorized || request == nil {
+				t.Fatal("expected a new close request")
+			}
+			if g.finishRecovery(request.Nonce, true) {
+				t.Fatal("authorized without a prompt")
+			}
+			select {
+			case nonce := <-prompts:
+				if nonce != request.Nonce {
+					t.Fatalf("prompt for %q, want %q", nonce, request.Nonce)
+				}
+			case <-time.After(nativeCloseRequestTimeout + time.Second):
+				t.Fatal("no native recovery prompt")
+			}
+			if ok, other := g.requestClose(); ok || other != nil {
+				t.Fatal("repeated close bypassed or duplicated the prompt")
+			}
+			if g.resolve(request.Nonce, false) != nativeCloseStale || g.finishRecovery("unrelated", true) {
+				t.Fatal("late or unrelated decision authorized quit")
+			}
+			if g.finishRecovery(request.Nonce, quit) != quit || g.finishRecovery(request.Nonce, true) {
+				t.Fatal("native decision was lost or reusable")
+			}
+		}
+		for range nativeCloseReplayPasses {
+			if ok, request := g.requestClose(); !ok || request != nil {
+				t.Fatal("explicit exit did not permit the native quit replay")
+			}
+		}
+	})
+}
+
+func TestAnsweredCloseDoesNotShowRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := nativeCloseGate{showRecovery: func(string) { t.Error("prompt after renderer reply") }}
+		_, request := g.requestClose()
+		if g.resolve(request.Nonce, true) != nativeCloseBlocked {
+			t.Fatal("dirty answer did not keep the window open")
+		}
+		<-time.After(nativeCloseRequestTimeout + time.Second)
+		synctest.Wait()
+	})
+}
+
 func TestParseNativeCloseDecisionIsStrict(t *testing.T) {
 	nonce, dirty, ok := parseNativeCloseDecision(map[string]any{
 		"nonce":               "nonce-1",
@@ -209,5 +255,15 @@ func TestParseNativeCloseDecisionIsStrict(t *testing.T) {
 		if _, _, ok := parseNativeCloseDecision(value); ok {
 			t.Errorf("accepted invalid decision %#v", value)
 		}
+	}
+}
+
+func TestSafeMailtoUsesEscapedSpacesAndDropsAttachments(t *testing.T) {
+	link, err := url.Parse("mailto:support@example.test?subject=A%20%2B%20B&attach=private")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := safeMailto(link); got != "mailto:support@example.test?subject=A%20%2B%20B" {
+		t.Fatalf("unexpected mail link %q", got)
 	}
 }

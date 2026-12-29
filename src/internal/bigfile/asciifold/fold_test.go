@@ -80,6 +80,46 @@ func TestLastIndexFoldedEmptyAndOversizedNeedles(t *testing.T) {
 	}
 }
 
+func FuzzFoldedIndexes(f *testing.F) {
+	f.Add(append(bytes.Repeat([]byte("."), 511), "iNsErT"...), []byte("insert"))
+	f.Add(append(bytes.Repeat([]byte("-"), 1024), "Ab-C"...), []byte("AB-c"))
+	f.Add(append(bytes.Repeat([]byte("a-"), 1024), "A-B"...), []byte("a-b"))
+	f.Add([]byte("ABC abc AbC \xe2\x84\xaa"), []byte("abc"))
+	f.Add(bytes.Repeat([]byte("A"), 4096), append(bytes.Repeat([]byte("a"), 255), 'b'))
+	f.Add([]byte("abABabaBAba"), []byte("aba"))
+	f.Add([]byte{}, []byte{})
+	f.Fuzz(func(t *testing.T, haystack, needle []byte) {
+		foldedHaystack := Fold(haystack)
+		foldedNeedle := Fold(needle)
+		if got, want := IndexFolded(haystack, foldedNeedle), bytes.Index(foldedHaystack, foldedNeedle); got != want {
+			t.Fatalf("IndexFolded=%d, want %d", got, want)
+		}
+		if got, want := LastIndexFolded(haystack, foldedNeedle), bytes.LastIndex(foldedHaystack, foldedNeedle); got != want {
+			t.Fatalf("LastIndexFolded=%d, want %d", got, want)
+		}
+	})
+}
+
+func TestFoldedIndexesRepeatedPrefixes(t *testing.T) {
+	for _, size := range []int{8, 64, 256, 1024} {
+		needle := append(bytes.Repeat([]byte("a"), size), 'b')
+		for _, haystack := range [][]byte{
+			bytes.Repeat([]byte("A"), 4096),
+			append(bytes.Repeat([]byte("A"), 4096), 'B'),
+			append(append(bytes.Repeat([]byte("A"), size), 'B'), bytes.Repeat([]byte("A"), 4096)...),
+			bytes.Repeat(append(bytes.Repeat([]byte("A"), size+1), 'B'), 8),
+		} {
+			folded := Fold(haystack)
+			if got, want := IndexFolded(haystack, needle), bytes.Index(folded, needle); got != want {
+				t.Fatalf("size=%d forward=%d, want %d", size, got, want)
+			}
+			if got, want := LastIndexFolded(haystack, needle), bytes.LastIndex(folded, needle); got != want {
+				t.Fatalf("size=%d backward=%d, want %d", size, got, want)
+			}
+		}
+	}
+}
+
 func TestFoldedSearchMatchesByteReference(t *testing.T) {
 	random := rand.New(rand.NewPCG(17, 29))
 	for trial := 0; trial < 500; trial++ {
@@ -100,6 +140,18 @@ func TestFoldedSearchMatchesByteReference(t *testing.T) {
 		}
 		if got, want := LastIndexFolded(body, needle), bytes.LastIndex(folded, needle); got != want {
 			t.Fatalf("trial %d: backward=%d, want %d", trial, got, want)
+		}
+	}
+}
+
+func TestIndexFoldedSkipsOnlyImpossibleStarts(t *testing.T) {
+	for _, needle := range []string{"iNsErT", "Ab-C", "a-b", "X\xff"} {
+		for _, prefix := range []string{".", "-", "a-"} {
+			body := append(bytes.Repeat([]byte(prefix), 511), needle...)
+			folded := Fold([]byte(needle))
+			if got, want := IndexFolded(body, folded), bytes.Index(Fold(body), folded); got != want {
+				t.Fatalf("%q after %q: got %d, want %d", needle, prefix, got, want)
+			}
 		}
 	}
 }

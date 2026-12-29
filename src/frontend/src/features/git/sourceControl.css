@@ -1,0 +1,30 @@
+.sc { display: flex; flex-direction: column; }
+.sc__commit { padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+.sc__msg {
+  width: 100%; resize: vertical; min-height: 56px; padding: 8px;
+  background: var(--bg-input); border: 1px solid var(--border-strong); border-radius: var(--radius);
+  color: var(--text); font-family: var(--sans); font-size: var(--fs-sm);
+}
+.sc__msg:focus { border-color: var(--accent); }
+.sc__commit .btn { padding: 7px 12px; }
+.sc__commitbar { display: flex; align-items: center; gap: 8px; }
+.sc__commitbar .btn { flex: 1; }
+.sc__pages { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 4px 8px; flex-wrap: wrap; }
+.sc__pages span { color: var(--text-muted); font-size: var(--fs-xs); }
+.sc__dirrow { display: flex; align-items: center; gap: 6px; height: 22px; color: var(--text-muted); font-size: var(--fs-sm); white-space: nowrap; }
+.sc__commit .btn:disabled { opacity: 0.45; cursor: default; }
+.sc__section-title {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 12px 4px; font-size: var(--fs-xs); text-transform: uppercase;
+  letter-spacing: 0.07em; color: var(--text-muted); font-weight: 600;
+}
+.sc__count { background: var(--bg-active); color: var(--text-muted); border-radius: 10px; padding: 0 7px; font-size: 10px; }
+.sc__row { display: flex; align-items: center; gap: 4px; height: 24px; padding: 0 10px 0 12px; }
+.sc__row:hover { background: var(--bg-hover); }
+.sc__open { display: flex; align-items: center; gap: 8px; min-width: 0; height: 100%; flex: 1; text-align: left; }
+.sc__name { color: var(--text); font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sc__dir { color: var(--text-faint); font-size: var(--fs-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.sc__rowactions { display: flex; opacity: 0; }
+.sc__row:hover .sc__rowactions, .sc__row:focus-within .sc__rowactions { opacity: 1; }
+.sc__badge { width: 16px; text-align: center; font-weight: 700; font-size: var(--fs-sm); flex: none; }
+.sc__empty { color: var(--text-faint); font-size: var(--fs-sm); padding: 20px 16px; text-align: center; }

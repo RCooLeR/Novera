@@ -1,16 +1,23 @@
 // Public store types and the State union of all slices.
 import type { SchemaResult, DumpSummary } from "../api/services";
+import type { TaskSlice } from "./slices/taskSlice";
+import type { TreeSlice } from "./slices/treeSlice";
 import type { WorkspaceSlice } from "./slices/workspaceSlice";
 import type { EditorSlice } from "./slices/editorSlice";
+import type { DraftRecoverySlice } from "./slices/draftRecoverySlice";
 import type { SaveSlice } from "./slices/saveSlice";
 import type { ToolsSlice } from "./slices/toolsSlice";
 import type { GitSlice } from "./slices/gitSlice";
 import type { AssistantSlice } from "./slices/assistantSlice";
+import type { AgentSlice } from "./slices/agentSlice";
+import type { StreamSlice } from "./slices/streamSlice";
 import type { SettingsSlice } from "./slices/settingsSlice";
 import type { DbSlice } from "./slices/dbSlice";
 import type { FileOpsSlice } from "./slices/fileOpsSlice";
 import type { SearchSlice } from "./slices/searchSlice";
+import type { ArtifactSlice } from "./slices/artifactSlice";
 import type { UiSlice } from "./slices/uiSlice";
+import type { LayoutSlice } from "./slices/layoutSlice";
 
 // Result of a Tools-menu utility, shown in the ToolsModal.
 export type ToolResult =
@@ -19,7 +26,7 @@ export type ToolResult =
   | { kind: "sql"; title: string; rel: string; table: string; out: string; sql: string }
   | { kind: "error"; title: string; message: string };
 
-export type ViewId = "explorer" | "search" | "git" | "db" | "artifacts" | "settings";
+export type ViewId = "tasks" | "explorer" | "search" | "git" | "db" | "artifacts";
 export type StatusKind = "info" | "error" | "success";
 export type TabKind = "file" | "diff" | "db" | "table";
 
@@ -30,7 +37,10 @@ export type TabSaveResult =
   | { ok: true; outcome: "saved" | "unchanged"; submittedContent: string }
   | { ok: false; outcome: "failed" | "superseded" | "unavailable"; submittedContent?: string; message?: string };
 
+export type ToolOutcome = "success" | "error" | "denied" | "timed_out" | "canceled" | "stale" | "skipped";
+
 export interface ChatMsg {
+  agent?: boolean;
   id: string;
   role: "user" | "assistant" | "tool";
   content: string;
@@ -40,6 +50,7 @@ export interface ChatMsg {
   tool?: string;
   args?: string;
   result?: string;
+  outcome?: ToolOutcome;
   callId?: string;
   runId?: string;
   approval?: "pending" | "approved" | "denied";
@@ -58,6 +69,7 @@ export interface PlanStep {
 }
 
 export interface AgentEvent {
+  taskId?: string;
   runId: string;
   seq?: number;
   type: string;
@@ -71,6 +83,7 @@ export interface AgentEvent {
   intentDigest?: string;
   expiresAt?: string;
   result?: string;
+  outcome?: ToolOutcome;
   plan?: PlanStep[];
 }
 
@@ -106,8 +119,10 @@ export interface PendingFileOp {
   title: string;
 }
 export interface PendingDelete {
+  review: string;
   rel: string;
   name: string;
+  isDir: boolean;
 }
 
 export interface Tab {
@@ -122,13 +137,14 @@ export interface Tab {
   revision: string;
   binary: boolean;
   tooLarge: boolean;
-	largeFileSessionId?: string;
-	largeFileDirty?: boolean;
+  largeFileSessionId?: string;
+  largeFileDirty?: boolean;
   encoding?: string; // detected on-disk encoding (utf-8, utf-16le, latin-1, …); save round-trips it
   staleOnDisk?: boolean; // changed on disk by another program
   staleRevision?: string; // exact external revision observed for explicit conflict overwrite
   sourceVersion?: number; // invalidates non-text views after a watcher event
   saveRequestToken?: number; // globally unique identity of the latest save started for this tab instance
+  recovery?: { originalPath: string; revision: string }; // detached text uses Save As and never writes the original
   // diff tabs
   diffOld?: string;
   diffNew?: string;
@@ -144,13 +160,20 @@ export interface Status {
 
 // The store state is the union of its slices (state/slices/*).
 export type State = WorkspaceSlice &
+  TreeSlice &
   EditorSlice &
+  DraftRecoverySlice &
   SaveSlice &
   ToolsSlice &
   GitSlice &
   AssistantSlice &
+  AgentSlice &
+  StreamSlice &
+  TaskSlice &
   SettingsSlice &
   DbSlice &
   FileOpsSlice &
   SearchSlice &
+  LayoutSlice &
+  ArtifactSlice &
   UiSlice;

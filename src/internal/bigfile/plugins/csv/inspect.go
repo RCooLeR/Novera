@@ -101,6 +101,20 @@ func InspectReaderContext(ctx context.Context, r io.Reader, opts InspectOptions)
 				if errors.Is(err, ErrCSVRecordTooLarge) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return report, err
 				}
+				if !errors.Is(err, ErrCSVTooManyFields) {
+					// A complete malformed record is still useful evidence for ranking the
+					// delimiter. Only inspection can use the valid rows before the error.
+					candidate, parseErr := inspectDelimiter(ctx, data, delimiter, opts.MaxRows, opts.MaxRecordBytes)
+					if parseErr == nil {
+						candidate.ParseError = err.Error()
+						candidates = append(candidates, candidate)
+						continue
+					}
+					if !errors.Is(parseErr, ErrCSVTooManyFields) {
+						return report, parseErr
+					}
+					err = parseErr
+				}
 				if errors.Is(err, ErrCSVTooManyFields) && fieldLimitErr == nil {
 					fieldLimitErr = err
 				}
@@ -146,6 +160,11 @@ func InspectReaderContext(ctx context.Context, r io.Reader, opts InspectOptions)
 	report.Columns = best.Columns
 	report.RecordsScanned = best.RecordsParsed
 	headerData := data
+	if best.ParseError != "" {
+		report.Confidence = "low"
+		report.Warnings = append(report.Warnings, "Verify the delimiter and quoting: "+best.ParseError)
+		return report, nil
+	}
 	if sourceTruncated {
 		headerData, _, err = CompleteRecordPrefix(ctx, data, best.Delimiter, opts.MaxRecordBytes, true)
 		if err != nil {
@@ -190,7 +209,7 @@ func normalizeInspectOptions(opts InspectOptions) (InspectOptions, error) {
 func inspectDelimiter(ctx context.Context, data []byte, delimiter rune, maxRows int, maxRecordBytes int64) (DelimiterCandidate, error) {
 	reader, err := newBoundedCSVReader(ctx, bytes.NewReader(data), csvReaderConfig{
 		Delimiter: delimiter, MaxRecordBytes: maxRecordBytes,
-		FieldsPerRecord: -1, LazyQuotes: false, TrimLeadingSpace: true,
+		FieldsPerRecord: -1, LazyQuotes: false,
 	})
 	if err != nil {
 		return DelimiterCandidate{}, err
@@ -230,7 +249,7 @@ func inspectDelimiter(ctx context.Context, data []byte, delimiter rune, maxRows 
 	candidate.Columns = modalColumns
 	candidate.ConsistentRows = consistentRows
 	candidate.AverageColumns = float64(totalColumns) / float64(candidate.RowsWithFields)
-	consistency := float64(consistentRows) / float64(candidate.RowsWithFields)
+	consistency := float64(consistentRows) / float64(candidate.RecordsParsed)
 	fieldStrength := math.Min(candidate.AverageColumns, 64) / 64
 	rowStrength := math.Min(float64(candidate.RowsWithFields), 25) / 25
 	candidate.Score = consistency*70 + fieldStrength*20 + rowStrength*10
@@ -253,7 +272,7 @@ func modalFieldCount(lengths map[int]int) (int, int) {
 }
 
 func delimiterConfidence(best DelimiterCandidate, candidates []DelimiterCandidate) string {
-	if best.ConsistentRows == best.RowsWithFields && best.RowsWithFields >= 3 {
+	if best.ConsistentRows == best.RecordsParsed && best.RowsWithFields >= 3 {
 		if len(candidates) < 2 || best.Score-candidates[1].Score >= 15 {
 			return "high"
 		}
@@ -267,13 +286,13 @@ func delimiterConfidence(best DelimiterCandidate, candidates []DelimiterCandidat
 func likelyHeader(ctx context.Context, data []byte, delimiter rune, maxRows int, maxRecordBytes int64) (bool, error) {
 	reader, err := newBoundedCSVReader(ctx, bytes.NewReader(data), csvReaderConfig{
 		Delimiter: delimiter, MaxRecordBytes: maxRecordBytes,
-		FieldsPerRecord: -1, LazyQuotes: false, TrimLeadingSpace: true,
+		FieldsPerRecord: -1, LazyQuotes: false,
 	})
 	if err != nil {
 		return false, err
 	}
 
-	first, err := readNonEmptyRecord(reader, maxRows)
+	first, err := reader.Read()
 	if err != nil {
 		if isCSVHardLimitError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return false, err
@@ -283,43 +302,53 @@ func likelyHeader(ctx context.Context, data []byte, delimiter rune, maxRows int,
 	if len(first) == 0 {
 		return false, nil
 	}
-	second, err := readNonEmptyRecord(reader, maxRows)
-	if err != nil {
-		if isCSVHardLimitError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return false, err
-		}
-		return false, nil
-	}
-	if len(second) == 0 || len(first) != len(second) {
-		return false, nil
-	}
-
-	textyFirst := 0
-	dataLikeSecond := 0
-	for i := range first {
-		if looksTextualHeader(first[i]) {
-			textyFirst++
-		}
-		if looksDataValue(second[i]) {
-			dataLikeSecond++
+	// A false positive can exempt the first data record from redaction.
+	// Require textual labels and a consistent type change in at least one
+	// column across multiple following rows. Ambiguous samples default off.
+	for _, label := range first {
+		if !looksTextualHeader(label) || looksDataValue(label) {
+			return false, nil
 		}
 	}
-	return textyFirst > 0 && dataLikeSecond >= len(second)/2, nil
-}
-
-func readNonEmptyRecord(reader interface{ Read() ([]string, error) }, maxRows int) ([]string, error) {
-	for i := 0; i < maxRows; i++ {
+	types := make([]string, len(first))
+	rows := 0
+	for rows < min(maxRows-1, 5) {
 		record, err := reader.Read()
-		if err != nil {
-			return nil, err
+		if errors.Is(err, io.EOF) {
+			break
 		}
-		for _, field := range record {
-			if strings.TrimSpace(field) != "" {
-				return record, nil
+		if err != nil {
+			if isCSVHardLimitError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return false, err
+			}
+			return false, nil
+		}
+		if len(record) != len(first) {
+			return false, nil
+		}
+		for i, field := range record {
+			value := strings.TrimSpace(field)
+			kind := ""
+			switch {
+			case looksNumber(value):
+				kind = "number"
+			case strings.EqualFold(value, "true"), strings.EqualFold(value, "false"):
+				kind = "boolean"
+			}
+			if rows == 0 {
+				types[i] = kind
+			} else if types[i] != kind {
+				types[i] = ""
 			}
 		}
+		rows++
 	}
-	return nil, io.EOF
+	for _, kind := range types {
+		if rows >= 2 && kind != "" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func looksTextualHeader(value string) bool {

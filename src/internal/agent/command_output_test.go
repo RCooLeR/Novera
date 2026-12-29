@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"novera/internal/settings"
-	"novera/internal/workspace"
 )
 
 func TestBoundedCommandOutputCapsDuringConcurrentAcquisition(t *testing.T) {
@@ -35,12 +34,8 @@ func TestBoundedCommandOutputCapsDuringConcurrentAcquisition(t *testing.T) {
 
 func commandTestService(t *testing.T) *Service {
 	t.Helper()
-	ws := workspace.New()
-	if _, err := ws.Open(t.TempDir()); err != nil {
-		t.Fatalf("open workspace: %v", err)
-	}
 	return &Service{
-		ws: ws,
+		ws: trustedTestWorkspace(t),
 		settings: staticAgentSettings{value: settings.Settings{Agent: settings.Agent{
 			MaxToolOutputChars: 1_000,
 		}}},
@@ -75,5 +70,33 @@ func TestRunCommandTimeoutTerminatesOwnedProcessTree(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > 5*time.Second {
 		t.Fatalf("process tree did not terminate promptly: %s", elapsed)
+	}
+}
+
+func TestCommandOutputRetainsLastFailureAcrossWrites(t *testing.T) {
+	output := newBoundedCommandOutput(16)
+	for _, chunk := range []string{"first123", "discarded", "final", "123"} {
+		if _, err := output.Write([]byte(chunk)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := output.String()
+	if !strings.HasPrefix(got, "first123") || !strings.HasSuffix(got, "final123") || !strings.Contains(got, "9 bytes omitted") {
+		t.Fatal(got)
+	}
+}
+
+func TestCommandOutputClipsUTF8Safely(t *testing.T) {
+	out := newBoundedCommandOutput(8)
+	_, _ = out.Write([]byte("abc…omitted…xyz"))
+	if got := out.String(); !strings.HasPrefix(got, "abc\n") || !strings.HasSuffix(got, "\nxyz") || !strings.Contains(got, "13 bytes omitted") {
+		t.Fatalf("unexpected truncation %q", got)
+	}
+}
+
+func TestValidateToolInputArrayElements(t *testing.T) {
+	props := strSchema(map[string]any{"columns": map[string]any{"type": "array", "items": prop("name")}}, "columns")
+	if err := validateToolInputs("csv_select_columns", props, parseArgs(`{"columns":["a",42]}`)); err == nil {
+		t.Fatal("partly invalid column list accepted")
 	}
 }

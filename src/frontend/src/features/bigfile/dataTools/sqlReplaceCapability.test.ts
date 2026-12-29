@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { sqlReplaceUnavailableReason } from "./sqlReplaceCapability";
+import { sqlReplacementIssue, sqlReplaceUnavailableReason } from "./sqlReplaceCapability";
 
 describe("sqlReplaceUnavailableReason", () => {
+  it("allows deletion but blocks ambiguous replacement escapes and whitespace-only searches", () => {
+    expect(sqlReplacementIssue("old", "")).toBe("");
+    expect(sqlReplacementIssue("  ", "")).toMatch(/non-space/);
+    expect(sqlReplacementIssue("old", "new\\path")).toMatch(/backslashes/);
+  });
   it("allows non-binary UTF-8 SQL", () => {
     expect(sqlReplaceUnavailableReason({ binary: false, encoding: "UTF-8", detected: "SQL" })).toBe("");
   });

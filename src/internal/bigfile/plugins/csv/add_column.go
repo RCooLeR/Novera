@@ -3,7 +3,6 @@ package csv
 import (
 	"bufio"
 	"context"
-	stdcsv "encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -21,12 +20,13 @@ const MaxAddColumnPosition = MaxCSVFieldsPerRecord - 1
 // shorter than Position are padded with FillValue. Records wider than Position
 // retain every original field, shifted one place to the right.
 type AddColumnOptions struct {
-	Delimiter      rune
-	Position       int
-	Value          string
-	FillValue      string
-	MaxRecordBytes int64
-	Progress       func(AddColumnProgress)
+	CheckAppendWidth bool // an insertion after the first record's last column must stay an append
+	Delimiter        rune
+	Position         int
+	Value            string
+	FillValue        string
+	MaxRecordBytes   int64
+	Progress         func(AddColumnProgress)
 }
 
 type AddColumnProgress struct {
@@ -89,15 +89,15 @@ func AddColumn(ctx context.Context, r io.Reader, w io.Writer, opts AddColumnOpti
 	}
 	reader, err := newBoundedCSVReader(ctx, br, csvReaderConfig{
 		Delimiter: opts.Delimiter, MaxRecordBytes: opts.MaxRecordBytes,
-		FieldsPerRecord: -1, LazyQuotes: false,
+		FieldsPerRecord: -1, LazyQuotes: false, StrictLines: true,
 	})
 	if err != nil {
 		return AddColumnSummary{}, err
 	}
-	writer := stdcsv.NewWriter(w)
-	writer.Comma = opts.Delimiter
+	writer := NewRecordWriter(w, opts.Delimiter)
 
 	summary := AddColumnSummary{Position: opts.Position, Delimiter: opts.Delimiter}
+	appendOnly := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return summary, err
@@ -110,6 +110,12 @@ func AddColumn(ctx context.Context, r io.Reader, w io.Writer, opts AddColumnOpti
 			return summary, fmt.Errorf("record %d: %w", summary.RecordsRead+1, err)
 		}
 		summary.RecordsRead++
+		if summary.RecordsRead == 1 {
+			appendOnly = opts.CheckAppendWidth && opts.Position == len(record)
+		}
+		if appendOnly && len(record) != opts.Position {
+			return summary, fmt.Errorf("record %d has %d fields, expected %d before appending a column", summary.RecordsRead, len(record), opts.Position)
+		}
 		outputFields := len(record) + 1
 		if opts.Position >= len(record) {
 			outputFields = opts.Position + 1

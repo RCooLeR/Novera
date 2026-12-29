@@ -36,8 +36,13 @@ var blockedAddressPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("203.0.113.0/24"),
 	netip.MustParsePrefix("224.0.0.0/4"),
 	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("::/128"),
-	netip.MustParsePrefix("::1/128"),
+	// Transition addresses can carry another destination past the ordinary
+	// unicast checks. Mapped IPv4 addresses are already checked after Unmap.
+	netip.MustParsePrefix("::/96"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2002::/16"),
 	netip.MustParsePrefix("100::/64"),
 	netip.MustParsePrefix("2001:2::/48"),
 	netip.MustParsePrefix("2001:10::/28"),
@@ -86,6 +91,8 @@ func PolicyDialContext(resolver IPResolver, dial DialContextFunc) DialContextFun
 			return nil, errors.New("refusing to resolve a cloud-metadata hostname")
 		}
 
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
 		var ips []netip.Addr
 		if literal, parseErr := netip.ParseAddr(host); parseErr == nil {
 			ips = []netip.Addr{literal}
@@ -119,8 +126,17 @@ func PolicyDialContext(resolver IPResolver, dial DialContextFunc) DialContextFun
 		}
 
 		var dialErrors []error
-		for _, addr := range vetted {
-			conn, err := dial(ctx, network, net.JoinHostPort(addr.String(), port))
+		deadline, _ := ctx.Deadline()
+		for i, addr := range vetted {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			// Share the remaining budget. An unreachable first route should
+			// still leave time to try the other vetted addresses.
+			budget := time.Until(deadline) / time.Duration(len(vetted)-i)
+			attempt, stop := context.WithTimeout(ctx, budget)
+			conn, err := dial(attempt, network, net.JoinHostPort(addr.String(), port))
+			stop()
 			if err == nil {
 				return conn, nil
 			}

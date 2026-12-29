@@ -1,6 +1,10 @@
 # Novera project analysis and dependency migration
 
-Reviewed and implemented on **2026-09-20**. This report describes the current
+> Historical snapshot from 2026-09-20. The Excelize scan result below predates
+> the upgrade to 2.11.1. Consult the [changelog](../CHANGELOG.md) and current
+> CI results for dependency changes and scan status.
+
+Reviewed and implemented on **2026-09-20**. This report describes that day's
 working tree, including the pre-existing migration of application sources into
 `src/`. That migration, earlier documentation edits, and deleted `col-review/`
 files were preserved. Baseline HEAD was

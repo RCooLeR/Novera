@@ -23,10 +23,12 @@ type verifiedDocumentReader struct {
 	readAt func([]byte, int64) (int, error)
 	sum256 func([]byte) [sha256.Size]byte
 
-	mu          sync.Mutex
-	buffer      []byte
-	cachedChunk int64
-	cacheValid  bool
+	mu            sync.Mutex
+	buffer        []byte
+	cachedChunk   int64
+	cacheValid    bool
+	previewBudget int64 // positive only for a bounded edit preview listing
+	previewBytes  int64
 }
 
 func newVerifiedDocumentReader(ctx context.Context, expected *documentSourceExpectation, doc *document.FileDocument) (*verifiedDocumentReader, error) {
@@ -114,6 +116,12 @@ func (r *verifiedDocumentReader) ReadAt(dst []byte, offset int64) (int, error) {
 		chunkLength := chunkEnd - chunkStart
 		buffer := r.buffer[:int(chunkLength)]
 		if !r.cacheValid || r.cachedChunk != chunkIndex {
+			if r.previewBudget > 0 {
+				if chunkLength > r.previewBudget-r.previewBytes {
+					return written, fmt.Errorf("%w: source preview verification limit reached", ErrEditRequestTooLarge)
+				}
+				r.previewBytes += chunkLength
+			}
 			r.cacheValid = false
 			readAt := r.readAt
 			if readAt == nil {

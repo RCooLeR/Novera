@@ -2,6 +2,7 @@ package manualedit
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -28,6 +29,7 @@ type sourceBinding struct {
 	path       string
 	generation uint64
 	source     BoundSource
+	recoveryID string
 }
 
 // NewSourceBoundSession creates a staging session tied to one immutable
@@ -46,7 +48,9 @@ func NewSourceBoundSession(size int64, path string, generation uint64, source Bo
 	if err != nil {
 		return nil, err
 	}
-	session.binding = &sourceBinding{path: path, generation: generation, source: source}
+	// A discard followed by preparation can reuse both the registry generation
+	// and the revision number. Page cursors must still distinguish the sessions.
+	session.binding = &sourceBinding{path: path, generation: generation, source: source, recoveryID: rand.Text()}
 	return session, nil
 }
 
@@ -83,7 +87,9 @@ func (s *Session) ValidateSourceContext(ctx context.Context, progress func(compl
 	return nil
 }
 
-func (s *Session) verifiedSourceReader(ctx context.Context) (document.ReaderAtSize, error) {
+// VerifiedSourceReader returns an authenticated reader for one operation.
+// Sharing it across adjacent previews avoids hashing a block for every edit.
+func (s *Session) VerifiedSourceReader(ctx context.Context) (document.ReaderAtSize, error) {
 	if s == nil || s.binding == nil || s.binding.source == nil {
 		return nil, ErrSessionSourceUnbound
 	}
@@ -112,7 +118,7 @@ func (s *Session) ReadRangeContext(ctx context.Context, start, end, maxBytes int
 	if err := validateBoundedSourceRange(start, end, s.Size(), maxBytes); err != nil {
 		return nil, err
 	}
-	reader, err := s.verifiedSourceReader(ctx)
+	reader, err := s.VerifiedSourceReader(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +141,7 @@ func (s *Session) ReadSourceRangeContext(ctx context.Context, start, end, maxByt
 	if err := validateBoundedSourceRange(start, end, s.originalSize, maxBytes); err != nil {
 		return nil, err
 	}
-	reader, err := s.verifiedSourceReader(ctx)
+	reader, err := s.VerifiedSourceReader(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +164,7 @@ func (s *Session) ReadSourceRangeContext(ctx context.Context, start, end, maxByt
 // ValidateSourceContext at their atomic publication boundary, because a fully
 // replaced source range is intentionally not read by the piece table.
 func (s *Session) WriteBoundTo(ctx context.Context, dst io.Writer, progress func(Progress)) (int64, error) {
-	reader, err := s.verifiedSourceReader(ctx)
+	reader, err := s.VerifiedSourceReader(ctx)
 	if err != nil {
 		return 0, err
 	}

@@ -2,6 +2,7 @@ package document
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"novera/internal/bigfile/cachepath"
@@ -18,13 +21,15 @@ import (
 	"novera/internal/persistfile"
 )
 
-const indexCacheVersion = 1
+const legacyIndexCacheVersion = 1
+const indexCacheVersion = 2
+const indexCacheSuffix = ".novera-index.json"
 const maxIndexCacheFileSize = 32 * 1024 * 1024
 const indexCacheFingerprintChunkSize = 1024 * 1024
 
 type indexCacheFile struct {
 	Version         int                `json:"version"`
-	Path            string             `json:"path"`
+	Path            string             `json:"path,omitempty"` // read-only v1 compatibility
 	Size            int64              `json:"size"`
 	ModTimeUnixNano int64              `json:"modTimeUnixNano"`
 	SampleHash      string             `json:"sampleHash"`
@@ -32,15 +37,51 @@ type indexCacheFile struct {
 }
 
 func indexCachePath(path string) string {
-	central, err := cachepath.SourcePath("indexes", path, ".novera-index.json")
+	central, err := cachepath.SourcePath("indexes", path, indexCacheSuffix)
 	if err == nil {
 		return central
 	}
-	return fallbackIndexCachePath(path)
+	// A missing user cache directory must never authorize creating or
+	// replacing a sidecar beside the user's source file.
+	return ""
 }
 
-func fallbackIndexCachePath(path string) string {
-	return path + ".novera-index.json"
+func (d *FileDocument) buildIndex(ctx context.Context) error {
+	epoch := indexCacheEpoch.Load()
+	f, err := d.openIndexSource(ctx)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	source := io.NewSectionReader(f, 0, d.size)
+	if d.meta.EncodingOverride != "" || !persistentIndexCacheEnabled() || indexCachePath(d.path) == "" {
+		if err := d.idx.BuildWithEncoding(ctx, source, d.meta.Encoding); err != nil {
+			return err
+		}
+		return d.ValidateUnchanged()
+	}
+	// Fingerprint the exact bytes fed to the scanner under its cancellation
+	// budget. Closing a document no longer waits on a second full-file pass.
+	hash := sha256.New()
+	if err := d.idx.BuildWithEncoding(ctx, io.TeeReader(source, hash), d.meta.Encoding); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := d.ValidateUnchanged(); err != nil {
+		return err
+	}
+	digest := hex.EncodeToString(hash.Sum(nil))
+	d.indexSampleHashMu.Lock()
+	d.indexSampleHash = digest
+	d.indexSampleHashMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// The in-memory index remains usable if the optional cache cannot be saved.
+	_ = publishIndexCache(indexCachePath(d.path), d.path, d.size, d.mtime, digest, d.idx.Snapshot(), true, epoch)
+	return ctx.Err()
 }
 
 // legacyIndexCachePath is retained as read-only compatibility with recovery
@@ -107,11 +148,19 @@ func computeIndexSourceHashContext(ctx context.Context, f *os.File, size int64) 
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-// loadIndexCacheSnapshot requires a full source digest in addition to stable
-// metadata and returns an owned, validated snapshot for in-place restoration.
-func loadIndexCacheSnapshot(path string, size int64, modTime time.Time, sampleHash string, expectedStride int64) (lineindex.Snapshot, bool) {
+// The cache needs to identify the exact source without storing its path or
+// exposing a raw content digest shared by copies at unrelated locations.
+func indexFingerprint(path, digest string) string {
+	sum := sha256.Sum256([]byte("novera-index-v2\x00" + path + "\x00" + digest))
+	return hex.EncodeToString(sum[:])
+}
+
+// Reject incompatible metadata and structurally invalid anchors before
+// fingerprinting a potentially huge source. Never trust metadata alone.
+func loadIndexCacheSnapshot(path string, size int64, modTime time.Time, expectedStride int64, fingerprint func() (string, error)) (lineindex.Snapshot, bool, error) {
+	epoch := indexCacheEpoch.Load()
 	if !persistentIndexCacheEnabled() {
-		return lineindex.Snapshot{}, false
+		return lineindex.Snapshot{}, false, nil
 	}
 	canonical := indexCachePath(path)
 	for _, candidate := range indexCacheReadPaths(path) {
@@ -123,11 +172,12 @@ func loadIndexCacheSnapshot(path string, size int64, modTime time.Time, sampleHa
 		if err := json.Unmarshal(data, &cache); err != nil {
 			continue
 		}
-		if cache.Version != indexCacheVersion ||
-			cache.Path != path ||
+		legacy := cache.Version == legacyIndexCacheVersion
+		if (legacy && cache.Path != path) ||
+			(!legacy && (cache.Version != indexCacheVersion || cache.Path != "")) ||
 			cache.Size != size ||
 			cache.ModTimeUnixNano != modTime.UnixNano() ||
-			cache.SampleHash != sampleHash ||
+			!isIndexDigest(cache.SampleHash) ||
 			cache.Index.EveryLines != expectedStride ||
 			!cache.Index.Done {
 			continue
@@ -135,35 +185,38 @@ func loadIndexCacheSnapshot(path string, size int64, modTime time.Time, sampleHa
 		if err := lineindex.ValidateSnapshot(cache.Index, size); err != nil {
 			continue
 		}
-		if candidate != canonical {
-			migrateValidatedIndexCache(canonical, data)
+		digest, err := fingerprint()
+		if err != nil {
+			return lineindex.Snapshot{}, false, err
 		}
-		return cache.Index, true
+		expected := digest
+		if !legacy {
+			expected = indexFingerprint(path, digest)
+		}
+		if cache.SampleHash != expected || !persistentIndexCacheEnabled() || epoch != indexCacheEpoch.Load() {
+			continue
+		}
+		if canonical != "" && (candidate != canonical || legacy) {
+			// Regenerate from validated fields only. Preserve legacy inputs
+			// and never copy a plaintext path to a new cache.
+			_ = publishIndexCache(canonical, path, size, modTime, digest, cache.Index, candidate == canonical, epoch)
+		}
+		return cache.Index, true, nil
 	}
-	return lineindex.Snapshot{}, false
+	return lineindex.Snapshot{}, false, nil
 }
 
 func indexCacheReadPaths(path string) []string {
 	central := indexCachePath(path)
-	candidates := []string{central}
+	var candidates []string
+	if central != "" {
+		candidates = append(candidates, central)
+	}
 	if legacyCentral, ok := legacyCentralIndexCachePath(path); ok {
 		candidates = appendUniquePath(candidates, legacyCentral)
 	}
 	candidates = appendUniquePath(candidates, legacyIndexCachePath(path))
 	return candidates
-}
-
-func indexCacheCandidateExists(path string) bool {
-	if !persistentIndexCacheEnabled() {
-		return false
-	}
-	for _, candidate := range indexCacheReadPaths(path) {
-		info, err := os.Lstat(candidate)
-		if err == nil && info.Mode().IsRegular() {
-			return true
-		}
-	}
-	return false
 }
 
 func appendUniquePath(paths []string, candidate string) []string {
@@ -175,45 +228,54 @@ func appendUniquePath(paths []string, candidate string) []string {
 	return append(paths, candidate)
 }
 
-func migrateValidatedIndexCache(path string, data []byte) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return
-	}
-	_, _ = fileio.WriteFileAtomic(path, data, fileio.AtomicWriteOptions{
-		Mode:       0o600,
-		Overwrite:  false,
-		TempSuffix: ".migration.tmp",
-	})
-}
+// Clearing and disabling are publication barriers, including for a scan
+// already running when the user changes the preference.
+var indexCachePublication sync.Mutex
+var indexCacheEpoch atomic.Uint64
 
 func saveIndexCache(path string, size int64, modTime time.Time, sampleHash string, idx *lineindex.Index) error {
-	if !persistentIndexCacheEnabled() {
+	return publishIndexCache(indexCachePath(path), path, size, modTime, sampleHash, idx.Snapshot(), true, indexCacheEpoch.Load())
+}
+
+func publishIndexCache(cachePath, path string, size int64, modTime time.Time, digest string, snapshot lineindex.Snapshot, overwrite bool, epoch uint64) error {
+	if cachePath == "" || !snapshot.Done || !persistentIndexCacheEnabled() || epoch != indexCacheEpoch.Load() {
 		return nil
 	}
-	snapshot := idx.Snapshot()
-	if !snapshot.Done {
-		return nil
-	}
-	data, err := json.MarshalIndent(indexCacheFile{
+	data, err := json.Marshal(indexCacheFile{
 		Version:         indexCacheVersion,
-		Path:            path,
 		Size:            size,
 		ModTimeUnixNano: modTime.UnixNano(),
-		SampleHash:      sampleHash,
+		SampleHash:      indexFingerprint(path, digest),
 		Index:           snapshot,
-	}, "", "  ")
+	})
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	cachePath := indexCachePath(path)
+	if len(data) > maxIndexCacheFileSize {
+		return errors.New("line index exceeds the persistent cache limit")
+	}
+	indexCachePublication.Lock()
+	defer indexCachePublication.Unlock()
+	if !persistentIndexCacheEnabled() || epoch != indexCacheEpoch.Load() {
+		return nil
+	}
+	fits, err := fitsIndexBudget(cachePath, int64(len(data)), maxSavedIndexes, maxSavedIndexBytes)
+	if err != nil || !fits {
+		return err
+	}
+	// Managed cache replacement does not use export recovery artifacts.
+	// Keep no-clobber publication for migrations into a missing destination.
+	if overwrite {
+		return persistfile.WriteAtomic(cachePath, data, 0o600)
+	}
 	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err != nil {
 		return err
 	}
 	_, err = fileio.WriteFileAtomic(cachePath, data, fileio.AtomicWriteOptions{
 		Mode:       0o600,
-		Overwrite:  true,
-		TempSuffix: ".tmp",
+		Overwrite:  overwrite,
+		TempSuffix: "." + rand.Text() + ".tmp",
 	})
 	return err
 }

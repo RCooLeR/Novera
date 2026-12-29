@@ -58,7 +58,7 @@ tasks:
     cmds:
       - go build {{.BUILD_FLAGS}} -o "{{.OUTPUT}}"
     vars:
-      BUILD_FLAGS: '{{if eq .DEV "true"}}{{if .EXTRA_TAGS}}-tags {{.EXTRA_TAGS}} {{end}}-buildvcs=false -gcflags=all="-l" -ldflags="{{.BUILDINFO_LDFLAGS}}"{{else}}-tags production{{if .EXTRA_TAGS}},{{.EXTRA_TAGS}}{{end}} -trimpath -buildvcs=false -ldflags="-w -s {{.BUILDINFO_LDFLAGS}}"{{end}}'
+      BUILD_FLAGS: '{{if eq .DEV "true"}}{{if .EXTRA_TAGS}}-tags {{.EXTRA_TAGS}} {{end}}-buildvcs=auto -gcflags=all="-l" -ldflags="{{.BUILDINFO_LDFLAGS}}"{{else}}-tags production{{if .EXTRA_TAGS}},{{.EXTRA_TAGS}}{{end}} -trimpath -buildvcs=auto -ldflags="-w -s {{.BUILDINFO_LDFLAGS}}"{{end}}'
       DEFAULT_OUTPUT: '{{.BIN_DIR}}/{{.APP_NAME}}'
       OUTPUT: '{{ .OUTPUT | default .DEFAULT_OUTPUT }}'
     env:
@@ -135,7 +135,7 @@ tasks:
       - task: generate:dotdesktop
     cmds:
       - cp "{{.APP_BINARY}}" "{{.APP_NAME}}"
-      - cp ../../appicon.png "{{.APP_NAME}}.png"
+      - cp "{{.BIN_DIR}}/desktop/appicon.png" "{{.APP_NAME}}.png"
       - wails3 generate appimage -binary "{{.APP_NAME}}" -icon "{{.ICON}}" -desktopfile "{{.DESKTOP_FILE}}" -outputdir "{{.OUTPUT_DIR}}" -builddir "{{.SOURCE_DIR}}/build/linux/appimage/build"
     vars:
       APP_NAME: '{{.APP_NAME}}'
@@ -171,17 +171,17 @@ tasks:
   generate:deb:
     summary: Creates a deb package
     cmds:
-      - wails3 tool package -name "{{.APP_NAME}}" -format deb -config ./build/linux/nfpm/nfpm.yaml -out "{{.BIN_DIR}}"
+      - wails3 tool package -name "{{.APP_NAME}}" -format deb -config "{{.BIN_DIR}}/desktop/nfpm.yaml" -out "{{.BIN_DIR}}"
 
   generate:rpm:
     summary: Creates a rpm package
     cmds:
-      - wails3 tool package -name "{{.APP_NAME}}" -format rpm -config ./build/linux/nfpm/nfpm.yaml -out "{{.BIN_DIR}}"
+      - wails3 tool package -name "{{.APP_NAME}}" -format rpm -config "{{.BIN_DIR}}/desktop/nfpm.yaml" -out "{{.BIN_DIR}}"
 
   generate:aur:
     summary: Creates a arch linux packager package
     cmds:
-      - wails3 tool package -name "{{.APP_NAME}}" -format archlinux -config ./build/linux/nfpm/nfpm.yaml -out "{{.BIN_DIR}}"
+      - wails3 tool package -name "{{.APP_NAME}}" -format archlinux -config "{{.BIN_DIR}}/desktop/nfpm.yaml" -out "{{.BIN_DIR}}"
 
   generate:dotdesktop:
     summary: Generates a `.desktop` file

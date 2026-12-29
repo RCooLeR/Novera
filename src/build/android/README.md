@@ -49,7 +49,7 @@ the mobile-host blocker.
 
 Primary compatibility references:
 
-- [Android Gradle Plugin 9.4 release notes](https://developer.android.com/build/releases/agp-9-4-0-release-notes)
+- [Android Gradle Plugin release notes](https://developer.android.com/build/releases/gradle-plugin)
 - [Gradle current release metadata](https://services.gradle.org/versions/current)
 - [Android NDK downloads](https://developer.android.com/ndk/downloads)
 - [Android NDK r30 changes](https://github.com/android/ndk/wiki/Changelog-r30)
@@ -68,8 +68,7 @@ that permission request. Do not add a generic startup prompt as a shortcut.
 
 ## Wails mobile-host blocker
 
-The checked-in Java host predates the expanded Wails v3.0.0-beta.23 Android
-template. It does not yet contain that template's lifecycle, main-thread,
+The checked-in Java host lacks the Wails Android template's lifecycle, main-thread,
 dialog, file-picker, mobile API, and Go overlay integration. Importing the
 template wholesale would also import packaging behavior that is incompatible
 with Novera's fail-closed signing policy. Treat host synchronization and its

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"novera/internal/paths"
 )
 
 // ErrTransformOutputAliasesInput is returned when a data transform's output
@@ -15,25 +17,42 @@ import (
 // in-place semantics, so accepting this would replace or truncate the source.
 var ErrTransformOutputAliasesInput = errors.New("transform output aliases its input")
 
+// Pin input, output and artifact registration to one workspace instance.
+// Streaming doesn't block a workspace switch. Publication does a final
+// check under the same transition lock as Open and Close.
+type transformWorkspace struct {
+	service    *Service
+	root       string
+	generation uint64
+}
+
+func (s *Service) beginTransform() transformWorkspace {
+	root, generation := s.workspaceSnapshot()
+	return transformWorkspace{service: s, root: root, generation: generation}
+}
+
+func (w transformWorkspace) validate() error {
+	return w.service.validateWorkspaceSnapshot(w.root, w.generation)
+}
+
 // transformOutput stages a transform in the destination directory and only
 // publishes it after the producer, file sync, and close have all succeeded.
-// sourceInfo pins the identity of the already-open input, allowing hard-link
-// aliases to be detected even if the source pathname changes during the run.
 type transformOutput struct {
-	sourcePath string
-	sourceInfo fs.FileInfo
-	finalPath  string
-	tempPath   string
-	file       *os.File
-	notifier   SelfWriteNotifier
-	published  bool
+	workspace transformWorkspace
+	finalPath string
+	tempPath  string
+	file      *os.File
+	published bool
 }
 
 // newTransformOutput validates source/destination separation and creates an
 // exclusive, same-directory temporary output. source must be the exact handle
 // the transform will read so identity checks are tied to the opened input, not
 // just to a pathname that can race.
-func (s *Service) newTransformOutput(sourcePath string, source *os.File, outRel string) (*transformOutput, error) {
+func (w transformWorkspace) newTransformOutput(sourcePath string, source *os.File, outRel string) (*transformOutput, error) {
+	if err := w.validate(); err != nil {
+		return nil, err
+	}
 	if source == nil {
 		return nil, errors.New("transform input is not open")
 	}
@@ -41,22 +60,25 @@ func (s *Service) newTransformOutput(sourcePath string, source *os.File, outRel 
 	if err != nil {
 		return nil, fmt.Errorf("inspect transform input: %w", err)
 	}
-	outAbs, err := s.prepOutput(outRel)
+	outAbs, err := prepOutput(w.root, outRel)
 	if err != nil {
 		return nil, err
 	}
-	if err := rejectTransformOutputAlias(sourcePath, sourceInfo, outAbs); err != nil {
-		return nil, err
+	if equalTransformPath(sourcePath, outAbs) {
+		return nil, transformAliasError(sourcePath, outAbs)
 	}
 
-	var existingMode fs.FileMode
-	preserveExistingMode := false
-	if info, statErr := os.Stat(outAbs); statErr == nil {
-		if info.IsDir() {
-			return nil, fmt.Errorf("transform output is a directory: %s", outRel)
+	// Even dangling links occupy the destination. Resolve a symbolic link
+	// only to provide the more specific input-alias diagnostic.
+	if info, statErr := os.Lstat(outAbs); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			if target, err := paths.Resolve(w.root, outRel); err == nil && equalTransformPath(sourcePath, target) {
+				return nil, transformAliasError(sourcePath, outAbs)
+			}
+		} else if info.Mode().IsRegular() && os.SameFile(sourceInfo, info) {
+			return nil, transformAliasError(sourcePath, outAbs)
 		}
-		existingMode = info.Mode().Perm()
-		preserveExistingMode = true
+		return nil, fmt.Errorf("transform output %q already exists: %w", outRel, fs.ErrExist)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return nil, fmt.Errorf("inspect transform output: %w", statErr)
 	}
@@ -65,25 +87,11 @@ func (s *Service) newTransformOutput(sourcePath string, source *os.File, outRel 
 	if err != nil {
 		return nil, fmt.Errorf("create staged transform output: %w", err)
 	}
-	tempPath := tmp.Name()
-	// CreateTemp intentionally leaves new outputs private (0600, further
-	// restricted by the process umask). Replacements retain the destination's
-	// prior permission bits, including an explicit mode 000.
-	if preserveExistingMode {
-		err = tmp.Chmod(existingMode)
-	}
-	if err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tempPath)
-		return nil, fmt.Errorf("set staged transform output permissions: %w", err)
-	}
 	return &transformOutput{
-		sourcePath: sourcePath,
-		sourceInfo: sourceInfo,
-		finalPath:  outAbs,
-		tempPath:   tempPath,
-		file:       tmp,
-		notifier:   s.selfWrite,
+		workspace: w,
+		finalPath: outAbs,
+		tempPath:  tmp.Name(),
+		file:      tmp,
 	}, nil
 }
 
@@ -94,9 +102,8 @@ func (o *transformOutput) Write(p []byte) (int, error) {
 	return o.file.Write(p)
 }
 
-// commit flushes and atomically publishes the staged file. The identity check
-// is repeated immediately before the rename so a destination changed to a
-// symlink or hard link while the transform was running is rejected as well.
+// commit publishes exclusively. The early existence check is for diagnostics
+// only: another writer can claim the name at any time during the transform.
 func (o *transformOutput) commit() error {
 	if o == nil || o.file == nil {
 		return errors.New("transform output is closed")
@@ -110,13 +117,16 @@ func (o *transformOutput) commit() error {
 	}
 	o.file = nil
 
-	if err := rejectTransformOutputAlias(o.sourcePath, o.sourceInfo, o.finalPath); err != nil {
+	s := o.workspace.service
+	s.transitionMu.Lock()
+	defer s.transitionMu.Unlock()
+	if err := o.workspace.validate(); err != nil {
 		return err
 	}
-	if o.notifier != nil {
-		o.notifier.Suppress(o.finalPath)
+	if err := assertContainedReal(o.workspace.root, o.tempPath); err != nil {
+		return err
 	}
-	if err := replaceTransformFile(o.tempPath, o.finalPath); err != nil {
+	if err := renameNoReplace(o.tempPath, o.finalPath); err != nil {
 		return fmt.Errorf("publish transform output: %w", err)
 	}
 	o.published = true
@@ -136,36 +146,9 @@ func (o *transformOutput) abort() {
 		_ = o.file.Close()
 		o.file = nil
 	}
-	if !o.published && o.tempPath != "" {
+	if !o.published && o.tempPath != "" && assertContainedReal(o.workspace.root, o.tempPath) == nil {
 		_ = os.Remove(o.tempPath)
 	}
-}
-
-func rejectTransformOutputAlias(sourcePath string, sourceInfo fs.FileInfo, outputPath string) error {
-	if equalTransformPath(sourcePath, outputPath) {
-		return transformAliasError(sourcePath, outputPath)
-	}
-
-	// EvalSymlinks adds an explicit canonical-path comparison. os.Stat below
-	// follows the final symlink too, but retaining both checks covers platforms
-	// whose FileInfo identity support is weaker than their path canonicalisation.
-	resolvedSource, sourceErr := filepath.EvalSymlinks(sourcePath)
-	resolvedOutput, outputErr := filepath.EvalSymlinks(outputPath)
-	if sourceErr == nil && outputErr == nil && equalTransformPath(resolvedSource, resolvedOutput) {
-		return transformAliasError(sourcePath, outputPath)
-	}
-
-	outputInfo, err := os.Stat(outputPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("inspect transform output identity: %w", err)
-	}
-	if sourceInfo != nil && os.SameFile(sourceInfo, outputInfo) {
-		return transformAliasError(sourcePath, outputPath)
-	}
-	return nil
 }
 
 func equalTransformPath(a, b string) bool {

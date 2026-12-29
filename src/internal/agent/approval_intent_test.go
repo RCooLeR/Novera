@@ -20,6 +20,7 @@ func openApprovalWorkspace(t *testing.T) (*workspace.Service, string) {
 	if _, err := ws.Open(root); err != nil {
 		t.Fatalf("open workspace: %v", err)
 	}
+	trustTestWorkspace(t, ws)
 	return ws, root
 }
 

@@ -12,13 +12,14 @@ import (
 // Session is a single-owner mutable staging model. Callers must confine it to
 // one goroutine/UI owner or provide external synchronization before mutating it.
 type Session struct {
-	originalSize int64
-	limits       Limits
-	history      []Edit
-	cursor       int
-	revision     uint64
-	table        *PieceTable
-	binding      *sourceBinding
+	originalSize  int64
+	limits        Limits
+	history       []Edit
+	cursor        int
+	revision      uint64
+	savedRevision uint64
+	table         *PieceTable
+	binding       *sourceBinding
 }
 
 func NewSession(size int64, maxInsertedBytes int64) *Session {
@@ -258,6 +259,36 @@ func (s *Session) TransformedRangeToSource(start int64, end int64) (Range, bool)
 	return s.table.transformedRangeToSourceRange(start, end)
 }
 
+// DiffSourceSpan includes a deletion at the start of a page, or a trailing
+// deletion on the final page. Ordinary coordinate lookups must continue to
+// map the next surviving byte to its original position.
+func (s *Session) DiffSourceSpan(start, end int64) (Range, bool) {
+	span, ok := s.TransformedRangeToSource(start, end)
+	if !ok || start == end {
+		return span, ok
+	}
+	var cursor int64
+	pieces := s.table.pieces
+	for i, current := range pieces {
+		if cursor == start && current.source == pieceOriginal {
+			if i == 0 {
+				span.Start = 0
+			} else if prev := pieces[i-1]; prev.source == pieceOriginal {
+				span.Start = prev.start + prev.length
+			}
+			break
+		}
+		cursor += current.length
+		if cursor > start {
+			break
+		}
+	}
+	if end == s.Size() {
+		span.End = s.originalSize
+	}
+	return span, true
+}
+
 func (s *Session) Size() int64 {
 	if s == nil || s.table == nil {
 		return 0
@@ -284,6 +315,25 @@ func (s *Session) ReadRange(src document.ReaderAtSize, start int64, end int64) (
 
 func (s *Session) HasEdits() bool {
 	return s != nil && s.cursor > 0
+}
+
+// MarkCopySaved records the exact revision published by the edit lease owner.
+func (s *Session) MarkCopySaved() {
+	s.savedRevision = s.revision
+}
+
+// SavedCopy reports whether the current staged revision already exists in a copy.
+func (s *Session) SavedCopy() bool {
+	return s.HasEdits() && s.revision == s.savedRevision
+}
+
+// ResumeByte identifies the most recent change in edited coordinates. There is
+// no later active edit that could have shifted this offset.
+func (s *Session) ResumeByte() int64 {
+	if !s.HasEdits() {
+		return 0
+	}
+	return s.history[s.cursor-1].Start
 }
 
 // DiscardEdits clears staged history while retaining the exact source binding

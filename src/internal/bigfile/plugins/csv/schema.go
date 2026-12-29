@@ -98,7 +98,7 @@ func InferSchemaContext(ctx context.Context, r io.Reader, opts SchemaOptions) (S
 
 	reader, err := newBoundedCSVReader(ctx, bytes.NewReader(data), csvReaderConfig{
 		Delimiter: opts.Delimiter, MaxRecordBytes: opts.MaxRecordBytes,
-		FieldsPerRecord: -1, LazyQuotes: false,
+		FieldsPerRecord: -1, LazyQuotes: false, StrictLines: true,
 	})
 	if err != nil {
 		return report, err
@@ -159,6 +159,10 @@ func InferSchemaContext(ctx context.Context, r io.Reader, opts SchemaOptions) (S
 			}
 			kinds[i] = promoteSchemaKind(kinds[i], classifySchemaValue(value))
 		}
+	}
+	if report.RecordsScanned == opts.MaxRows && reader.source.absoluteBytes < int64(len(data)) {
+		report.TruncatedSample = true
+		report.Warnings = append(report.Warnings, fmt.Sprintf("schema limited to %d records", opts.MaxRows))
 	}
 	for i := range columns {
 		columns[i].SQLType = schemaKindSQLType(kinds[i])
@@ -267,6 +271,9 @@ func classifySchemaValue(value string) schemaKind {
 		// and emits these tokens as canonical unquoted 1/0 literals.
 		return schemaBool
 	}
+	if strings.HasPrefix(value, "+") {
+		return schemaText
+	}
 	if _, err := strconv.ParseInt(value, 10, 64); err == nil {
 		// A value like 007 / 00123 parses as an int but is almost certainly an
 		// identifier (zip/account/leading-zero id). Since values are stored as
@@ -276,6 +283,13 @@ func classifySchemaValue(value string) schemaKind {
 			return schemaText
 		}
 		return schemaInt
+	}
+	// Never reinterpret an overflowing integer as a rounded float.
+	if !strings.Contains(value, ".") {
+		return schemaText
+	}
+	if _, ok := parseDecimal(value); !ok {
+		return schemaText
 	}
 	if parsed, err := strconv.ParseFloat(value, 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
 		return schemaFloat

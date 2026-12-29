@@ -70,6 +70,14 @@ export function Cancel(runID: string): $CancellablePromise<void> {
 }
 
 /**
+ * ClearAuditLog removes the local history only on explicit request. Replace
+ * the log under its append lock so a concurrent record cannot be torn.
+ */
+export function ClearAuditLog(): $CancellablePromise<void> {
+    return $Call.ByID(1606710669);
+}
+
+/**
  * EndWorkspaceTransition reopens Agent admission for the current transition.
  * Stale or duplicate tokens are intentionally ignored.
  */
@@ -88,10 +96,26 @@ export function ResetConversation(): $CancellablePromise<void> {
 }
 
 /**
+ * SelectTask parks the current transcript and restores only the requested
+ * one. This deliberately refuses switching during an approval or stream.
+ */
+export function SelectTask(current: string, next: string): $CancellablePromise<void> {
+    return $Call.ByID(536682712, current, next);
+}
+
+/**
  * Start kicks off an agent run for the prompt and returns the run id.
  */
 export function Start(prompt: string): $CancellablePromise<string> {
     return $Call.ByID(198483539, prompt);
+}
+
+/**
+ * StartTask admits a turn only for the selected task. A delayed request must
+ * never become a prompt in the task selected after it was submitted.
+ */
+export function StartTask(taskID: string, prompt: string): $CancellablePromise<string> {
+    return $Call.ByID(924037458, taskID, prompt);
 }
 
 // Private type creation functions

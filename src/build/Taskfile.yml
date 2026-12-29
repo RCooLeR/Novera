@@ -66,16 +66,29 @@ tasks:
       - wails3 generate bindings -f '{{.BUILD_FLAGS}}' -clean=true -ts
 
   generate:icons:
-    summary: Generates Windows `.ico` and Mac `.icns` from an image; on macOS, `-iconcomposerinput appicon.icon -macassetdir darwin` also produces `Assets.car` from a `.icon` file (skipped on other platforms).
+    summary: Prepare square Novera artwork and desktop packaging metadata
+    # Both macOS slices consume the same staged inputs in a universal build.
+    run: once
     dir: build
+    env:
+      GOOS: '{{OS}}'
+      GOARCH: '{{ARCH}}'
     sources:
-      - "appicon.png"
-      - "appicon.icon"
+      - appicon.png
+      - scripts/desktopassets/*.go
+      - darwin/Info*.plist
+      - linux/nfpm/nfpm.yaml
     generates:
-      - "darwin/icons.icns"
-      - "windows/icon.ico"
+      - "{{.BIN_DIR}}/desktop/appicon.png"
+      - "{{.BIN_DIR}}/desktop/appicon-128.png"
+      - "{{.BIN_DIR}}/desktop/icons.icns"
+      - "{{.BIN_DIR}}/desktop/icon.ico"
+      - "{{.BIN_DIR}}/desktop/Info.plist"
+      - "{{.BIN_DIR}}/desktop/Info.dev.plist"
+      - "{{.BIN_DIR}}/desktop/nfpm.yaml"
     cmds:
-      - wails3 generate icons -input appicon.png -macfilename darwin/icons.icns -windowsfilename windows/icon.ico -iconcomposerinput appicon.icon -macassetdir darwin
+      - go run ./scripts/desktopassets "{{.BIN_DIR}}/desktop"
+      - wails3 generate icons -input "{{.BIN_DIR}}/desktop/appicon.png" -macfilename "{{.BIN_DIR}}/desktop/icons.icns" -windowsfilename "{{.BIN_DIR}}/desktop/icon.ico"
 
   dev:frontend:
     summary: Runs the frontend in development mode

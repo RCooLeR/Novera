@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { LatestRequest } from "./latestRequest";
 
 describe("LatestRequest", () => {
@@ -18,6 +18,19 @@ describe("LatestRequest", () => {
     requests.invalidate();
 
     expect(requests.isCurrent(pending)).toBe(false);
+  });
+
+  it("cancels only the active call and releases it on completion", async () => {
+    const requests = new LatestRequest();
+    const first = vi.fn(async () => { throw new Error("already finished"); });
+    const second = vi.fn();
+    const older = requests.track(requests.begin(), Object.assign(Promise.resolve(1), { cancel: first }));
+    const newer = requests.track(requests.begin(), Object.assign(Promise.resolve(2), { cancel: second }));
+    expect(first).toHaveBeenCalledOnce();
+    await older;
+    await newer;
+    requests.invalidate();
+    expect(second).not.toHaveBeenCalled();
   });
 
   it("does not revive an old request across an A to B to A context change", () => {

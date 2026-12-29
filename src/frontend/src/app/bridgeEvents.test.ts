@@ -40,6 +40,11 @@ describe("bridge event validation", () => {
     });
   });
 
+  it("accepts an empty result from a completed read", () => {
+    const event = { runId: "run", seq: 1, type: "tool_result", callId: "call", tool: "read_file", result: "" };
+    expect(parseAgentEvent(event)).toEqual(event);
+  });
+
   it.each([
     { runId: "run", seq: 1, type: "plan", plan: "not-an-array" },
     { runId: "run", seq: 1, type: "plan", plan: [{ title: "x", status: "invented" }] },

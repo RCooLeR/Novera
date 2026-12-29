@@ -47,11 +47,11 @@ func ApprovalWorkspaceIdentity(s *Service) (root string, generation uint64) {
 // are represented explicitly because a destination changing from absent to
 // present while the approval dialog is open is itself a stale approval.
 func CaptureApprovalResource(s *Service, rel string) (ApprovalResourceIdentity, error) {
-	identity := ApprovalResourceIdentity{Path: filepath.ToSlash(strings.TrimSpace(rel))}
+	identity := ApprovalResourceIdentity{Path: filepath.ToSlash(rel)}
 	if s == nil {
 		return identity, errors.New("workspace service is unavailable")
 	}
-	root, _ := s.workspaceSnapshot()
+	root, generation := s.workspaceSnapshot()
 	if strings.TrimSpace(root) == "" {
 		return identity, errors.New("no workspace is open")
 	}
@@ -63,32 +63,30 @@ func CaptureApprovalResource(s *Service, rel string) (ApprovalResourceIdentity, 
 		return identity, err
 	}
 
+	// Resolve has already followed every link, including parent directories.
+	// Preserve the reviewed spelling and bind the actual destination too.
+	resolvedRel, err := paths.Rel(root, abs)
+	if err != nil {
+		return identity, err
+	}
+	if filepath.Clean(filepath.FromSlash(rel)) != filepath.FromSlash(resolvedRel) {
+		identity.LinkTarget = filepath.ToSlash(resolvedRel)
+	}
+
 	lstat, err := os.Lstat(abs)
 	if errors.Is(err, fs.ErrNotExist) {
 		identity.State = "missing"
 		identity.Revision = "missing"
-		return identity, nil
+		return identity, s.validateWorkspaceSnapshot(root, generation)
 	}
 	if err != nil {
 		return identity, err
 	}
 
-	stat := lstat
 	if lstat.Mode()&os.ModeSymlink != 0 {
-		resolved, err := filepath.EvalSymlinks(abs)
-		if err != nil {
-			return identity, fmt.Errorf("resolve approval resource %q: %w", rel, err)
-		}
-		resolvedRel, err := paths.Rel(root, resolved)
-		if err != nil {
-			return identity, paths.ErrEscapesWorkspace
-		}
-		identity.LinkTarget = filepath.ToSlash(resolvedRel)
-		stat, err = os.Stat(abs)
-		if err != nil {
-			return identity, err
-		}
+		return identity, ErrStale
 	}
+	stat := lstat
 
 	switch {
 	case stat.Mode().IsRegular() && stat.Size() <= approvalContentHashLimit:
@@ -121,7 +119,7 @@ func CaptureApprovalResource(s *Service, rel string) (ApprovalResourceIdentity, 
 		identity.State = "other"
 		identity.Revision = approvalMetadataRevision(stat)
 	}
-	return identity, nil
+	return identity, s.validateWorkspaceSnapshot(root, generation)
 }
 
 func approvalMetadataRevision(info fs.FileInfo) string {

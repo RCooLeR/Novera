@@ -1,18 +1,17 @@
 package datatools
 
 import (
-	"bufio"
 	"context"
-	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
-	"regexp"
+	"slices"
 	"strconv"
 	"strings"
-)
+	"unicode/utf8"
 
-// reCopy matches a pg_dump "COPY <table> (cols…) FROM stdin" data-block header.
-var reCopy = regexp.MustCompile(`(?i)^\s*COPY\s+([\w.$"]+)\s*(?:\(([^)]*)\))?\s+FROM\s+stdin`)
+	"novera/internal/bigfile/plugins/csv"
+)
 
 // DumpTableToCSV extracts one table's data from a SQL dump into CSV, supporting
 // both pg_dump COPY … FROM stdin blocks (tab-separated, pg escapes, \N) and
@@ -23,213 +22,123 @@ func DumpTableToCSV(r io.Reader, table string, w io.Writer) (rows int64, found b
 	return DumpTableToCSVContext(context.Background(), r, table, w)
 }
 
+// DumpTableToCSVContext is the cancellable form of DumpTableToCSV.
 func DumpTableToCSVContext(ctx context.Context, r io.Reader, table string, w io.Writer) (rows int64, found bool, err error) {
-	br := bufio.NewReaderSize(r, 256<<10)
-	cw := csv.NewWriter(w)
-	want := normTable(table)
-
-	inCopy := false
-	copySelected := false
-	copyTable := ""
-	collecting := false // accumulating a multi-line INSERT statement for the target
-	headerWritten := false
-	matchedTable := ""
-	var stmt strings.Builder
-	var terminator statementTerminator
-	var insertCols []string
-	appendStatement := func(line string) error {
-		return appendBoundedSQLStatement(&stmt, line, maxSQLStatementBytes)
+	d := newDumpScanner(ctx, r, false)
+	cw := csv.NewRecordWriter(w, ',')
+	match, err := matchDumpTable(table)
+	if err != nil {
+		return 0, false, err
 	}
-
-	writeHeader := func(cols []string) error {
-		if headerWritten || len(cols) == 0 {
-			headerWritten = headerWritten || len(cols) > 0
+	var header []string
+	var named bool
+	write := func(names []string, fields []string) error {
+		if header == nil {
+			named = names != nil
+			header = names
+			if !named {
+				header = make([]string, len(fields))
+				for i := range header {
+					header[i] = fmt.Sprintf("col%d", i+1)
+				}
+			}
+			if _, err := namedCSVColumns(header); err != nil {
+				return err
+			}
+			if err := cw.Write(header); err != nil {
+				return err
+			}
+		}
+		if named != (names != nil) || named && !slices.Equal(header, names) {
+			return errors.New("column list or column order changed within the dump")
+		}
+		if fields == nil {
 			return nil
 		}
-		headerWritten = true
-		return cw.Write(cols)
-	}
-	flushInsert := func() error {
-		tuples := parseSQLValues(stmt.String())
-		stmt.Reset()
-		if !headerWritten {
-			cols := insertCols
-			if len(cols) == 0 && len(tuples) > 0 {
-				cols = make([]string, len(tuples[0]))
-				for i := range cols {
-					cols[i] = fmt.Sprintf("col%d", i+1)
-				}
-			}
-			if err := writeHeader(cols); err != nil {
-				return err
-			}
+		if len(header) != len(fields) {
+			return fmt.Errorf("row %d has %d values, expected %d", rows+1, len(fields), len(header))
 		}
-		for _, t := range tuples {
-			if err := cw.Write(t); err != nil {
-				return err
-			}
-			rows++
+		if err := cw.Write(fields); err != nil {
+			return err
 		}
+		rows++
 		return nil
 	}
-
-	matchTable := func(candidate string) (bool, error) {
-		canonical := normTable(candidate)
-		if !tableMatches(canonical, want) {
-			return false, nil
-		}
-		// A qualified request names one exact table. A bare request may match a
-		// qualified dump name, but it must not silently merge same-named tables
-		// from different schemas into one CSV.
-		if matchedTable != "" && matchedTable != canonical {
-			return false, fmt.Errorf("table name %q is ambiguous between %q and %q; use a schema-qualified name", table, matchedTable, canonical)
-		}
-		matchedTable = canonical
-		return true, nil
-	}
-
 	for {
-		lineBytes, e := readBoundedSQLLine(ctx, br, maxSQLLogicalLineBytes)
-		line := string(lineBytes)
-		if line != "" {
-			switch {
-			case inCopy:
-				if t := strings.TrimRight(line, "\r\n"); t == `\.` {
-					inCopy = false
-					copySelected = false
-					copyTable = ""
-				} else if copySelected {
-					fields := strings.Split(t, "\t")
-					for i := range fields {
-						fields[i] = decodeCopyField(fields[i])
-					}
-					if werr := cw.Write(fields); werr != nil {
-						return rows, found, werr
-					}
-					rows++
-				}
-			case collecting:
-				if appendErr := appendStatement(line); appendErr != nil {
-					return rows, found, appendErr
-				}
-				if terminator.Feed(line) {
-					if ferr := flushInsert(); ferr != nil {
-						return rows, found, ferr
-					}
-					collecting = false
-				}
-			default:
-				if cm := reCopy.FindStringSubmatch(line); cm != nil {
-					matches, matchErr := matchTable(cm[1])
-					if matchErr != nil {
-						return rows, found, matchErr
-					}
-					// Track every COPY block, including non-target tables. COPY data
-					// is opaque text and may itself look like a SQL statement; parsing
-					// it as SQL could create a false target match and corrupt output.
-					inCopy = true
-					copySelected = matches
-					copyTable = normTable(cm[1])
-					if matches {
-						found = true
-						if werr := writeHeader(parseCopyCols(cm[2])); werr != nil {
-							return rows, found, werr
-						}
-					}
-				} else if im := reInsertInto.FindStringSubmatch(line); im != nil {
-					matches, matchErr := matchTable(im[1])
-					if matchErr != nil {
-						return rows, found, matchErr
-					}
-					if matches {
-						found = true
-						insertCols = parseColList(im[3])
-						stmt.Reset()
-						terminator = statementTerminator{}
-						if appendErr := appendStatement(line); appendErr != nil {
-							return rows, found, appendErr
-						}
-						if terminator.Feed(line) {
-							if ferr := flushInsert(); ferr != nil {
-								return rows, found, ferr
-							}
-						} else {
-							collecting = true
-						}
-					}
-				}
-			}
-		}
-		if e == io.EOF {
+		stmt, readErr := d.next()
+		if readErr == io.EOF {
 			break
 		}
-		if e != nil {
-			return rows, found, e
+		selected, err := match(stmt.table)
+		if err != nil {
+			return rows, found, err
+		}
+		selected = selected && (stmt.kind == "copy" || stmt.kind == "insert")
+		found = found || selected
+		if readErr != nil {
+			return rows, found, readErr
+		}
+		if !selected {
+			if stmt.kind == "copy" {
+				if err := d.copyRows(stmt.table, nil); err != nil {
+					return rows, found, err
+				}
+			}
+			continue
+		}
+		names, tail, err := stmt.columns()
+		if err != nil {
+			return rows, found, err
+		}
+		if stmt.kind == "insert" {
+			// Backslashes in pg_dump --inserts and SQLite are literal by default.
+			// Require MySQL-style quoted names before decoding their escapes.
+			if strings.Contains(tail, "\\") && !strings.Contains(stmt.text[:len(stmt.text)-len(tail)], "`") {
+				return rows, found, fmt.Errorf("at byte %d: ambiguous INSERT escapes; use a backtick-quoted MySQL dump or PostgreSQL text COPY", stmt.start)
+			}
+			err = parseSQLValues(tail, func(rec []string) error {
+				if err := checkContext(ctx); err != nil {
+					return err
+				}
+				return write(names, rec)
+			})
+		} else {
+			if names != nil {
+				if err := write(names, nil); err != nil {
+					return rows, found, err
+				}
+			}
+			err = d.copyRows(stmt.table, func(line []byte, end bool) error {
+				if end {
+					return nil
+				}
+				data := strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
+				if strings.Count(data, "\t") >= 1024 {
+					return errors.New("COPY exceeds 1024 columns")
+				}
+				fields := strings.Split(data, "\t")
+				for i, value := range fields {
+					fields[i] = decodeCopyField(value)
+					if !utf8.ValidString(fields[i]) {
+						return fmt.Errorf("COPY column %d is not valid UTF-8", i+1)
+					}
+				}
+				return write(names, fields)
+			})
+		}
+		if err != nil {
+			return rows, found, fmt.Errorf("at byte %d: %w", stmt.start, err)
 		}
 	}
-	if inCopy {
-		return rows, found, fmt.Errorf("truncated COPY block for table %q: missing \\. terminator", copyTable)
-	}
-	if collecting {
-		return rows, found, fmt.Errorf("truncated INSERT statement for table %q: missing complete statement terminator", matchedTable)
-	}
 	cw.Flush()
-	if cwErr := cw.Error(); cwErr != nil {
-		return rows, found, cwErr
-	}
-	return rows, found, nil
+	return rows, found, cw.Error()
 }
 
-// decodeCopyField preserves PostgreSQL's \N null marker in the CSV instead of
-// collapsing it into an empty field. A real text value equal to "\N" is
-// emitted as "\\N", retaining the same marker/escape distinction PostgreSQL
-// COPY text uses and making null versus empty versus literal-\N reversible.
 func decodeCopyField(raw string) string {
-	if raw == `\N` {
-		return `\N`
+	if raw == "\\N" {
+		return raw
 	}
-	value := pgUnescape(raw)
-	if value == `\N` {
-		return `\\N`
-	}
-	return value
-}
-
-func normTable(s string) string {
-	s = strings.TrimSpace(s)
-	s = strings.ReplaceAll(s, `"`, "")
-	s = strings.ReplaceAll(s, "`", "")
-	return strings.ToLower(s)
-}
-
-func lastSegment(s string) string {
-	if i := strings.LastIndex(s, "."); i >= 0 {
-		return s[i+1:]
-	}
-	return s
-}
-
-// tableMatches requires exact identity for a qualified request. A bare request
-// may match a qualified dump table; the caller detects ambiguity across schemas.
-func tableMatches(copyName, want string) bool {
-	c := normTable(copyName)
-	if strings.Contains(want, ".") {
-		return c == want
-	}
-	return lastSegment(c) == want
-}
-
-func parseCopyCols(s string) []string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil
-	}
-	parts := strings.Split(s, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		out = append(out, strings.Trim(strings.TrimSpace(p), `"`))
-	}
-	return out
+	return escapeNullMarker(pgUnescape(raw))
 }
 
 // pgUnescape decodes PostgreSQL COPY text-format backslash escapes.

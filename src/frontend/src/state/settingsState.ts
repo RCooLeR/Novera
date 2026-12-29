@@ -8,6 +8,7 @@ interface AuthoritativeSettingsState {
   llmAPIKeyStatus: LLMCredentialState;
   llmAPIKeyStatusMessage: string;
   llmAPIKeyAvailable: boolean;
+  credentialResetAvailable: boolean;
 }
 
 function isLLMCredentialState(value: unknown): value is LLMCredentialState {
@@ -17,6 +18,7 @@ function isLLMCredentialState(value: unknown): value is LLMCredentialState {
 export async function loadAuthoritativeSettingsState(): Promise<AuthoritativeSettingsState> {
   const settings = await Settings.Load();
   let settingsError: string | null = null;
+  let credentialResetAvailable = false;
   let llmAPIKeyStatus: LLMCredentialState = "unavailable";
   let llmAPIKeyStatusMessage = "Credential storage status could not be verified.";
   try {
@@ -32,6 +34,7 @@ export async function loadAuthoritativeSettingsState(): Promise<AuthoritativeSet
       const status = await Settings.GetLLMAPIKeyStatus();
       if (isLLMCredentialState(status.state)) {
         llmAPIKeyStatus = status.state;
+        credentialResetAvailable = status.state === "unavailable" && status.resetAvailable === true;
         llmAPIKeyStatusMessage = typeof status.message === "string" ? status.message : "";
       }
     } catch {
@@ -59,6 +62,7 @@ export async function loadAuthoritativeSettingsState(): Promise<AuthoritativeSet
     llmAPIKeyStatus,
     llmAPIKeyStatusMessage,
     llmAPIKeyAvailable: llmAPIKeyStatus === "verified",
+    credentialResetAvailable,
   };
 }
 

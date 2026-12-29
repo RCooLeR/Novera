@@ -1,28 +1,34 @@
 package agent
 
 import (
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
 	"novera/internal/workspace"
 )
 
-// rollbackMaxFileBytes caps the size of a file we snapshot for undo. A mutation
-// touching a larger file is still performed, but isn't journaled (rollback would
-// otherwise pin large buffers in memory); the tool result notes this.
+// Refuse mutations that cannot be captured within the per-file undo budget.
 const rollbackMaxFileBytes = 8 << 20 // 8 MiB
 
-// rollbackMaxEntries bounds the in-memory undo ring.
-const rollbackMaxEntries = 50
+// Limit both small edits and the total memory retained by larger snapshots.
+const (
+	rollbackMaxEntries = 50
+	rollbackMaxBytes   = 64 << 20
+)
 
 // fileSnap is the prior state of one path before a mutation: its bytes, or a
 // marker that it did not exist (so undo deletes a created file).
 type fileSnap struct {
-	path    string
-	existed bool
-	data    []byte
+	path   string
+	before string // SHA-256 or empty for a missing entry
+	after  string
+	data   []byte
 }
 
 // RollbackEntry is one undoable mutation, surfaced to the model via list_rollbacks.
@@ -33,7 +39,10 @@ type RollbackEntry struct {
 	Label string   `json:"label"`
 	Files []string `json:"files"`
 
-	snaps []fileSnap // prior states, restored on rollback (not serialized)
+	taskID     string
+	snaps      []fileSnap // prior states, restored on rollback (not serialized)
+	root       string
+	generation uint64
 }
 
 // rollbackJournal is an in-memory ring of recent mutation snapshots so the agent
@@ -41,17 +50,16 @@ type RollbackEntry struct {
 // restart) — an undo facility, not durable version history.
 type rollbackJournal struct {
 	mu      sync.Mutex
+	taskID  string
 	entries []RollbackEntry // oldest..newest
 	seq     int
 }
 
 func newRollbackJournal() *rollbackJournal { return &rollbackJournal{} }
 
-// snapshot records the current state of every path as one undo point. Call it
-// before performing the mutation. Snapshotting is deliberately all-or-nothing:
-// a mutation that promises undo must not proceed when any prior state cannot be
-// captured within the bounded in-memory budget.
+// snapshot prepares an unpublished undo point. Only commit may publish it.
 func (j *rollbackJournal) snapshot(ws *workspace.Service, tool, label string, paths ...string) (RollbackEntry, error) {
+	root, generation := workspace.ApprovalWorkspaceIdentity(ws)
 	snaps := make([]fileSnap, 0, len(paths))
 	display := make([]string, 0, len(paths))
 	for _, p := range paths {
@@ -59,74 +67,183 @@ func (j *rollbackJournal) snapshot(ws *workspace.Service, tool, label string, pa
 		if err != nil {
 			return RollbackEntry{}, fmt.Errorf("cannot create undo snapshot for %q: %w; mutation was not performed", p, err)
 		}
-		snaps = append(snaps, fileSnap{path: p, existed: existed, data: data})
+		snaps = append(snaps, fileSnap{path: p, before: fileRevision(data, existed), data: data})
 		display = append(display, p)
+	}
+	return RollbackEntry{
+		root:       root,
+		generation: generation,
+		Tool:       tool,
+		Label:      label,
+		Files:      display,
+		snaps:      snaps,
+	}, nil
+}
+
+func fileRevision(data []byte, existed bool) string {
+	if !existed {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func (s *Service) writeReviewedText(approved approvalIntentState, tool, path, content string) (RollbackEntry, error) {
+	fc, err := s.readAgentFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return RollbackEntry{}, err
+	}
+	if fc.Binary || fc.TooLarge {
+		return RollbackEntry{}, errors.New("cannot write a binary or oversized file")
+	}
+	if tool == "append_file" {
+		content = fc.Content + content
+	}
+	return s.commitText(approved, tool, path, content, fc)
+}
+
+func (s *Service) commitText(approved approvalIntentState, tool, path, content string, fc workspace.FileContent) (RollbackEntry, error) {
+	if err := checkRevision(approved.resources, path, fc.Revision); err != nil {
+		return RollbackEntry{}, err
+	}
+	data, err := workspace.EncodeFileText(content, fc.Encoding)
+	if err != nil {
+		return RollbackEntry{}, err
+	}
+	e, err := s.rollback.snapshot(s.ws, tool, tool+" "+path, path)
+	if err != nil {
+		return RollbackEntry{}, err
+	}
+	return s.rollback.commit(s.ws, approved, e, data)
+}
+
+func checkRevision(resources []workspace.ApprovalResourceIdentity, path, revision string) error {
+	for _, resource := range resources {
+		if resource.Path == filepath.ToSlash(path) {
+			if resource.State == "missing" && revision == "" ||
+				resource.State == "file-sha256" && resource.Revision == revision {
+				return nil
+			}
+			break
+		}
+	}
+	return fmt.Errorf("%q differs from the approved file: %w", path, workspace.ErrStale)
+}
+
+// commit derives the expected result from the operation, never from a later
+// read that could accidentally adopt another writer's changes as our own.
+func (j *rollbackJournal) commit(ws *workspace.Service, approved approvalIntentState, e RollbackEntry, data []byte) (RollbackEntry, error) {
+	if e.root != approved.workspaceRoot || e.generation != approved.workspaceGeneration {
+		return RollbackEntry{}, workspace.ErrWorkspaceChanged
+	}
+	for _, snap := range e.snaps {
+		if err := checkRevision(approved.resources, snap.path, snap.before); err != nil {
+			return RollbackEntry{}, err
+		}
+	}
+	source := &e.snaps[0]
+	change := workspace.FileMutation{Path: source.path, Revision: source.before}
+	switch e.Tool {
+	case "move_file":
+		dest := &e.snaps[1]
+		if dest.before != "" {
+			return RollbackEntry{}, os.ErrExist
+		}
+		change.MoveTo = dest.path
+		dest.after = source.before
+	case "delete_file":
+		change.Delete = true
+	default:
+		change.Data = data
+		source.after = fileRevision(data, true)
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if err := workspace.ApplyFileMutation(ws, e.root, e.generation, change); err != nil {
+		return RollbackEntry{}, err
+	}
+	e.taskID = j.taskID
 	j.seq++
-	e := RollbackEntry{
-		ID:    fmt.Sprintf("rb-%d", j.seq),
-		Time:  time.Now().Format(time.RFC3339),
-		Tool:  tool,
-		Label: label,
-		Files: display,
-		snaps: snaps,
-	}
-	j.entries = append(j.entries, e)
-	if len(j.entries) > rollbackMaxEntries {
-		j.entries = j.entries[len(j.entries)-rollbackMaxEntries:]
-	}
+	e.ID = fmt.Sprintf("rb-%d", j.seq)
+	e.Time = time.Now().Format(time.RFC3339)
+	j.retainLocked(e)
 	return e, nil
 }
 
+func (j *rollbackJournal) retainLocked(e RollbackEntry) {
+	// A move is reversed by renaming the destination. No copy is needed.
+	if e.Tool == "move_file" {
+		for i := range e.snaps {
+			e.snaps[i].data = nil
+		}
+	}
+	j.entries = append(j.entries, e)
+	remaining := rollbackMaxBytes
+	for i := len(j.entries) - 1; i >= 0; i-- {
+		entry := j.entries[i]
+		for _, snap := range entry.snaps {
+			remaining -= cap(snap.data)
+		}
+		if remaining < 0 || len(j.entries)-i > rollbackMaxEntries ||
+			entry.root != e.root || entry.generation != e.generation {
+			j.entries = slices.Delete(j.entries, 0, i+1)
+			return
+		}
+	}
+}
+
 // list returns undo points, newest first.
-func (j *rollbackJournal) list() []RollbackEntry {
+func (j *rollbackJournal) list(ws *workspace.Service) []RollbackEntry {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	out := make([]RollbackEntry, len(j.entries))
-	copy(out, j.entries)
-	for i, k := 0, len(out)-1; i < k; i, k = i+1, k-1 {
-		out[i], out[k] = out[k], out[i]
+	root, generation := workspace.ApprovalWorkspaceIdentity(ws)
+	var out []RollbackEntry
+	for i := len(j.entries) - 1; i >= 0; i-- {
+		if e := j.entries[i]; e.root == root && e.generation == generation && e.taskID == j.taskID {
+			out = append(out, e)
+		}
 	}
 	return out
 }
 
-// rollback restores the snapshot with id (recreating, overwriting, or deleting
-// each recorded path to its prior state) and removes the entry on success.
+func (j *rollbackJournal) lookup(ws *workspace.Service, id string) (RollbackEntry, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	_, e, err := j.lookupLocked(ws, id)
+	return e, err
+}
+
+func (j *rollbackJournal) lookupLocked(ws *workspace.Service, id string) (int, RollbackEntry, error) {
+	root, generation := workspace.ApprovalWorkspaceIdentity(ws)
+	for i := range j.entries {
+		e := j.entries[i]
+		if e.ID == id && e.taskID == j.taskID {
+			if e.root != root || e.generation != generation {
+				return -1, RollbackEntry{}, workspace.ErrWorkspaceChanged
+			}
+			return i, e, nil
+		}
+	}
+	return -1, RollbackEntry{}, fmt.Errorf("no rollback point %q in the current workspace", id)
+}
+
+// rollback inverts a move with one exclusive rename so a recreated source
+// or a changed destination cannot cause a partial two-file restore.
 func (j *rollbackJournal) rollback(ws *workspace.Service, id string) (RollbackEntry, error) {
 	j.mu.Lock()
-	idx := -1
-	for i := range j.entries {
-		if j.entries[i].ID == id {
-			idx = i
-			break
-		}
+	defer j.mu.Unlock()
+	idx, e, err := j.lookupLocked(ws, id)
+	if err != nil {
+		return RollbackEntry{}, err
 	}
-	if idx < 0 {
-		j.mu.Unlock()
-		return RollbackEntry{}, fmt.Errorf("no rollback point %q (it may have aged out of the undo history)", id)
+	snap := e.snaps[0]
+	change := workspace.FileMutation{Path: snap.path, Revision: snap.after, Delete: snap.before == "", Data: snap.data}
+	if e.Tool == "move_file" {
+		dest := e.snaps[1]
+		change = workspace.FileMutation{Path: dest.path, Revision: dest.after, MoveTo: snap.path}
 	}
-	e := j.entries[idx]
-	j.mu.Unlock()
-
-	for _, s := range e.snaps {
-		if s.existed {
-			if err := workspace.WriteRaw(ws, s.path, s.data); err != nil {
-				return RollbackEntry{}, err
-			}
-		} else if err := ws.Delete(s.path); err != nil && !os.IsNotExist(err) {
-			return RollbackEntry{}, err
-		}
+	if err := workspace.ApplyFileMutation(ws, e.root, e.generation, change); err != nil {
+		return RollbackEntry{}, err
 	}
-
-	j.mu.Lock()
-	for i := range j.entries {
-		if j.entries[i].ID == id {
-			j.entries = append(j.entries[:i], j.entries[i+1:]...)
-			break
-		}
-	}
-	j.mu.Unlock()
+	j.entries = slices.Delete(j.entries, idx, idx+1)
 	return e, nil
 }

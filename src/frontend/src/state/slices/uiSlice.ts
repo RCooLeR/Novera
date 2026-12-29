@@ -3,32 +3,30 @@ import {
   Workspace,
   Agent,
   Jobs,
-  Artifacts,
   errMessage,
   type DiagnosticsResult,
   type AuditEntry,
   type Job,
-  type Artifact,
 } from "../../api/services";
-import { activeResourceCapabilities } from "../../lib/workspace/resourceCapabilities";
-import type { ViewId, StatusKind, Status, State } from "../storeTypes";
-import { workspaceFileStateGeneration, jobsListRequests, artifactListRequests, auditLogRequests } from "../operations";
-import { canReportWorkspaceDiagnostic, clamp } from "../reconcile";
+import type { StatusKind, Status, State } from "../storeTypes";
+import {
+  workspaceFileStateGeneration,
+  jobsListRequests,
+  auditLogRequests,
+  diagnosticsRequests,
+  fileIndexRequests,
+} from "../operations";
+import { canReportWorkspaceDiagnostic } from "../reconcile";
 
 export interface UiSlice {
   aboutOpen: boolean; // Help → About Novera dialog
+  quitReviewOpen: boolean;
+  settingsOpen: boolean;
   // ui
-  view: ViewId;
-  sidebarVisible: boolean;
   panelVisible: boolean;
   panelMounted: boolean; // stays true after first open so the terminal PTY survives toggles
   panelTab: "terminal" | "problems" | "jobs";
   jobs: Job[];
-  artifacts: Artifact[];
-  artifactsError: string | null;
-  sidebarWidth: number;
-  assistantWidth: number;
-  panelHeight: number;
   paletteOpen: boolean;
   paletteMode: "files" | "commands";
   allFiles: string[];
@@ -36,34 +34,33 @@ export interface UiSlice {
   auditOpen: boolean;
   auditEntries: AuditEntry[];
   auditLoading: boolean;
+  auditError: string;
   allFilesError: string | null; // last ListAllFiles failure, for an indexing-error UI
   diagnostics: DiagnosticsResult | null;
+  diagnosticsError: string | null;
   loadingDiagnostics: boolean;
   status: Status | null;
   openAbout: () => void;
   closeAbout: () => void;
+  openQuitReview: () => void;
+  closeQuitReview: () => void;
+  openSettings: () => void;
+  closeSettings: () => void;
   // actions — ui
-  setView: (v: ViewId) => void;
-  toggleSidebar: () => void;
   togglePanel: () => void;
   openPalette: (mode: "files" | "commands") => void;
   closePalette: () => void;
   openAuditLog: () => Promise<void>;
   closeAuditLog: () => void;
+  clearAuditLog: () => Promise<void>;
   loadAllFiles: () => Promise<void>;
   setPanelTab: (tab: "terminal" | "problems" | "jobs") => void;
   loadJobs: () => Promise<void>;
   cancelJob: (id: string) => Promise<void>;
   clearFinishedJobs: () => Promise<void>;
-  loadArtifacts: () => Promise<void>;
-  setArtifactArchived: (id: string, archived: boolean) => Promise<void>;
-  deleteArtifact: (id: string) => Promise<void>;
-  saveActiveAsArtifact: (kind: string) => Promise<void>;
+  cancelDiagnostics: () => void;
   runDiagnostics: () => Promise<void>;
   showProblems: () => void;
-  resizeSidebar: (delta: number) => void;
-  resizeAssistant: (delta: number) => void;
-  resizePanel: (delta: number) => void;
   setStatus: (message: string, kind?: StatusKind) => void;
   dismissStatus: () => void;
 }
@@ -72,45 +69,50 @@ let statusTimer: ReturnType<typeof setTimeout> | undefined;
 
 export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) => ({
   aboutOpen: false,
-  view: "explorer",
-  sidebarVisible: true,
+  quitReviewOpen: false,
+  settingsOpen: false,
   panelVisible: false,
   panelMounted: false,
   panelTab: "terminal",
   jobs: [],
-  artifacts: [],
-  artifactsError: null,
-  sidebarWidth: 280,
-  assistantWidth: 360,
-  panelHeight: 240,
   paletteOpen: false,
   auditOpen: false,
   auditEntries: [],
   auditLoading: false,
+  auditError: "",
   paletteMode: "files",
   allFiles: [],
   loadingAllFiles: false,
   allFilesError: null,
   diagnostics: null,
+  diagnosticsError: null,
   loadingDiagnostics: false,
   status: null,
 
   openAbout: () => set({ aboutOpen: true }),
   closeAbout: () => set({ aboutOpen: false }),
+  openQuitReview: () => set({ quitReviewOpen: true }),
+  closeQuitReview: () => set({ quitReviewOpen: false }),
+  openSettings: () => set({ settingsOpen: true }),
+  closeSettings: () => set({ settingsOpen: false }),
 
-  setView: (v: ViewId) => set({ view: v }),
-  toggleSidebar: () => set((st) => ({ sidebarVisible: !st.sidebarVisible })),
-  togglePanel: () => set((st) => ({ panelVisible: !st.panelVisible, panelMounted: st.panelMounted || !st.panelVisible })),
+  togglePanel: () => set((st) => ({
+    panelVisible: !st.panelVisible, panelMounted: true, activePane: "workspace", sidebarDrawerOpen: false,
+  })),
 
   openPalette: (mode) => {
-    set({ paletteOpen: true, paletteMode: mode });
-    if (mode === "files" && get().allFiles.length === 0) void get().loadAllFiles();
+    if (mode === "commands") fileIndexRequests.invalidate();
+    set({ paletteOpen: true, paletteMode: mode, loadingAllFiles: false });
+    if (mode === "files") void get().loadAllFiles();
   },
-  closePalette: () => set({ paletteOpen: false }),
+  closePalette: () => {
+    fileIndexRequests.invalidate();
+    set({ paletteOpen: false, loadingAllFiles: false });
+  },
 
   openAuditLog: async () => {
     const request = auditLogRequests.begin();
-    set({ auditOpen: true, auditLoading: true });
+    set({ auditOpen: true, auditLoading: true, auditError: "" });
     try {
       const entries = await Agent.AuditLog(500);
       if (auditLogRequests.isCurrent(request) && get().auditOpen) {
@@ -118,9 +120,21 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
       }
     } catch (e) {
       if (auditLogRequests.isCurrent(request) && get().auditOpen) {
-        set({ auditLoading: false });
-        get().setStatus(errMessage(e), "error");
+        set({ auditLoading: false, auditEntries: [], auditError: errMessage(e) });
       }
+    }
+  },
+  clearAuditLog: async () => {
+    if (get().auditLoading || get().chatStreaming || !get().auditOpen) return;
+    const request = auditLogRequests.begin();
+    set({ auditLoading: true });
+    try {
+      await Agent.ClearAuditLog();
+      if (auditLogRequests.isCurrent(request)) set({ auditEntries: [] });
+    } catch (error) {
+      get().setStatus(errMessage(error), "error");
+    } finally {
+      if (auditLogRequests.isCurrent(request)) set({ auditLoading: false });
     }
   },
   closeAuditLog: () => {
@@ -175,120 +189,39 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
     }
   },
 
-  loadArtifacts: async () => {
-    const workspaceInstanceId = get().workspaceInstanceId;
-    if (!get().isOpen || get().workspaceTransitioning) {
-      artifactListRequests.invalidate();
-      set({ artifacts: [], artifactsError: null });
-      return;
-    }
-    const request = artifactListRequests.begin();
-    try {
-      const artifacts = await Artifacts.ListArtifacts();
-      const st = get();
-      if (
-        artifactListRequests.isCurrent(request) &&
-        st.workspaceInstanceId === workspaceInstanceId &&
-        !st.workspaceTransitioning
-      ) {
-        set({ artifacts, artifactsError: null });
-      }
-    } catch (e) {
-      const st = get();
-      if (
-        artifactListRequests.isCurrent(request) &&
-        st.workspaceInstanceId === workspaceInstanceId &&
-        !st.workspaceTransitioning
-      ) {
-        const message = errMessage(e);
-        // Never retain actionable rows from an earlier successful load after
-        // the registry has failed integrity validation.
-        set({ artifacts: [], artifactsError: message });
-        st.setStatus(message, "error");
-      }
-    }
-  },
-  setArtifactArchived: async (id: string, archived: boolean) => {
-    const workspaceInstanceId = get().workspaceInstanceId;
-    if (!canReportWorkspaceDiagnostic(get(), workspaceInstanceId)) return;
-    try {
-      await Artifacts.SetArchived(id, archived);
-      if (canReportWorkspaceDiagnostic(get(), workspaceInstanceId)) await get().loadArtifacts();
-    } catch (e) {
-      if (canReportWorkspaceDiagnostic(get(), workspaceInstanceId)) get().setStatus(errMessage(e), "error");
-    }
-  },
-  deleteArtifact: async (id: string) => {
-    const workspaceInstanceId = get().workspaceInstanceId;
-    if (!canReportWorkspaceDiagnostic(get(), workspaceInstanceId)) return;
-    try {
-      await Artifacts.DeleteArtifact(id);
-      if (canReportWorkspaceDiagnostic(get(), workspaceInstanceId)) await get().loadArtifacts();
-    } catch (e) {
-      if (canReportWorkspaceDiagnostic(get(), workspaceInstanceId)) get().setStatus(errMessage(e), "error");
-    }
-  },
-  // Register the active editor file as an artifact (manual, user-driven producer).
-  saveActiveAsArtifact: async (kind: string) => {
-    const workspaceInstanceId = get().workspaceInstanceId;
-    if (!canReportWorkspaceDiagnostic(get(), workspaceInstanceId)) return;
-    const resource = activeResourceCapabilities(get().tabs, get().activePath);
-    const tab = resource.resource;
-    if (!resource.realFile || !resource.path || !tab) {
-      get().setStatus("Open a file to save it as an artifact", "error");
-      return;
-    }
-    try {
-      await Artifacts.CreateArtifact({
-        id: "",
-        kind,
-        title: tab.name,
-        path: resource.path,
-        tool: "manual",
-        note: "",
-        sources: [],
-        createdAt: 0,
-        updatedAt: 0,
-        archived: false,
-        stale: false,
-        missing: false,
-      });
-      if (!canReportWorkspaceDiagnostic(get(), workspaceInstanceId)) return;
-      await get().loadArtifacts();
-      if (canReportWorkspaceDiagnostic(get(), workspaceInstanceId)) {
-        get().setStatus(`Saved ${tab.name} as a ${kind} artifact`, "success");
-      }
-    } catch (e) {
-      if (canReportWorkspaceDiagnostic(get(), workspaceInstanceId)) get().setStatus(errMessage(e), "error");
-    }
+  cancelDiagnostics: () => {
+    diagnosticsRequests.invalidate();
+    set({ diagnostics: null, diagnosticsError: "Scan stopped.", loadingDiagnostics: false });
   },
   runDiagnostics: async () => {
     const requested = get();
     if (!requested.isOpen) {
-      set({ diagnostics: null });
+      set({ diagnostics: null, diagnosticsError: null });
       return;
     }
     if (requested.workspaceTransitioning) return;
     const workspaceInstanceId = requested.workspaceInstanceId;
     const fileGeneration = workspaceFileStateGeneration;
-    const isCurrent = () => canReportWorkspaceDiagnostic(get(), workspaceInstanceId);
-    set({ loadingDiagnostics: true });
+    const request = diagnosticsRequests.begin();
+    const isCurrent = () => diagnosticsRequests.isCurrent(request) && canReportWorkspaceDiagnostic(get(), workspaceInstanceId);
+    set({ loadingDiagnostics: true, diagnosticsError: null });
     try {
-      const d = await Workspace.Diagnostics();
+      const d = await diagnosticsRequests.track(request, Workspace.Diagnostics());
       if (isCurrent() && workspaceFileStateGeneration === fileGeneration) set({ diagnostics: d });
     } catch (e) {
-      if (isCurrent() && workspaceFileStateGeneration === fileGeneration) get().setStatus(errMessage(e), "error");
+      if (isCurrent() && workspaceFileStateGeneration === fileGeneration) set({ diagnostics: null, diagnosticsError: errMessage(e) });
     } finally {
-      if (isCurrent()) set({ loadingDiagnostics: false });
+      if (isCurrent()) {
+        set({ loadingDiagnostics: false });
+        if (workspaceFileStateGeneration !== fileGeneration) {
+          set({ diagnostics: null, diagnosticsError: "Workspace files changed during the scan. Run the scan again." });
+        }
+      }
     }
   },
   showProblems: () => {
-    set({ panelVisible: true, panelMounted: true, panelTab: "problems" });
-    if (!get().diagnostics) void get().runDiagnostics();
+    set({ panelVisible: true, panelMounted: true, panelTab: "problems", activePane: "workspace", sidebarDrawerOpen: false });
   },
-  resizeSidebar: (delta) => set((st) => ({ sidebarWidth: clamp(st.sidebarWidth + delta, 180, 640) })),
-  resizeAssistant: (delta) => set((st) => ({ assistantWidth: clamp(st.assistantWidth - delta, 260, 720) })),
-  resizePanel: (delta) => set((st) => ({ panelHeight: clamp(st.panelHeight - delta, 120, 640) })),
   loadAllFiles: async () => {
     const requested = get();
     if (!requested.isOpen) {
@@ -298,10 +231,11 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
     if (requested.workspaceTransitioning) return;
     const workspaceInstanceId = requested.workspaceInstanceId;
     const fileGeneration = workspaceFileStateGeneration;
-    const isCurrent = () => canReportWorkspaceDiagnostic(get(), workspaceInstanceId);
+    const request = fileIndexRequests.begin();
+    const isCurrent = () => fileIndexRequests.isCurrent(request) && canReportWorkspaceDiagnostic(get(), workspaceInstanceId);
     set({ loadingAllFiles: true, allFilesError: null });
     try {
-      const files = await Workspace.ListAllFiles();
+      const files = await fileIndexRequests.track(request, Workspace.ListAllFiles());
       if (isCurrent() && workspaceFileStateGeneration === fileGeneration) {
         set({ allFiles: files, loadingAllFiles: false });
       }
@@ -311,7 +245,9 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
         get().setStatus(errMessage(e), "error");
       }
     } finally {
-      if (isCurrent() && workspaceFileStateGeneration !== fileGeneration) set({ loadingAllFiles: false });
+      if (isCurrent() && workspaceFileStateGeneration !== fileGeneration) {
+        set({ loadingAllFiles: false, allFilesError: "Workspace files changed during indexing." });
+      }
     }
   },
 

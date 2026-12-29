@@ -1,4 +1,5 @@
 import type { AgentEvent, PlanStatus, PlanStep } from "../state/store";
+import type { ToolOutcome } from "../state/storeTypes";
 import type { AppMenuAction } from "./menuActions";
 
 function completeMenuActions<const T extends readonly AppMenuAction[]>(
@@ -10,9 +11,13 @@ function completeMenuActions<const T extends readonly AppMenuAction[]>(
 const MENU_ACTIONS = new Set<AppMenuAction>(
   completeMenuActions([
     "open_folder",
+    "close_folder",
     "new_file",
     "new_folder",
     "save",
+    "save_all",
+    "save_as",
+    "save_copy",
     "quit",
     "edit_undo",
     "edit_redo",
@@ -23,6 +28,7 @@ const MENU_ACTIONS = new Set<AppMenuAction>(
     "format_document",
     "palette",
     "quickopen",
+    "view_tasks",
     "view_explorer",
     "view_search",
     "view_git",
@@ -33,6 +39,10 @@ const MENU_ACTIONS = new Set<AppMenuAction>(
     "toggle_sidebar",
     "toggle_panel",
     "toggle_assistant",
+    "layout_conversation",
+    "layout_workspace",
+    "layout_workspace_only",
+    "layout_reset",
     "tool_csv_schema",
     "tool_csv_to_sql",
     "tool_dump_analyze",
@@ -46,6 +56,7 @@ const MENU_ACTIONS = new Set<AppMenuAction>(
 );
 const AGENT_EVENT_TYPES = new Set([
   "assistant_text",
+  "audit_warning",
   "tool_call",
   "approval_request",
   "continue_request",
@@ -59,6 +70,10 @@ const PLAN_STATUSES = new Set<PlanStatus>(["todo", "in_progress", "done"]);
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
+
+const toolOutcomes: ReadonlySet<string> = new Set<ToolOutcome>([
+  "success", "error", "denied", "timed_out", "canceled", "stale", "skipped",
+]);
 
 export function eventPayload(data: unknown): unknown {
   return Array.isArray(data) ? data[0] : data;
@@ -198,6 +213,7 @@ function nonNegativeSafeInteger(value: unknown): value is number {
 
 function hasRequiredAgentFields(value: Record<string, unknown>): boolean {
   switch (value.type) {
+    case "audit_warning":
     case "assistant_text":
     case "error":
       return nonEmptyString(value.text);
@@ -238,12 +254,14 @@ export function parseAgentEvent(data: unknown): AgentEvent | null {
     !optionalBoolean(value.rolledBack) ||
     !optionalString(value.text) ||
     !optionalString(value.callId) ||
+    !optionalString(value.taskId) ||
     !optionalString(value.tool) ||
     !optionalString(value.args) ||
     !optionalString(value.intent) ||
     !optionalString(value.intentDigest) ||
     !optionalString(value.expiresAt) ||
     !optionalString(value.result) ||
+    (value.outcome !== undefined && (typeof value.outcome !== "string" || !toolOutcomes.has(value.outcome))) ||
     !hasRequiredAgentFields(value)
   ) {
     return null;
@@ -256,12 +274,14 @@ export function parseAgentEvent(data: unknown): AgentEvent | null {
   if (typeof value.rolledBack === "boolean") result.rolledBack = value.rolledBack;
   if (typeof value.text === "string") result.text = value.text;
   if (typeof value.callId === "string") result.callId = value.callId;
+  if (typeof value.taskId === "string") result.taskId = value.taskId;
   if (typeof value.tool === "string") result.tool = value.tool;
   if (typeof value.args === "string") result.args = value.args;
   if (typeof value.intent === "string") result.intent = value.intent;
   if (typeof value.intentDigest === "string") result.intentDigest = value.intentDigest;
   if (typeof value.expiresAt === "string") result.expiresAt = value.expiresAt;
   if (typeof value.result === "string") result.result = value.result;
+  if (typeof value.outcome === "string") result.outcome = value.outcome as ToolOutcome;
   if (value.plan !== undefined) result.plan = parsedPlan;
   return result;
 }

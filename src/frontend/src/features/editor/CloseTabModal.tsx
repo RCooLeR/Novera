@@ -8,6 +8,8 @@ import { useDialogFocus } from "../../hooks/useDialogFocus";
 export default function CloseTabModal() {
   const path = useStore((state) => state.pendingTabClose);
   const saving = useStore((state) => state.pendingTabCloseSaving);
+  const error = useStore((state) => state.pendingTabCloseError);
+  const setActive = useStore((state) => state.setActive);
   const tab = useStore((state) => state.tabs.find((item) => item.path === state.pendingTabClose) ?? null);
   const confirmCloseTab = useStore((state) => state.confirmCloseTab);
   const cancelCloseTab = useStore((state) => state.cancelCloseTab);
@@ -28,28 +30,34 @@ export default function CloseTabModal() {
         aria-busy={saving}
         onMouseDown={(event) => event.stopPropagation()}
       >
-        <div className="modal__title">
-          {largeFileDirty
-            ? `Discard staged edits to ${tab?.name ?? "this file"}?`
-            : `Save changes to ${tab?.name ?? "this file"}?`}
-        </div>
+        <div className="modal__title">Unsaved changes</div>
         <div className="modal__text">
-          {largeFileDirty
-            ? "Return to the editor to save these edits as a new copy. Discard & Close is explicit and cannot be undone."
-            : "Your changes will be lost if you don't save them."}
+          <code>{tab?.recovery ? tab.name : path}</code>{" "}
+          {largeFileDirty ? "has staged edits. Save a copy in the editor or discard the edits permanently."
+            : tab?.recovery ? "is an unsaved recovery draft. Use Save As in the editor to keep it."
+            : tab?.staleOnDisk ? "changed on disk. Review the file in the editor before saving."
+            : "has unsaved changes. Your changes will be lost if you don’t save them."}
         </div>
+        {error && <div className="modal__error" role="alert">{error}</div>}
         <div className="modal__actions">
-          {!largeFileDirty && (
-            <button className="btn btn--primary" disabled={saving} onClick={() => void confirmCloseTab(true)}>
-              {saving ? "Saving…" : "Save & Close"}
-            </button>
-          )}
-          <button className="btn btn--danger" disabled={saving} onClick={() => void confirmCloseTab(false)}>
-            {largeFileDirty ? (saving ? "Discarding…" : "Discard & Close") : "Don't Save"}
-          </button>
           <button ref={cancelRef} className="btn" disabled={saving} onClick={cancelCloseTab}>
             Cancel
           </button>
+          <button className={largeFileDirty ? "btn btn--danger" : "btn"} disabled={saving} onClick={() => void confirmCloseTab(false)}>
+            {largeFileDirty ? (saving ? "Discarding…" : "Discard & Close") : "Don't Save"}
+          </button>
+          {!largeFileDirty && (tab?.staleOnDisk || tab?.recovery ? (
+            <button className="btn btn--primary" disabled={saving} onClick={() => {
+              cancelCloseTab();
+              setActive(path);
+            }}>
+              Review File
+            </button>
+          ) : (
+            <button className="btn btn--primary" disabled={saving} onClick={() => void confirmCloseTab(true)}>
+              {saving ? "Saving…" : "Save & Close"}
+            </button>
+          ))}
         </div>
       </div>
     </div>

@@ -8,6 +8,83 @@ import (
 	"testing"
 )
 
+func TestAnalyzeMaskedRunsKeepStatementOffsetsAcrossWindows(t *testing.T) {
+	const first = "INSERT INTO logs VALUES ('"
+	const next = "RePlAcE INTO logs VALUES (2);"
+	quoted := strings.Repeat("a", 64*1024-len(first)-1) + "\\';\r\n''  INSERT INTO hidden VALUES (1);"
+	stmt := first + quoted + "');"
+	gap := "\n/*" + strings.Repeat("masked ; ", 2000) + "*/   \n"
+	input := stmt + gap + next
+	for _, size := range []int{1023, analyzerCarrySize + 7, 64 * 1024, len(input)} {
+		summary, err := Analyze(t.Context(), memReader{data: []byte(input)}, Options{ChunkSize: size})
+		if err != nil {
+			t.Fatalf("chunk %d: %v", size, err)
+		}
+		if len(summary.Tables) != 1 || summary.Tables[0].Name != "logs" || len(summary.Tables[0].Regions) != 2 {
+			t.Fatalf("chunk %d: unexpected tables %+v", size, summary.Tables)
+		}
+		regions := summary.Tables[0].Regions
+		if regions[0].StartOffset != 0 || regions[0].EndOffset != int64(len(stmt)) ||
+			regions[1].StartOffset != int64(len(stmt)+len(gap)) || regions[1].EndOffset != int64(len(input)) {
+			t.Fatalf("chunk %d: unexpected regions %+v", size, regions)
+		}
+	}
+}
+
+func TestAnalyzePayloadStopsAtHazards(t *testing.T) {
+	// Put the first byte of each suffix just before the carry boundary.
+	prefix := "INSERT INTO logs VALUES (" + strings.Repeat("10, ", 100)
+	for _, tc := range []struct {
+		tail string
+		want error
+	}{
+		{"<<label>>);", ErrUnsupportedLexicalConstruct},
+		{"$tag$hidden$tag$);", ErrUnsupportedCompoundStatement},
+		{"INSERT INTO other VALUES (3);", ErrAmbiguousStatement},
+		{"\r\nDELIMITER $$\n", ErrUnsupportedDelimiter},
+		{"\n\\watch\n", ErrUnsupportedCompoundStatement},
+		{"col$tag$);", nil},
+	} {
+		src := memReader{data: []byte(prefix + tc.tail + strings.Repeat(" ", analyzerCarrySize))}
+		for _, size := range []int{analyzerCarrySize + len(prefix) + 1, len(src.data)} {
+			got, err := Analyze(t.Context(), src, Options{ChunkSize: size})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("tail %q, chunk %d: %v, want %v", tc.tail, size, err, tc.want)
+			}
+			if err != nil && !reflect.DeepEqual(got, Summary{}) {
+				t.Fatalf("partial result after %q: %+v", tc.tail, got)
+			}
+			if err == nil && (len(got.Tables) != 1 || len(got.Tables[0].Regions) != 1 ||
+				got.Tables[0].Regions[0].EndOffset != int64(len(prefix)+len(tc.tail))) {
+				t.Fatalf("lost identifier or terminator in %q: %+v", tc.tail, got)
+			}
+		}
+	}
+}
+
+func TestAnalyzeDefaultWindowMatchesExplicitLargeRead(t *testing.T) {
+	const head = "INSERT INTO logs VALUES ('"
+	// Split an escape at the lexer snapshot, with a false statement inside the string.
+	input := head + strings.Repeat("x", DefaultChunkBytes-analyzerCarrySize-len(head)-1) +
+		"\\';\r\nINSERT INTO hidden VALUES (1);');\n" + strings.Repeat(" ", analyzerCarrySize) +
+		"REPLACE INTO logs VALUES (2);"
+	src := memReader{data: []byte(input)}
+	want, err := Analyze(t.Context(), src, Options{ChunkSize: MaxChunkBytes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var progress []int64
+	got, err := Analyze(t.Context(), src, Options{Progress: func(p Progress) {
+		progress = append(progress, p.BytesProcessed)
+	}})
+	if err != nil || !reflect.DeepEqual(got, want) || len(got.Tables) != 1 || len(got.Tables[0].Regions) != 2 {
+		t.Fatalf("unexpected default result %+v, err %v, want %+v", got, err, want)
+	}
+	if !reflect.DeepEqual(progress, []int64{DefaultChunkBytes, int64(len(input))}) {
+		t.Fatalf("unexpected default read boundaries %v", progress)
+	}
+}
+
 func TestAnalyzeRecognizesMySQLInsertModifiersAndReplace(t *testing.T) {
 	statements := []struct {
 		prefix string
@@ -796,10 +873,35 @@ func TestAnalyzeRejectsInvalidUTF8IdentifierWithoutPartialSummary(t *testing.T) 
 	}
 }
 
+func TestAnalyzeRecognizesVersionedDumpClauses(t *testing.T) {
+	const source = "/*M!999999\\- enable the sandbox mode */\n-- MariaDB dump\n" +
+		"CREATE DATABASE /*!32312 IF NOT EXISTS*/ sample /*!40100 DEFAULT CHARACTER SET utf8 */;\n" +
+		"SET @@GLOBAL.GTID_PURGED=/*!80000 '+'*/ 'abcd';\n" +
+		"/*!50001 DROP VIEW IF EXISTS v */;\n/*!50001 CREATE VIEW v AS SELECT 1 */;\n" +
+		"CREATE TABLE logs (id int /*!80023 INVISIBLE */, FULLTEXT KEY f (note) /*!50100 WITH PARSER ngram */)\n" +
+		"/*!50100 PARTITION BY HASH (id) PARTITIONS 4 */;\n" +
+		"INSERT INTO logs VALUES (1);"
+	for _, chunk := range []int{1, 127, len(source)} {
+		got, err := Analyze(t.Context(), memReader{data: []byte(source)}, Options{ChunkSize: chunk})
+		if err != nil || len(got.Tables) != 1 || len(got.Tables[0].Regions) != 2 {
+			t.Fatalf("chunk %d: %+v, err %v", chunk, got, err)
+		}
+		region := got.Tables[0].Regions[0]
+		if source[region.StartOffset:region.EndOffset] != source[strings.Index(source, "CREATE TABLE"):strings.Index(source, "\nINSERT")] {
+			t.Fatalf("chunk %d: incomplete CREATE region %+v", chunk, region)
+		}
+	}
+}
+
 func TestAnalyzeExecutableCommentPolicy(t *testing.T) {
 	prefix := "CREATE TABLE retained (id int); INSERT INTO retained VALUES (1);\n"
 	for _, chunkSize := range []int{1, 2} {
 		for _, directive := range []string{
+			"/*M!999999\\- enable the sandbox mode INSERT INTO hidden VALUES (2) */;",
+			"CREATE TABLE t (i int) /*!50100 PARTITION BY x; INSERT INTO hidden VALUES (2) */;",
+			"CREATE TABLE t (i int) /*!50100 WITH PARSER x /* nested */ */;",
+			"CREATE TABLE t (i int) /*!50100 UNKNOWN x */;",
+			"/*!50001 CREATE VIEW v AS INSERT INTO hidden VALUES (2) */;",
 			"/*!50000 INSERT INTO hidden VALUES (2) */;",
 			"/*M!100100 INSERT INTO hidden VALUES (2) */;",
 			"/*!50000 SET @x=1; INSERT INTO hidden VALUES (2) */;",

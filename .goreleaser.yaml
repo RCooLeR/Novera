@@ -24,9 +24,9 @@ release:
   github:
     owner: RCooLeR
     name: Novera
-  draft: false
+  draft: true
   prerelease: auto
-  make_latest: true
+  make_latest: false
   mode: replace
   extra_files:
-    - glob: ./dist/release/*
+    - glob: '{{ .Env.NOVERA_RELEASE_ASSETS }}/*'

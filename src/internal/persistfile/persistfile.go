@@ -96,18 +96,12 @@ func WriteAtomic(path string, data []byte, perm os.FileMode) error {
 	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
 		return fmt.Errorf("%w: managed directory %q is linked or not a directory", ErrUnsafePath, dir)
 	}
-	f, err := os.CreateTemp(dir, ".novera-persist-*.tmp")
+	f, err := CreateStage(dir, ".novera-persist-*.tmp")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
-	closed := false
-	defer func() {
-		if !closed {
-			_ = f.Close()
-		}
-		_ = os.Remove(tmp)
-	}()
+	defer CleanupStage(f)()
 	if err := f.Chmod(perm); err != nil {
 		return err
 	}
@@ -117,10 +111,12 @@ func WriteAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := f.Sync(); err != nil {
 		return err
 	}
+	if err := KeepStage(f); err != nil {
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	closed = true
 	verify, err := Read(tmp, int64(len(data)))
 	if err != nil {
 		return fmt.Errorf("verify staged persistent file: %w", err)
@@ -133,7 +129,7 @@ func WriteAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	defer d.Close()
-	if err := os.Rename(tmp, path); err != nil {
+	if err := Rename(tmp, path); err != nil {
 		return err
 	}
 	if err := d.Sync(); err != nil && runtime.GOOS != "windows" {

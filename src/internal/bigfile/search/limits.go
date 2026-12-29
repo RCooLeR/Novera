@@ -68,7 +68,8 @@ func validateCollectRequest(patternBytes int, maxHits int, previewBytes int) err
 
 	// One result retains its match bytes plus both preview sides and slice/string
 	// metadata. Use division so MaxInt hostile values cannot overflow a product.
-	perResult := int64(patternBytes) + 2*int64(previewBytes) + resultAccountingBytes
+	// A single invalid byte or legacy code unit can expand to three UTF-8 bytes.
+	perResult := 3*(int64(patternBytes)+2*int64(previewBytes)) + resultAccountingBytes
 	if perResult <= 0 || int64(maxHits) > MaxCollectedResultBytes/perResult {
 		return searchLimit("requested hits and previews exceed the %d-byte result budget", MaxCollectedResultBytes)
 	}

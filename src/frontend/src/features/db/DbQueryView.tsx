@@ -1,155 +1,191 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Clipboard, Download, History, Loader2, Play } from "lucide-react";
-import { Db, Shell, errMessage } from "../../api/services";
-import type { DbQueryResult } from "../../api/services";
-import { toCsv, sortIndices, nextSort, type Sort } from "../../lib/table/grid";
+import { useMemo, useRef, useState } from "react";
+import { Clipboard, Database, Download, History, Loader2, Play, Square } from "lucide-react";
+import { Shell, errMessage } from "../../api/services";
+import { toCsv, sortIndices, nextSort } from "../../lib/table/grid";
+import { writeClipboardText } from "../../lib/ui/clipboard";
 import { useStore } from "../../state/store";
+import { EMPTY_QUERY } from "../../state/dbQueryRequest";
 import VirtualGrid from "../../components/VirtualGrid";
-import { DbQueryRequestOwner } from "./dbQueryRequest";
+import ConfirmModal from "../../components/ConfirmModal";
+
+const NO_HISTORY: readonly string[] = [];
 
 function truncationLabel(reason: string): string {
   if (reason === "row_limit") return "row limit reached";
   if (reason === "byte_limit") return "result byte limit reached";
+  if (reason === "value_limit") return "SQLite value limit reached";
   return "truncated";
 }
 
 export default function DbQueryView({ connId }: { connId: string }) {
+  const profile = useStore((s) => s.dbProfiles.find((p) => p.id === connId));
   const sql = useStore((s) => s.dbSql[connId] ?? "");
   const setDbSql = useStore((s) => s.setDbSql);
-  const pushDbHistory = useStore((s) => s.pushDbHistory);
-  const history = useStore((s) => s.dbHistory[connId] ?? []);
+  const history = useStore((s) => s.dbHistory[connId] ?? NO_HISTORY);
+  const clearHistory = useStore((s) => s.clearDbHistory);
   const setStatus = useStore((s) => s.setStatus);
-  const [result, setResult] = useState<DbQueryResult | null>(null);
-  const [error, setError] = useState("");
-  const [running, setRunning] = useState(false);
-  const [limit, setLimit] = useState(1000);
-  const [sort, setSort] = useState<Sort>(null);
+  const run = useStore((s) => s.runDbQuery);
+  const stop = useStore((s) => s.stopDbQuery);
+  const patch = useStore((s) => s.patchDbQuery);
+  const { result, submitted, running, error, note, limit, sort, preview } = useStore((s) => s.dbQueries[connId] ?? EMPTY_QUERY);
   const [showHistory, setShowHistory] = useState(false);
-  const queryRequests = useRef(new DbQueryRequestOwner());
+  const historyButton = useRef<HTMLButtonElement>(null);
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const supported = profile?.kind === "sqlite";
+  const stale = submitted !== sql;
 
-  useEffect(() => () => queryRequests.current.invalidate(), []);
+  // Keep both masks aligned with the exported and displayed sort order.
+  const ordered = useMemo(() => {
+    if (!result) return null;
+    const order = sortIndices(result.rows, sort);
+    return {
+      rows: order.map((i) => result.rows[i]),
+      nulls: order.map((i) => result.nulls?.[i] ?? []),
+      binary: order.map((i) => result.binary?.[i] ?? []),
+      clipped: order.map((i) => result.clipped?.[i] ?? []),
+      hasClippedCells: result.clipped?.some((row) => row.some(Boolean)) ?? false,
+    };
+  }, [result, sort]);
 
-  // Reorder rows and the NULL mask through one permutation so they stay aligned.
-  const order = useMemo(() => (result ? sortIndices(result.rows, sort) : []), [result, sort]);
-  const rows = useMemo(() => (result ? order.map((i) => result.rows[i]) : []), [order, result]);
-  const nulls = useMemo(() => (result ? order.map((i) => result.nulls?.[i] ?? []) : []), [order, result]);
-
-  const run = async () => {
-    const requestedSql = sql;
-    if (!requestedSql.trim()) return;
-    const request = queryRequests.current.tryBegin();
-    if (request === null) return;
-    const requestedLimit = limit;
-    setRunning(true);
-    setError("");
-    setSort(null);
+  const saveCsv = async (copy: boolean) => {
+    if (!result || !ordered || ordered.hasClippedCells) return;
     try {
-      const r = await Db.Query(connId, requestedSql, requestedLimit);
-      if (!queryRequests.current.isCurrent(request)) return;
-      setResult(r);
-      pushDbHistory(connId, requestedSql);
+      const csv = toCsv(result.columns, ordered.rows, ordered.nulls);
+      if (copy) {
+        await writeClipboardText(csv);
+        setStatus(`Copied ${result.rowCount} result rows as CSV.`, "success");
+      } else {
+        const path = await Shell.SaveTextFile(result.truncated ? "query-results-partial.csv" : "query-results.csv", csv);
+        if (path) setStatus(`Exported ${result.rowCount} rows to ${path}`, "success");
+      }
     } catch (e) {
-      if (!queryRequests.current.isCurrent(request)) return;
-      setError(errMessage(e));
-      setResult(null);
-    } finally {
-      if (queryRequests.current.finish(request)) setRunning(false);
+      setStatus(errMessage(e), "error");
     }
   };
 
-  const copyCsv = () => {
-    if (result) void navigator.clipboard?.writeText(toCsv(result.columns, rows));
-  };
-
-  const exportCsv = async () => {
-    if (!result) return;
-    try {
-      const path = await Shell.SaveTextFile("query-results.csv", toCsv(result.columns, rows));
-      if (path) setStatus(`Exported to ${path}`, "success");
-    } catch (e) {
-      setStatus(errMessage(e), "error");
+  const loadSql = (next: string) => {
+    setShowHistory(false);
+    if (sql.trim() && sql !== next) {
+      patch(connId, { preview: next });
+    } else {
+      setDbSql(connId, next);
+      editor.current?.focus();
     }
   };
 
   return (
     <div className="dbq">
       <div className="dbq__editor">
+        <div className="dbq__context">
+          <Database size={14} aria-hidden />
+          <strong title={profile?.file || profile?.name}>{profile?.name ?? "SQL"}</strong>
+          <span>{supported ? "SQLite · Read-only" : profile ? "Connection test only" : "Connection unavailable"}</span>
+        </div>
         <textarea
+          ref={editor}
           className="dbq__sql"
+          aria-label="SQL query"
           value={sql}
           spellCheck={false}
-          placeholder="SELECT * FROM …   (Ctrl+Enter to run — read-only SELECT/WITH only)"
+          placeholder="SELECT * FROM …"
           onChange={(e) => setDbSql(connId, e.target.value)}
           onKeyDown={(e) => {
-            if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+            if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              void run();
+              if (supported && !running) void run(connId);
             }
           }}
         />
         <div className="dbq__bar">
-          <button className="btn btn--primary" onClick={() => void run()} disabled={running || !sql.trim()}>
-            {running ? <Loader2 size={14} className="spin" /> : <Play size={14} />} Run
-          </button>
-          <select className="dbq__limit" value={limit} onChange={(e) => setLimit(Number(e.target.value))} title="Max rows">
-            <option value={100}>100 rows</option>
-            <option value={1000}>1000 rows</option>
-            <option value={2500}>2500 rows</option>
-            <option value={5000}>5000 rows</option>
+          {running ? (
+            <button className="btn dbq__stop" onClick={() => stop(connId)}>
+              <Square size={12} /> Stop
+            </button>
+          ) : (
+            <button className="btn btn--primary" title="Run query (Ctrl or ⌘ + Enter)" onClick={() => void run(connId)} disabled={!supported || !sql.trim()}>
+              <Play size={13} /> Run
+            </button>
+          )}
+          <select className="dbq__limit" disabled={running} value={limit} onChange={(e) => patch(connId, { limit: Number(e.target.value) })} aria-label="Maximum rows">
+            {[100, 1000, 2500, 5000].map((count) => <option key={count} value={count}>{count} rows</option>)}
           </select>
-          <div className="dbq__histwrap">
-            <button
-              className="icon-btn"
-              title="Query history"
-              disabled={history.length === 0}
-              onClick={() => setShowHistory((v) => !v)}
-            >
-              <History size={14} />
+          <div
+            className="dbq__histwrap"
+            onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setShowHistory(false); }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && showHistory) {
+                e.stopPropagation();
+                setShowHistory(false);
+                historyButton.current?.focus();
+              }
+            }}
+          >
+            <button ref={historyButton} className="btn" title="Query history" aria-expanded={showHistory}
+              disabled={history.length === 0} onClick={() => setShowHistory((v) => !v)}>
+              <History size={14} /> History
             </button>
             {showHistory && history.length > 0 && (
-              <div className="dbq__history" onMouseLeave={() => setShowHistory(false)}>
+              <div className="dbq__history">
                 {history.map((q, i) => (
-                  <button
-                    key={i}
-                    className="dbq__historyitem"
-                    title={q}
-                    onClick={() => {
-                      setDbSql(connId, q);
-                      setShowHistory(false);
-                    }}
-                  >
-                    {q.replace(/\s+/g, " ").slice(0, 80)}
+                  <button key={i} className="dbq__historyitem" title={q} onClick={() => loadSql(q)}>
+                    {q.replace(/\s+/g, " ").slice(0, 100)}
                   </button>
                 ))}
+                <button className="btn" onClick={() => { clearHistory(connId); setShowHistory(false); editor.current?.focus(); }}>
+                  Clear history
+                </button>
               </div>
             )}
           </div>
-          {result && (
-            <span className="dbq__meta">
-              {result.rowCount} row{result.rowCount === 1 ? "" : "s"}
-              {result.truncated ? ` (${truncationLabel(result.truncationReason)})` : ""} · {result.elapsedMs} ms
-            </span>
+        </div>
+      </div>
+
+      {result && (
+        <div className="dbq__bar">
+          <span className="dbq__meta" role="status">
+            {result.rowCount} row{result.rowCount === 1 ? "" : "s"} · {result.elapsedMs} ms
+            {result.truncated && <strong> · Partial ({truncationLabel(result.truncationReason)})</strong>}
+            {stale && <strong> · Results for previous SQL</strong>}
+          </span>
+          {ordered?.hasClippedCells && (
+            <span className="dbq__meta" role="status">Some values are clipped. To copy or export, narrow the query or select fewer columns.</span>
           )}
-          {result && result.rows.length > 0 && (
+          {result.rows.length > 0 && !ordered?.hasClippedCells && (
             <>
-              <button className="btn" onClick={copyCsv} title="Copy results as CSV">
-                <Clipboard size={13} /> Copy
+              <button className="btn" onClick={() => void saveCsv(true)} title="Copy CSV with binary values in hex and SQL NULLs as empty fields.">
+                <Clipboard size={13} /> Copy{result.truncated ? " partial" : ""}
               </button>
-              <button className="btn" onClick={() => void exportCsv()} title="Export results to a CSV file">
-                <Download size={13} /> Export
+              <button className="btn" onClick={() => void saveCsv(false)} title="Export CSV with binary values in hex and SQL NULLs as empty fields.">
+                <Download size={13} /> Export{result.truncated ? " partial" : ""}
               </button>
             </>
           )}
         </div>
-      </div>
-
-      <div className="dbq__results">
-        {error && <div className="dbq__error">{error}</div>}
-        {!error && result && (
-          <VirtualGrid columns={result.columns} rows={rows} nulls={nulls} sort={sort} onSort={(i) => setSort((s) => nextSort(s, i))} />
+      )}
+      <div className="dbq__results" aria-busy={running}>
+        {running ? (
+          <div className="dbq__hint" role="status"><Loader2 size={14} className="spin" /> Running{stale ? " previous SQL" : ""}…</div>
+        ) : error ? (
+          <div className="dbq__error" role="alert">{stale && "Previous SQL · "}{error}</div>
+        ) : result && ordered ? (
+          <VirtualGrid columns={result.columns} rows={ordered.rows} nulls={ordered.nulls} binary={ordered.binary} clipped={ordered.clipped}
+            sort={sort} onSort={(i) => patch(connId, { sort: nextSort(sort, i) })} />
+        ) : (
+          <div className="dbq__hint" role="status">
+            {note || (supported ? "Run a SELECT or WITH query with Ctrl or ⌘ + Enter." : "Choose a SQLite connection to run queries.")}
+          </div>
         )}
-        {!error && !result && <div className="dbq__hint">Run a query to see results.</div>}
       </div>
+      {preview && (
+        <ConfirmModal title="Replace the current SQL draft?" confirmLabel="Replace draft" cancelLabel="Keep draft" danger
+          body={<pre className="dbq__preview">{preview}</pre>}
+          onCancel={() => patch(connId, { preview: "" })}
+          onConfirm={() => {
+            setDbSql(connId, preview);
+            patch(connId, { preview: "" });
+          }}
+        />
+      )}
     </div>
   );
 }

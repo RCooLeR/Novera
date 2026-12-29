@@ -24,6 +24,8 @@ export interface FileOpsSlice {
   // explorer file operations
   fileMenu: FileMenu | null;
   pendingFileOp: PendingFileOp | null;
+  submittingFileOp: PendingFileOp | null;
+  fileOpError: { op: PendingFileOp; message: string } | null;
   pendingDelete: PendingDelete | null;
   // actions — explorer file operations
   openFileMenu: (m: FileMenu) => void;
@@ -33,7 +35,7 @@ export interface FileOpsSlice {
   startRename: (rel: string, name: string) => void;
   submitFileOp: (value: string) => Promise<void>;
   cancelFileOp: () => void;
-  requestDelete: (rel: string, name: string) => void;
+  requestDelete: (rel: string, name: string, isDir: boolean) => Promise<void>;
   confirmDelete: () => Promise<void>;
   cancelDelete: () => void;
 }
@@ -41,47 +43,55 @@ export interface FileOpsSlice {
 export const createFileOpsSlice: StateCreator<State, [], [], FileOpsSlice> = (set, get) => ({
   fileMenu: null,
   pendingFileOp: null,
+  submittingFileOp: null,
+  fileOpError: null,
   pendingDelete: null,
 
   openFileMenu: (m: FileMenu) => set({ fileMenu: m }),
   closeFileMenu: () => set({ fileMenu: null }),
 
   startNewFile: (parentRel: string) =>
-    set({ pendingFileOp: { type: "newFile", targetRel: parentRel, initial: "", title: "New File" }, fileMenu: null }),
+    set((st) => st.submittingFileOp ? {} : { pendingFileOp: { type: "newFile", targetRel: parentRel, initial: "", title: "New File" }, fileMenu: null, fileOpError: null }),
   startNewFolder: (parentRel: string) =>
-    set({ pendingFileOp: { type: "newFolder", targetRel: parentRel, initial: "", title: "New Folder" }, fileMenu: null }),
+    set((st) => st.submittingFileOp ? {} : { pendingFileOp: { type: "newFolder", targetRel: parentRel, initial: "", title: "New Folder" }, fileMenu: null, fileOpError: null }),
   startRename: (rel: string, name: string) =>
-    set({ pendingFileOp: { type: "rename", targetRel: rel, initial: name, title: "Rename" }, fileMenu: null }),
-  cancelFileOp: () => set({ pendingFileOp: null }),
+    set((st) => st.submittingFileOp ? {} : { pendingFileOp: { type: "rename", targetRel: rel, initial: name, title: "Rename" }, fileMenu: null, fileOpError: null }),
+  cancelFileOp: () => set((st) => st.submittingFileOp ? {} : { pendingFileOp: null, fileOpError: null }),
 
-  submitFileOp: async (value: string) => {
+  submitFileOp: async (name: string) => {
     const requested = get();
     const op = requested.pendingFileOp;
-    set({ pendingFileOp: null });
-    if (!op) return;
+    if (!op || requested.submittingFileOp) return;
     if (!requested.isOpen || requested.workspaceTransitioning) return;
     const workspaceInstanceId = requested.workspaceInstanceId;
     const requestedFileGeneration = workspaceFileStateGeneration;
-    const name = value.trim();
-    if (!name) return;
+    const finish = () => set((st) => st.pendingFileOp === op ? { pendingFileOp: null, fileOpError: null } : {});
+    const showError = (message: string) => {
+      set((st) => st.pendingFileOp === op ? { fileOpError: { op, message } } : {});
+      get().setStatus(message, "error");
+    };
     // Defense in depth (the modal also validates): reject path separators,
     // traversal, and OS-reserved names before they reach the filesystem.
     const invalid = validateFileName(name);
     if (invalid) {
-      get().setStatus(invalid, "error");
+      showError(invalid);
       return;
     }
+    set({ submittingFileOp: op, fileOpError: null });
     try {
       if (op.type === "rename") {
         const parent = dirOf(op.targetRel);
         const newRel = parent ? `${parent}/${name}` : name;
-        if (newRel === op.targetRel) return;
-        if (knownRenameDestination(requested, op.targetRel, newRel)) {
-          get().setStatus(`${newRel} already exists. Choose a different name.`, "error");
+        if (newRel === op.targetRel) {
+          finish();
           return;
         }
-        if (affectedTabs(requested, op.targetRel).some((tab) => tab.kind === "file" && tab.tooLarge)) {
-          get().setStatus("Close affected large-file views before renaming this path.", "error");
+        if (knownRenameDestination(requested, op.targetRel, newRel)) {
+          showError(`${newRel} already exists. Choose a different name.`);
+          return;
+        }
+        if (affectedTabs(requested, op.targetRel).some((tab) => tab.kind === "file" && (tab.tooLarge || tab.binary))) {
+          showError("Close affected large-file views before renaming this path.");
           return;
         }
 
@@ -91,25 +101,30 @@ export const createFileOpsSlice: StateCreator<State, [], [], FileOpsSlice> = (se
             const isCurrent = () => canReportWorkspaceDiagnostic(get(), workspaceInstanceId);
             if (!isCurrent()) return;
             if (workspaceFileStateGeneration !== requestedFileGeneration) {
-              get().setStatus("The workspace files changed before rename started. Retry from the refreshed tree.", "error");
+              showError("The workspace files changed before rename started. Try again.");
               return;
             }
             const beforeRename = get();
             if (knownRenameDestination(beforeRename, op.targetRel, newRel)) {
-              get().setStatus(`${newRel} already exists. Choose a different name.`, "error");
+              showError(`${newRel} already exists. Choose a different name.`);
               return;
             }
-            if (affectedTabs(beforeRename, op.targetRel).some((tab) => tab.kind === "file" && tab.tooLarge)) {
-              get().setStatus("Close affected large-file views before renaming this path.", "error");
+            if (affectedTabs(beforeRename, op.targetRel).some((tab) => tab.kind === "file" && (tab.tooLarge || tab.binary))) {
+              showError("Close affected large-file views before renaming this path.");
               return;
             }
 
             await waitForTabSaves(workspaceInstanceId, op.targetRel);
-            if (!isCurrent() || workspaceFileStateGeneration !== requestedFileGeneration) return;
+            if (!isCurrent()) return;
+            if (workspaceFileStateGeneration !== requestedFileGeneration) {
+              showError("The workspace files changed before rename started. Try again.");
+              return;
+            }
 
             try {
               await Workspace.Rename(op.targetRel, newRel);
               if (!isCurrent()) return;
+              finish();
               invalidateDirectoryLoads(workspaceInstanceId, op.targetRel);
               recordFileStateMutation(op.targetRel, newRel);
               set((state) =>
@@ -131,6 +146,7 @@ export const createFileOpsSlice: StateCreator<State, [], [], FileOpsSlice> = (se
                 const oldPresent = entries.some((entry) => entry.path === op.targetRel);
                 const newPresent = entries.some((entry) => entry.path === newRel);
                 if (!oldPresent && newPresent) {
+                  finish();
                   invalidateDirectoryLoads(workspaceInstanceId, op.targetRel);
                   recordFileStateMutation(op.targetRel, newRel);
                   set((state) => reconcileRenameState(state, op.targetRel, newRel));
@@ -140,7 +156,7 @@ export const createFileOpsSlice: StateCreator<State, [], [], FileOpsSlice> = (se
                   return;
                 }
               }
-              get().setStatus(errMessage(renameError), "error");
+              showError(errMessage(renameError));
               return;
             }
 
@@ -159,12 +175,13 @@ export const createFileOpsSlice: StateCreator<State, [], [], FileOpsSlice> = (se
         const isCurrent = () => canReportWorkspaceDiagnostic(get(), workspaceInstanceId);
         if (!isCurrent()) return;
         if (workspaceFileStateGeneration !== requestedFileGeneration) {
-          get().setStatus("The workspace files changed before creation started. Retry from the refreshed tree.", "error");
+          showError("The workspace files changed before creation started. Try again.");
           return;
         }
         if (op.type === "newFile") await Workspace.CreateFile(rel);
         else await Workspace.CreateDir(rel);
         if (!isCurrent()) return;
+        finish();
         recordFileStateMutation(rel);
         set((state) => ({ expanded: { ...state.expanded, [op.targetRel]: true } }));
         await get().loadChildren(op.targetRel);
@@ -173,28 +190,48 @@ export const createFileOpsSlice: StateCreator<State, [], [], FileOpsSlice> = (se
       });
     } catch (e) {
       if (!canReportWorkspaceDiagnostic(get(), workspaceInstanceId)) return;
-      get().setStatus(errMessage(e), "error");
+      showError(errMessage(e));
       // The op may have failed because the entry was already moved/removed
       // outside Novera — reconcile the affected directory so the tree isn't left
       // showing a stale entry.
       void get().loadChildren(op.type === "rename" ? dirOf(op.targetRel) : op.targetRel);
+    } finally {
+      set((st) => st.submittingFileOp === op ? { submittingFileOp: null } : {});
     }
   },
 
-  requestDelete: (rel: string, name: string) => set({ pendingDelete: { rel, name }, fileMenu: null }),
+  requestDelete: async (rel, name, isDir) => {
+    const state = get();
+    if (!state.isOpen || state.workspaceTransitioning || state.pendingDelete) return;
+    const pending = { rel, name, isDir, review: "" };
+    const isCurrent = () =>
+      get().pendingDelete === pending && canReportWorkspaceDiagnostic(get(), state.workspaceInstanceId);
+    set({ pendingDelete: pending, fileMenu: null });
+    try {
+      const review = await Workspace.PrepareDelete(rel, isDir);
+      if (!isCurrent()) return;
+      if (!review) throw new Error("Could not verify the item selected for deletion.");
+      set({ pendingDelete: { ...pending, review } });
+    } catch (error) {
+      if (!isCurrent()) return;
+      set({ pendingDelete: null });
+      get().setStatus(errMessage(error), "error");
+      void get().loadChildren(dirOf(rel));
+    }
+  },
   cancelDelete: () => set({ pendingDelete: null }),
   confirmDelete: async () => {
     const requested = get();
     const pd = requested.pendingDelete;
+    if (!pd?.review) return;
     set({ pendingDelete: null });
-    if (!pd) return;
     if (!requested.isOpen || requested.workspaceTransitioning) return;
     const affected = affectedTabs(requested, pd.rel);
     if (affected.some(isEditableDirtyTab)) {
       get().setStatus("Save or close affected unsaved editors before deleting this path.", "error");
       return;
     }
-    if (affected.some((tab) => tab.kind === "file" && tab.tooLarge)) {
+    if (affected.some((tab) => tab.kind === "file" && (tab.tooLarge || tab.binary))) {
       get().setStatus("Close affected large-file views before deleting this path.", "error");
       return;
     }
@@ -216,14 +253,14 @@ export const createFileOpsSlice: StateCreator<State, [], [], FileOpsSlice> = (se
           get().setStatus("Deletion stopped because an affected editor now has unsaved changes.", "error");
           return;
         }
-        if (beforeDelete.some((tab) => tab.kind === "file" && tab.tooLarge)) {
+        if (beforeDelete.some((tab) => tab.kind === "file" && (tab.tooLarge || tab.binary))) {
           get().setStatus("Close affected large-file views before deleting this path.", "error");
           return;
         }
 
         const parent = dirOf(pd.rel);
         try {
-          await Workspace.Delete(pd.rel);
+          await Workspace.Delete(pd.rel, pd.review);
           if (!isCurrent()) return;
           invalidateDirectoryLoads(workspaceInstanceId, pd.rel);
           recordFileStateMutation(pd.rel);
@@ -236,7 +273,7 @@ export const createFileOpsSlice: StateCreator<State, [], [], FileOpsSlice> = (se
           });
           if (preservedDirtyTabs > 0) {
             get().setStatus(
-              "Delete completed, but edits made while it was running were kept as unsaved drafts. Saving will recreate those files.",
+              "Delete completed. Edits made during deletion were kept as unsaved drafts. Saving will recreate those files.",
               "error",
             );
           }
@@ -264,8 +301,8 @@ export const createFileOpsSlice: StateCreator<State, [], [], FileOpsSlice> = (se
               void get().loadGitStatus();
               get().setStatus(
                 preservedDirtyTabs > 0
-                  ? `Delete completed, but confirmation failed: ${errMessage(deleteError)} Edits made while it was running were kept as unsaved drafts.`
-                  : `Delete completed, but confirmation failed: ${errMessage(deleteError)}`,
+                  ? `The item is missing after a delete error. ${errMessage(deleteError)} Edits made while it was running were kept as unsaved drafts.`
+                  : `The item is missing after a delete error. ${errMessage(deleteError)}`,
                 "error",
               );
               return;

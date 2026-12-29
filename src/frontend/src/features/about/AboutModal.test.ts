@@ -29,6 +29,6 @@ describe("buildIdentityText", () => {
         goVersion: "go1.27.0",
         wailsVersion: "v3.0.0-beta.15",
       }),
-    ).toContain("locally modified");
+    ).toBe("Novera 0.1.0-dev · development · commit unknown, locally modified");
   });
 });

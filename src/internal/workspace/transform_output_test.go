@@ -35,7 +35,7 @@ func TestLegacyTransformFacadesRejectInputAsOutput(t *testing.T) {
 			rel:     "data.csv",
 			content: transformTestCSV,
 			run: func(s *Service) error {
-				_, err := s.ConvertCsvToSql("data.csv", "data.csv", "users", true)
+				_, err := s.ConvertCsvToSql(t.Context(), "data.csv", "data.csv", "users", true)
 				return err
 			},
 		},
@@ -44,7 +44,7 @@ func TestLegacyTransformFacadesRejectInputAsOutput(t *testing.T) {
 			rel:     "users.sql",
 			content: transformTestMySQLDump,
 			run: func(s *Service) error {
-				_, err := s.ExtractDumpTable("users.sql", "users", "users.sql")
+				_, err := s.ExtractDumpTable(t.Context(), "users.sql", "users", "users.sql")
 				return err
 			},
 		},
@@ -55,7 +55,7 @@ func TestLegacyTransformFacadesRejectInputAsOutput(t *testing.T) {
 			run: func(s *Service) error {
 				// Splitting table users into the workspace root would generate
 				// users.sql, which is the input itself.
-				_, err := s.SplitDump("users.sql", ".")
+				_, err := s.SplitDump(t.Context(), "users.sql", ".")
 				return err
 			},
 		},
@@ -64,7 +64,7 @@ func TestLegacyTransformFacadesRejectInputAsOutput(t *testing.T) {
 			rel:     "dump.sql",
 			content: transformTestMySQLDump,
 			run: func(s *Service) error {
-				_, err := s.TransformDump("dump.sql", "dump.sql", datatools.DumpTransform{RemoveDefiner: true})
+				_, err := s.TransformDump(t.Context(), "dump.sql", "dump.sql", datatools.DumpTransform{RemoveDefiner: true})
 				return err
 			},
 		},
@@ -73,7 +73,7 @@ func TestLegacyTransformFacadesRejectInputAsOutput(t *testing.T) {
 			rel:     "data.csv",
 			content: transformTestCSV,
 			run: func(s *Service) error {
-				_, err := s.ProjectCsv("data.csv", "data.csv", []string{"name"})
+				_, err := s.ProjectCsv(t.Context(), "data.csv", "data.csv", []string{"name"})
 				return err
 			},
 		},
@@ -82,7 +82,7 @@ func TestLegacyTransformFacadesRejectInputAsOutput(t *testing.T) {
 			rel:     "data.csv",
 			content: transformTestCSV,
 			run: func(s *Service) error {
-				_, err := s.AddCsvColumn("data.csv", "data.csv", "active", "true")
+				_, err := s.AddCsvColumn(t.Context(), "data.csv", "data.csv", "active", "true")
 				return err
 			},
 		},
@@ -91,7 +91,7 @@ func TestLegacyTransformFacadesRejectInputAsOutput(t *testing.T) {
 			rel:     "dump.sql",
 			content: transformTestPGDump,
 			run: func(s *Service) error {
-				_, err := s.DumpTableToCsv("dump.sql", "users", "dump.sql")
+				_, err := s.DumpTableToCsv(t.Context(), "dump.sql", "users", "dump.sql")
 				return err
 			},
 		},
@@ -128,7 +128,7 @@ func TestTransformOutputRejectsCanonicalAndFilesystemAliases(t *testing.T) {
 		}
 		s := openTransformTestWorkspace(t, root)
 
-		_, err := s.ProjectCsv("nested/data.csv", "nested/../nested/data.csv", []string{"name"})
+		_, err := s.ProjectCsv(t.Context(), "nested/data.csv", "nested/../nested/data.csv", []string{"name"})
 		if !errors.Is(err, ErrTransformOutputAliasesInput) {
 			t.Fatalf("error = %v, want ErrTransformOutputAliasesInput", err)
 		}
@@ -146,7 +146,7 @@ func TestTransformOutputRejectsCanonicalAndFilesystemAliases(t *testing.T) {
 		}
 		s := openTransformTestWorkspace(t, root)
 
-		_, err := s.ProjectCsv("data.csv", "alias.csv", []string{"name"})
+		_, err := s.ProjectCsv(t.Context(), "data.csv", "alias.csv", []string{"name"})
 		if !errors.Is(err, ErrTransformOutputAliasesInput) {
 			t.Fatalf("error = %v, want ErrTransformOutputAliasesInput", err)
 		}
@@ -165,7 +165,7 @@ func TestTransformOutputRejectsCanonicalAndFilesystemAliases(t *testing.T) {
 		}
 		s := openTransformTestWorkspace(t, root)
 
-		_, err := s.ProjectCsv("data.csv", "alias.csv", []string{"name"})
+		_, err := s.ProjectCsv(t.Context(), "data.csv", "alias.csv", []string{"name"})
 		if !errors.Is(err, ErrTransformOutputAliasesInput) {
 			t.Fatalf("error = %v, want ErrTransformOutputAliasesInput", err)
 		}
@@ -184,7 +184,7 @@ func TestTransformOutputRejectsCanonicalAndFilesystemAliases(t *testing.T) {
 		}
 		s := openTransformTestWorkspace(t, root)
 
-		_, err := s.ProjectCsv("Data.csv", "data.csv", []string{"name"})
+		_, err := s.ProjectCsv(t.Context(), "Data.csv", "data.csv", []string{"name"})
 		if !errors.Is(err, ErrTransformOutputAliasesInput) {
 			t.Fatalf("error = %v, want ErrTransformOutputAliasesInput", err)
 		}
@@ -199,18 +199,17 @@ func TestTransformOutputPublishesOnlyAfterSuccess(t *testing.T) {
 	if err := os.WriteFile(inputPath, []byte(transformTestCSV), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(outputPath, []byte("existing output\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	s := openTransformTestWorkspace(t, root)
 
-	if _, err := s.ProjectCsv("data.csv", "projected.csv", []string{"missing"}); err == nil {
+	if _, err := s.ProjectCsv(t.Context(), "data.csv", "projected.csv", []string{"missing"}); err == nil {
 		t.Fatal("ProjectCsv succeeded with a missing column")
 	}
-	assertTransformFileContent(t, outputPath, "existing output\n")
+	if _, err := os.Lstat(outputPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed transform published output: %v", err)
+	}
 	assertNoStagedTransformFiles(t, root)
 
-	rows, err := s.ProjectCsv("data.csv", "projected.csv", []string{"name"})
+	rows, err := s.ProjectCsv(t.Context(), "data.csv", "projected.csv", []string{"name"})
 	if err != nil {
 		t.Fatalf("successful ProjectCsv: %v", err)
 	}
@@ -218,14 +217,10 @@ func TestTransformOutputPublishesOnlyAfterSuccess(t *testing.T) {
 		t.Fatalf("rows = %d, want 2", rows)
 	}
 	assertTransformFileContent(t, outputPath, "name\nAda\nBob\n")
-	info, err := os.Stat(outputPath)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := s.ProjectCsv(t.Context(), "data.csv", "projected.csv", []string{"id"}); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("second transform error = %v, want os.ErrExist", err)
 	}
-	// Windows does not expose POSIX permission bits through Chmod/Stat.
-	if got := info.Mode().Perm(); runtime.GOOS != "windows" && got != 0o600 {
-		t.Fatalf("output permissions = %o, want existing mode 600", got)
-	}
+	assertTransformFileContent(t, outputPath, "name\nAda\nBob\n")
 	assertNoStagedTransformFiles(t, root)
 }
 
@@ -240,7 +235,7 @@ func TestExtractDumpTableCollectsSeparatedDDLAndData(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := openTransformTestWorkspace(t, root)
-	result, err := s.ExtractDumpTable("dump.sql", "public.users", "users.sql")
+	result, err := s.ExtractDumpTable(t.Context(), "dump.sql", "public.users", "users.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,20 +257,19 @@ func TestExtractDumpTableCollectsSeparatedDDLAndData(t *testing.T) {
 	}
 }
 
-func TestExtractDumpTablePreservesDestinationOnTruncatedBlock(t *testing.T) {
+func TestExtractDumpTableDoesNotPublishTruncatedBlock(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "dump.sql"), []byte("COPY public.users (id) FROM stdin;\n1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	output := filepath.Join(root, "users.sql")
-	if err := os.WriteFile(output, []byte("existing output\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	s := openTransformTestWorkspace(t, root)
-	if _, err := s.ExtractDumpTable("dump.sql", "public.users", "users.sql"); err == nil || !strings.Contains(err.Error(), "truncated COPY") {
+	if _, err := s.ExtractDumpTable(t.Context(), "dump.sql", "public.users", "users.sql"); err == nil || !strings.Contains(err.Error(), "truncated COPY") {
 		t.Fatalf("error = %v, want truncated COPY refusal", err)
 	}
-	assertTransformFileContent(t, output, "existing output\n")
+	if _, err := os.Lstat(output); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("truncated COPY published output: %v", err)
+	}
 	assertNoStagedTransformFiles(t, root)
 }
 
@@ -289,7 +283,7 @@ func TestSplitDumpUsesStatementOwnershipForEveryTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := openTransformTestWorkspace(t, root)
-	result, err := s.SplitDump("dump.sql", "split")
+	result, err := s.SplitDump(t.Context(), "dump.sql", "split")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +320,7 @@ func TestTransformOutputUsesPrivateModeForNewFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := openTransformTestWorkspace(t, root)
-	if _, err := s.ProjectCsv("data.csv", "private.csv", []string{"name"}); err != nil {
+	if _, err := s.ProjectCsv(t.Context(), "data.csv", "private.csv", []string{"name"}); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(filepath.Join(root, "private.csv"))
@@ -354,16 +348,106 @@ func TestTransformOutputPreservesExistingZeroMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := openTransformTestWorkspace(t, root)
-	if _, err := s.ProjectCsv("data.csv", "locked.csv", []string{"name"}); err != nil {
-		t.Fatal(err)
+	if _, err := s.ProjectCsv(t.Context(), "data.csv", "locked.csv", []string{"name"}); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("error = %v, want os.ErrExist", err)
 	}
 	info, err := os.Stat(outputPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := info.Mode().Perm(); got != 0 {
-		t.Fatalf("replacement output mode = %o, want existing mode 0", got)
+		t.Fatalf("existing output mode changed to %o", got)
 	}
+}
+
+func TestTransformOutputRejectsRacingDestination(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "data.csv")
+	if err := os.WriteFile(source, []byte(transformTestCSV), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := openTransformTestWorkspace(t, root)
+	in, err := os.Open(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	out, err := s.beginTransform().newTransformOutput(source, in, "out.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.abort()
+	if _, err := out.Write([]byte("staged")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(out.finalPath, []byte("competing output"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.commit(); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("commit error = %v, want os.ErrExist", err)
+	}
+	out.abort()
+	assertTransformFileContent(t, out.finalPath, "competing output")
+	assertNoStagedTransformFiles(t, root)
+}
+
+func TestTransformOutputRejectsWorkspaceSwitch(t *testing.T) {
+	first, second := t.TempDir(), t.TempDir()
+	source := filepath.Join(first, "data.csv")
+	if err := os.WriteFile(source, []byte(transformTestCSV), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	in, err := os.Open(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	s := openTransformTestWorkspace(t, first)
+	w := s.beginTransform()
+	out, err := w.newTransformOutput(source, in, "out.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.abort()
+	if _, err := s.Open(second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.newTransformOutput(source, in, "new/out.csv"); !errors.Is(err, ErrWorkspaceChanged) {
+		t.Fatalf("staging in a different workspace: %v", err)
+	}
+	if _, err := s.Open(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.commit(); !errors.Is(err, ErrWorkspaceChanged) {
+		t.Fatalf("publication after reopening the same workspace: %v", err)
+	}
+	out.abort()
+	for _, dir := range []string{first, second} {
+		for _, name := range []string{"out.csv", "new"} {
+			if _, err := os.Stat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected %q in %q: %v", name, dir, err)
+			}
+		}
+		assertNoStagedTransformFiles(t, dir)
+	}
+}
+
+func TestTransformOutputRejectsDanglingDestination(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "data.csv"), []byte(transformTestCSV), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing.csv", filepath.Join(root, "out.csv")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	s := openTransformTestWorkspace(t, root)
+	if _, err := s.ProjectCsv(t.Context(), "data.csv", "out.csv", []string{"name"}); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("error = %v, want os.ErrExist", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "missing.csv")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("wrote through dangling link: %v", err)
+	}
+	assertNoStagedTransformFiles(t, root)
 }
 
 func openTransformTestWorkspace(t *testing.T, root string) *Service {
@@ -394,5 +478,34 @@ func assertNoStagedTransformFiles(t *testing.T, root string) {
 	}
 	if len(matches) != 0 {
 		t.Fatalf("staged transform files were not cleaned up: %v", matches)
+	}
+}
+
+func TestSplitDumpDisambiguatesNamesAndKeepsCopyRows(t *testing.T) {
+	root := t.TempDir()
+	dump := "CREATE TABLE Users (id int); CREATE TABLE users (id int); COPY Users (id) FROM stdin;\r\n1\r\n\\.\r\nINSERT INTO users VALUES (2);"
+	if err := os.WriteFile(filepath.Join(root, "dump.sql"), []byte(dump), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := openTransformTestWorkspace(t, root)
+	result, err := s.SplitDump(t.Context(), "dump.sql", "out")
+	if err != nil || result.Tables != 2 || result.Outputs[0] != "out/Users.sql" || result.Outputs[1] != "out/users_2.sql" {
+		t.Fatalf("%+v %v", result, err)
+	}
+	for i, want := range []string{"FROM stdin;\r\n1\r\n\\.", "VALUES (2);"} {
+		data, err := os.ReadFile(filepath.Join(root, result.Outputs[i]))
+		if err != nil || !strings.Contains(string(data), want) {
+			t.Fatalf("table %d: %q %v", i, data, err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(root, "second"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "second", "users_2.sql"), []byte("original"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	result, err = s.SplitDump(t.Context(), "dump.sql", "second")
+	if err == nil || !strings.Contains(err.Error(), "second/Users.sql") || result.Tables != 1 {
+		t.Fatalf("partial result %+v %v", result, err)
 	}
 }

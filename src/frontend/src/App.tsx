@@ -1,8 +1,15 @@
-import { lazy, Suspense, useEffect, useState } from "react";
-import { Events } from "@wailsio/runtime";
-import { isUnsavedResourceTab, useStore } from "./state/store";
+import { useEffect, useLayoutEffect } from "react";
+import { Events, Window } from "@wailsio/runtime";
+import { useStore } from "./state/store";
 import BootSplash from "./app/BootSplash";
-import { runMenuAction } from "./app/menuActions";
+import { useResolvedTheme } from "./hooks/useResolvedTheme";
+import { useWorkspaceTrust } from "./app/workspaceTrust";
+import { SettingsModal } from "./features/settings";
+import { reviewUnsavedChanges, runMenuAction } from "./app/menuActions";
+import QuitReviewModal from "./app/QuitReviewModal";
+import FolderReview from "./app/FolderReview";
+import { blockNativeClose, needsCloseReview } from "./state/sessionReview";
+import RecoveryBoundary from "./components/RecoveryBoundary";
 import {
   parseAgentEvent,
   parseBigFileJobEnd,
@@ -13,29 +20,22 @@ import {
   parseLLMEvent,
   parseMenuAction,
 } from "./app/bridgeEvents";
-import TitleBar from "./app/TitleBar";
-import { AssistantPanel } from "./features/assistant";
-import ActivityBar from "./app/ActivityBar";
-import SideBar from "./app/SideBar";
-import { Breadcrumb, CloseTabModal, EditorTabs, editorTabId } from "./features/editor";
+import Workbench from "./app/Workbench";
+import { ClearChatModal } from "./features/assistant";
+import { CloseTabModal, SaveCopyModal } from "./features/editor";
+import DraftRecoveryModal from "./features/editor/DraftRecoveryModal";
 import StatusBar from "./app/StatusBar";
 import Welcome from "./app/Welcome";
-import Panel from "./app/Panel";
 import { ConfirmDeleteModal, FileContextMenu, FileOpModal } from "./features/explorer";
 import { CommandPalette } from "./features/palette";
 import { CleanDumpModal, ToolsModal } from "./features/tools";
+import { ArtifactReviewModal } from "./features/artifacts";
 import { AuditLogModal } from "./features/audit";
 import { BigToolsModal } from "./features/bigfile";
 import { AboutModal } from "./features/about";
-import { fitPanelLayout } from "./app/layoutSizing";
-import { errMessage, Shell } from "./api/services";
+import { BigFile, errMessage, Shell } from "./api/services";
 import { handleNativeCloseRequest } from "./app/nativeClose";
 import { isRecoverableWatchError, watchRecovery } from "./lib/workspace/watchRecovery";
-
-// Monaco and its language workers are by far the largest renderer dependency.
-// Keep them out of the welcome-screen startup graph and load the editor pane
-// only after a workspace actually needs it.
-const EditorPane = lazy(() => import("./features/editor/EditorPaneRouter"));
 
 // Preserve dirty-state report ordering even if the bridge executes service
 // calls concurrently. A late "dirty" report must not overwrite a newer clean
@@ -43,22 +43,14 @@ const EditorPane = lazy(() => import("./features/editor/EditorPaneRouter"));
 let unsavedResourceReport = Promise.resolve();
 
 export default function App() {
-  // One-shot boot splash, shown over the whole app until startup finishes.
-  const [booted, setBooted] = useState(false);
-  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
-  const appReady = useStore((s) => s.appReady);
+  const booted = useStore((s) => s.appReady);
+  const theme = useResolvedTheme();
+  useWorkspaceTrust();
   const init = useStore((s) => s.init);
+  const enableDraftRecovery = useStore((s) => s.enableDraftRecovery);
   const isOpen = useStore((s) => s.isOpen);
-  const root = useStore((s) => s.root);
   const workspaceInstanceId = useStore((s) => s.workspaceInstanceId);
-  const sidebarVisible = useStore((s) => s.sidebarVisible);
-  const panelVisible = useStore((s) => s.panelVisible);
-  const panelMounted = useStore((s) => s.panelMounted);
-  const assistantVisible = useStore((s) => s.assistantVisible);
-  const sidebarWidth = useStore((s) => s.sidebarWidth);
-  const assistantWidth = useStore((s) => s.assistantWidth);
   const pickAndOpen = useStore((s) => s.pickAndOpen);
-  const saveActive = useStore((s) => s.saveActive);
   const toggleSidebar = useStore((s) => s.toggleSidebar);
   const togglePanel = useStore((s) => s.togglePanel);
   const openPalette = useStore((s) => s.openPalette);
@@ -67,23 +59,37 @@ export default function App() {
   const failStream = useStore((s) => s.failStream);
   const handleAgentEvent = useStore((s) => s.handleAgentEvent);
   const reloadIfChanged = useStore((s) => s.reloadIfChanged);
-  const syncWatches = useStore((s) => s.syncWatches);
+  const recoverWatches = useStore((s) => s.recoverWatches);
   const setStatus = useStore((s) => s.setStatus);
   const applyBigFileJobEvent = useStore((s) => s.applyBigFileJobEvent);
   const activePath = useStore((s) => s.activePath);
-  const activeTabIndex = useStore((s) => s.tabs.findIndex((tab) => tab.path === s.activePath));
   const requestCloseTab = useStore((s) => s.requestCloseTab);
-  const hasUnsavedResources = useStore((s) => s.tabs.some(isUnsavedResourceTab));
+  const hasUnsavedResources = useStore((s) =>
+    s.draftRecoveryPending.length > 0 || s.draftRecoveryWorking || s.saveCopyBusy ||
+    s.workspaceTransitioning || needsCloseReview(s),
+  );
+  const quitReviewOpen = useStore((s) => s.quitReviewOpen);
+
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    const rgb = theme === "dark" ? [12, 16, 22] as const : [243, 245, 248] as const;
+    // Window background is cosmetic. A missing native window in a browser
+    // preview must never prevent the renderer from changing palette.
+    void Window.SetBackgroundColour(rgb[0], rgb[1], rgb[2], 255).catch(() => {});
+    void Events.Emit("app:frame-theme", theme).catch(() => {});
+  }, [theme]);
 
   useEffect(() => {
+    const preventNavigation = (event: DragEvent) => event.preventDefault();
+    window.addEventListener("dragover", preventNavigation);
+    window.addEventListener("drop", preventNavigation);
+    enableDraftRecovery();
     void init();
-  }, [init]);
-
-  useEffect(() => {
-    const updateViewportWidth = () => setViewportWidth(window.innerWidth);
-    window.addEventListener("resize", updateViewportWidth);
-    return () => window.removeEventListener("resize", updateViewportWidth);
-  }, []);
+    return () => {
+      window.removeEventListener("dragover", preventNavigation);
+      window.removeEventListener("drop", preventNavigation);
+    };
+  }, [enableDraftRecovery, init]);
 
   useEffect(() => {
     unsavedResourceReport = unsavedResourceReport
@@ -146,6 +152,9 @@ export default function App() {
       if (path) void reloadIfChanged(path);
       else setStatus("Ignored a malformed filesystem change event.", "error");
     });
+    const offRewatch = Events.On("fs:rewatch", () => {
+      void recoverWatches();
+    });
     const offFsError = Events.On("fs:watch-error", (e: { data: unknown }) => {
       const message = parseErrorMessage(e.data);
       if (message) {
@@ -155,7 +164,7 @@ export default function App() {
         // error burst and blocks a failed Watch -> error -> Watch loop.
         if (isRecoverableWatchError(message)) {
           watchRecovery.request(async () => {
-            const recovered = await syncWatches();
+            const recovered = await recoverWatches();
             if (recovered) setStatus("File watcher recovered and open files are being monitored again.", "success");
             return recovered;
           });
@@ -186,6 +195,21 @@ export default function App() {
       if (payload) applyBigFileJobEvent("end", payload);
       else rejectBigFileJobEvent();
     });
+    // Subscribe first so a job that completes while the snapshot is in flight
+    // cannot leave this renderer permanently busy.
+    let listening = true;
+    void BigFile.GetJobSnapshot().then(({ sequence, active }) => {
+      if (!listening) return;
+      if (!active) {
+        applyBigFileJobEvent("idle", { sequence });
+        return;
+      }
+      const payload = parseBigFileJobStart(active);
+      if (payload && payload.sequence === sequence) applyBigFileJobEvent("start", payload);
+      else rejectBigFileJobEvent();
+    }).catch((error: unknown) => {
+      if (listening) setStatus("Could not recover Data Tools progress. " + errMessage(error), "error");
+    });
     const offMenu = Events.On("menu", (e: { data: unknown }) => {
       const action = parseMenuAction(e.data);
       if (action) runMenuAction(action);
@@ -195,21 +219,21 @@ export default function App() {
       void handleNativeCloseRequest(e.data, {
         // Read directly at request time. The selected React value and the
         // SetUnsavedResources bridge queue can both lag an immediate edit.
-        hasUnsavedResources: () => useStore.getState().tabs.some(isUnsavedResourceTab),
+        hasUnsavedResources: () => blockNativeClose(useStore.getState()),
         emitDecision: (decision) => Events.Emit("app:close-decision", decision),
         setStatus,
       });
     });
-    const offCloseBlocked = Events.On("app:close-blocked", () => {
-      setStatus("Save or explicitly discard all unsaved changes before closing Novera.", "error");
-    });
+    const offCloseBlocked = Events.On("app:close-blocked", reviewUnsavedChanges);
     return () => {
+      listening = false;
       offDelta();
       offDone();
       offErr();
       offAgent();
       offFs();
       offFsError();
+      offRewatch();
       offJobs();
       offArtifacts();
       offBigFileJobStart();
@@ -219,13 +243,18 @@ export default function App() {
       offCloseRequested();
       offCloseBlocked();
     };
-  }, [appendDelta, applyBigFileJobEvent, finishStream, failStream, handleAgentEvent, reloadIfChanged, setStatus, syncWatches]);
+  }, [appendDelta, applyBigFileJobEvent, finishStream, failStream, handleAgentEvent, reloadIfChanged, setStatus, recoverWatches]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!booted) return;
+      if (!booted || e.defaultPrevented || e.isComposing || e.altKey || e.getModifierState("AltGraph")) return;
       const mod = e.ctrlKey || e.metaKey;
-      const key = e.key.toLowerCase();
+      const key = /^Key[A-Z]$/.test(e.code) ? e.code.slice(3).toLowerCase()
+        : e.code === "Backquote" ? "`" : e.key.toLowerCase();
+      if (mod && document.querySelector('[aria-modal="true"]')) {
+        if (["s", "o", "w", "p", "b", "`"].includes(key)) e.preventDefault();
+        return;
+      }
       // Don't hijack toggle/palette shortcuts while typing in a plain input or
       // textarea (chat box, search, rename modal). The Monaco editor is exempt
       // so quick-open still works from the editor.
@@ -233,14 +262,19 @@ export default function App() {
       const inPlainField =
         !!el &&
         (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable) &&
-        !el.closest(".monaco-editor");
+        !el.closest(".monaco-editor, .xterm");
       if (mod && key === "s") {
+        if (e.shiftKey) {
+          e.preventDefault();
+          if (isOpen) runMenuAction("save_as");
+          return;
+        }
         // Monaco registers its own Ctrl+S (format-on-save then write). Let it
         // handle the keystroke when the editor is focused so we don't save
         // twice (and bypass format-on-save) from this global handler.
         if (el && el.closest(".monaco-editor")) return;
         e.preventDefault();
-        void saveActive();
+        runMenuAction("save");
         return;
       }
       if (mod && key === "o") {
@@ -253,6 +287,12 @@ export default function App() {
         requestCloseTab(activePath);
         return;
       }
+      if (mod && key === "b" && isOpen) {
+        e.preventDefault();
+        if (e.shiftKey) useStore.getState().toggleAssistant();
+        else toggleSidebar();
+        return;
+      }
       if (inPlainField) return;
       if (mod && e.shiftKey && key === "p") {
         e.preventDefault();
@@ -260,87 +300,52 @@ export default function App() {
       } else if (mod && key === "p") {
         e.preventDefault();
         openPalette("files");
-      } else if (mod && key === "b") {
-        e.preventDefault();
-        toggleSidebar();
-      } else if (mod && e.key === "`") {
+      } else if (isOpen && mod && key === "`") {
         e.preventDefault();
         togglePanel();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activePath, booted, pickAndOpen, requestCloseTab, saveActive, toggleSidebar, togglePanel, openPalette]);
+  }, [activePath, booted, isOpen, pickAndOpen, requestCloseTab, toggleSidebar, togglePanel, openPalette]);
 
-  const layout = fitPanelLayout(
-    viewportWidth,
-    isOpen && sidebarVisible,
-    isOpen && assistantVisible,
-    sidebarWidth,
-    assistantWidth,
-  );
-  const showSidebar = layout.showSidebar;
-  const showAssistant = layout.showAssistant;
+  if (!booted) return <BootSplash />;
 
-  useEffect(() => {
-    const fitted: { sidebarWidth?: number; assistantWidth?: number } = {};
-    if (showSidebar && layout.sidebarWidth !== sidebarWidth) fitted.sidebarWidth = layout.sidebarWidth;
-    if (showAssistant && layout.assistantWidth !== assistantWidth) fitted.assistantWidth = layout.assistantWidth;
-    if (Object.keys(fitted).length) useStore.setState(fitted);
-  }, [assistantWidth, layout.assistantWidth, layout.sidebarWidth, showAssistant, showSidebar, sidebarWidth]);
-
-  return (
+  const workbench = (
     <div className="app">
-      {!booted && <BootSplash ready={appReady} onDone={() => setBooted(true)} />}
-      <TitleBar />
-      <div
-        className="app-body"
-        style={{
-          gridTemplateColumns: `var(--activitybar-w) ${showSidebar ? layout.sidebarWidth + "px" : "0px"} 1fr ${
-            showAssistant ? layout.assistantWidth + "px" : "0px"
-          }`,
-        }}
-      >
-        <ActivityBar />
-        {showSidebar ? <SideBar /> : <div style={{ overflow: "hidden" }} />}
-        <div className="app-main">
-          {isOpen ? (
-            <>
-              <div className="editor-area">
-                <EditorTabs />
-                <Breadcrumb />
-                <div
-                  id="editor-tabpanel"
-                  className="editor-host"
-                  role="tabpanel"
-                  aria-labelledby={activeTabIndex >= 0 ? editorTabId(activeTabIndex) : undefined}
-                >
-                  <Suspense fallback={<div className="editor-placeholder" role="status">Loading editor…</div>}>
-                    <EditorPane />
-                  </Suspense>
-                </div>
-              </div>
-              {panelMounted && <Panel hidden={!panelVisible} />}
-            </>
-          ) : (
-            <div style={{ position: "relative", flex: 1 }}>
-              <Welcome />
-            </div>
-          )}
-        </div>
-        {showAssistant ? <AssistantPanel key={root} /> : <div style={{ overflow: "hidden" }} />}
-      </div>
-      <StatusBar />
+      {isOpen ? (
+        <Workbench />
+      ) : (
+        <>
+          <div className="welcome-host"><Welcome /></div>
+          <StatusBar />
+        </>
+      )}
       <FileContextMenu />
       <FileOpModal />
       <ConfirmDeleteModal />
       <CloseTabModal />
+      <SaveCopyModal />
+      <ClearChatModal />
+      <FolderReview />
       <CommandPalette />
       <ToolsModal />
+      <ArtifactReviewModal />
       <AuditLogModal />
       <CleanDumpModal />
       <BigToolsModal />
       <AboutModal />
+      <SettingsModal />
     </div>
+  );
+
+  return (
+    <>
+      <RecoveryBoundary label="workbench" resetKey={workspaceInstanceId}>
+        {workbench}
+      </RecoveryBoundary>
+      <DraftRecoveryModal />
+      {quitReviewOpen && <QuitReviewModal />}
+    </>
   );
 }

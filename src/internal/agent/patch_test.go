@@ -53,3 +53,41 @@ func TestParseUnifiedHunksEmpty(t *testing.T) {
 		t.Error("expected error for a patch with no hunks")
 	}
 }
+
+func TestPatchLineBoundariesAndCRLF(t *testing.T) {
+	for _, tc := range []struct{ content, patch, want string }{
+		{"--value\r\nnext\r\n", "--- a\n+++ b\n@@\n---value\n+++value\n next\n", "++value\r\nnext\r\n"},
+		{"x\r\ny\r\n", "@@\r\n-x\r\n+first\r\n+second\r\n", "first\r\nsecond\r\ny\r\n"},
+		{"before\nmiddle\nafter", "@@\n-middle\n", "before\nafter"},
+		{"before\nlast", "@@\n-last\n", "before"},
+	} {
+		hunks, err := parseUnifiedHunks(tc.patch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := applyHunks(tc.content, hunks)
+		if err != nil || got != tc.want {
+			t.Fatalf("got %q (%v), want %q", got, err, tc.want)
+		}
+	}
+	h, _ := parseUnifiedHunks("@@\n-foo\n+replacement\n")
+	if _, err := applyHunks("prefix foo\nfoobar\n", h); err == nil {
+		t.Fatal("accepted a fragment")
+	}
+}
+
+func TestToolValidationRejectsImplicitEmptyWritesAndMultilineCommands(t *testing.T) {
+	s := &Service{}
+	tools, _ := s.buildTools()
+	for _, bad := range []map[string]any{{"path": "a"}, {"path": "a", "content": false}} {
+		if err := validateToolInputs("write_file", tools["write_file"].parameters, bad); err == nil {
+			t.Fatal("accepted missing or non-string contents")
+		}
+	}
+	if err := validateToolInputs("write_file", tools["write_file"].parameters, map[string]any{"path": "a", "content": ""}); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateToolInputs("run_command", tools["run_command"].parameters, map[string]any{"command": "one\ntwo"}); err == nil {
+		t.Fatal("accepted multiline command")
+	}
+}

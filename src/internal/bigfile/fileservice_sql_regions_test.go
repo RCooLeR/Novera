@@ -1,6 +1,8 @@
 package bigfile
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,6 +47,48 @@ func TestSQLExtractionRegionsRejectMissingStatementKind(t *testing.T) {
 	}
 }
 
+func TestSQLSplitCancellationRetainsOnlyCompletedTables(t *testing.T) {
+	service := NewFileService()
+	source := writeTempFile(t, "split.sql", []byte("CREATE TABLE a(id int);\nCREATE TABLE b(id int);\n"))
+	meta, err := service.OpenFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.CloseFile(meta.FileID)
+	if _, err := service.SqlAnalyze(meta.FileID); err != nil {
+		t.Fatal(err)
+	}
+	current, summary, err := service.sqlSummaryFor(meta.FileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer current.Release()
+	dir := t.TempDir()
+	published := false
+	service.jobs().afterOutputPublication = func(_ string, err error) { published = err == nil }
+	_, err = service.withFileJobResult(meta.FileID, "Split SQL dump", jobKindTransform, func(ctx context.Context, _ func(int64, string)) (sqlextract.WriteSummary, error) {
+		return sqlextract.SplitByTable(ctx, current.Doc, current.Path, summary, sqlextract.WriteOptions{
+			OutputDir: dir,
+			Progress: func(_, _ int64, _ int) {
+				if published {
+					published = false
+					if err := service.CancelJob(activeBigFileJobID(t, service)); err != nil {
+						t.Errorf("cancel after first table: %v", err)
+					}
+				}
+			},
+		})
+	})
+	incomplete, ok := errors.AsType[*sqlextract.IncompleteWriteError](err)
+	if !errors.Is(err, ErrJobCancelled) || !ok || len(incomplete.Summary.Outputs) != 1 || incomplete.Summary.Complete {
+		t.Fatalf("expected cancellation after one table, got %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), ".sql") {
+		t.Fatalf("remaining outputs: %v, err %v", entries, err)
+	}
+}
+
 func TestSQLServiceSplitUsesExactQualifiedRegions(t *testing.T) {
 	dir := t.TempDir()
 	source := filepath.Join(dir, "qualified-split.sql")
@@ -76,10 +120,10 @@ func TestSQLServiceSplitUsesExactQualifiedRegions(t *testing.T) {
 	}
 
 	checks := map[string]string{
-		"`db1`.`records`": "CREATE TABLE `db1`.`records` (`id` int);" +
-			"INSERT INTO `db1`.`records` VALUES (1);" +
+		"`db1`.`records`": "CREATE TABLE `db1`.`records` (`id` int);\n" +
+			"INSERT INTO `db1`.`records` VALUES (1);\n" +
 			"INSERT INTO `db1`.`records` VALUES (3);",
-		"`db2`.`records`": "CREATE TABLE `db2`.`records` (`id` int);" +
+		"`db2`.`records`": "CREATE TABLE `db2`.`records` (`id` int);\n" +
 			"INSERT INTO `db2`.`records` VALUES (2);",
 	}
 	for identity, want := range checks {
@@ -88,7 +132,7 @@ func TestSQLServiceSplitUsesExactQualifiedRegions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read split output for %s: %v", identity, err)
 		}
-		if string(got) != want {
+		if string(got) != sqlextract.SliceWarning+want {
 			t.Fatalf("split output for %s = %q, want %q", identity, got, want)
 		}
 		if strings.Contains(string(got), "UPDATE") {
@@ -130,8 +174,8 @@ func TestSQLServiceExportsOnlyQualifiedInterleavedTableRegions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "CREATE TABLE `db1`.`records` (`id` int);INSERT INTO `db1`.`records` VALUES (1);INSERT INTO `db1`.`records` VALUES (3);"
-	if string(got) != want {
+	want := "CREATE TABLE `db1`.`records` (`id` int);\nINSERT INTO `db1`.`records` VALUES (1);\nINSERT INTO `db1`.`records` VALUES (3);"
+	if string(got) != sqlextract.SliceWarning+want {
 		t.Fatalf("qualified table output = %q, want %q", got, want)
 	}
 
@@ -143,8 +187,8 @@ func TestSQLServiceExportsOnlyQualifiedInterleavedTableRegions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = "INSERT INTO `db1`.`records` VALUES (1);INSERT INTO `db1`.`records` VALUES (3);"
-	if string(got) != want {
+	want = "INSERT INTO `db1`.`records` VALUES (1);\nINSERT INTO `db1`.`records` VALUES (3);"
+	if string(got) != sqlextract.SliceWarning+want {
 		t.Fatalf("qualified data output = %q, want %q", got, want)
 	}
 
@@ -157,7 +201,7 @@ func TestSQLServiceExportsOnlyQualifiedInterleavedTableRegions(t *testing.T) {
 		t.Fatal(err)
 	}
 	want = "CREATE TABLE `db1`.`records` (`id` int);"
-	if string(got) != want {
+	if string(got) != sqlextract.SliceWarning+want {
 		t.Fatalf("qualified schema output = %q, want %q", got, want)
 	}
 	if sourceAfter, err := os.ReadFile(source); err != nil || string(sourceAfter) != sourceText {

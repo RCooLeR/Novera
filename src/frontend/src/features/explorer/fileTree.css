@@ -1,0 +1,17 @@
+.tree { font-size: var(--fs-md); }
+.tree__row {
+  display: flex; align-items: center; gap: 4px;
+  height: 22px; padding-right: 8px; cursor: pointer;
+  white-space: nowrap; color: var(--text);
+}
+.tree__row:hover { background: var(--bg-hover); }
+.tree__row.selected { background: var(--bg-active); }
+.tree__row.selected::before {
+  content: ""; position: absolute; left: 0; width: 2px; height: 22px; background: var(--accent);
+}
+.tree__twisty { width: 16px; height: 16px; display: grid; place-items: center; color: var(--text-faint); flex: none; }
+.tree__icon { width: 16px; height: 16px; display: grid; place-items: center; flex: none; }
+.tree__label { overflow: hidden; text-overflow: ellipsis; }
+.tree__spinner { width: 13px; height: 13px; }
+.tree__error { color: var(--red); font-size: var(--fs-sm); padding: 2px 8px 2px 24px; }
+.tree__empty { color: var(--text-faint); font-size: var(--fs-sm); padding: 12px 16px; }

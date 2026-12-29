@@ -1,0 +1,20 @@
+.palette-overlay { position: fixed; inset: 0; z-index: var(--z-palette); background: rgba(1, 4, 9, 0.4); }
+.palette {
+  width: 560px; max-width: 92vw; margin: 70px auto 0;
+  background: var(--bg-elevated); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-2); overflow: hidden;
+}
+.palette__input {
+  width: 100%; padding: 12px 14px; background: var(--bg-input); border: none;
+  border-bottom: 1px solid var(--border); color: var(--text); font-size: var(--fs-lg); font-family: var(--sans);
+}
+.palette__list { max-height: 50vh; overflow: auto; padding: 6px; }
+.palette__empty { color: var(--text-faint); font-size: var(--fs-sm); padding: 14px; text-align: center; }
+.palette__item {
+  display: flex; align-items: center; gap: 9px; padding: 7px 10px; border-radius: var(--radius); cursor: pointer;
+}
+.palette__item.selected { background: var(--action); color: var(--on-action); }
+.palette__cmdicon { flex: none; opacity: 0.8; }
+.palette__primary { font-size: var(--fs-md); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.palette__secondary { font-size: var(--fs-xs); color: var(--text-faint); margin-left: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 55%; }
+.palette__item.selected .palette__secondary { color: var(--on-action); }

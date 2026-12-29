@@ -4,15 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
-	"strings"
+	"unicode/utf8"
 
-	"novera/internal/bigfile/asciifold"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/transform"
 )
 
 const (
@@ -54,6 +52,29 @@ const (
 // byte lengths are recalculated. Ambiguous SQL dialect constructs fail closed;
 // callers must publish dst atomically only after this function succeeds.
 func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total int64, find []byte, replacement []byte, opts BatchOptions) (int64, error) {
+	summary, err := ReplaceSQLPlainWithReport(ctx, src, dst, total, find, replacement, opts)
+	return summary.Matches, err
+}
+
+// SQLReplaceReport counts regions, not matches, outside the supported scope.
+// No part of the original text is retained for reporting.
+type SQLReplaceReport struct {
+	Matches        int64
+	TextLiterals   int64
+	QuotedRegions  int64
+	BinaryLiterals int64
+	Comments       int64
+}
+
+// ReplaceSQLPlainWithReport runs ReplaceSQLPlain and reports its coverage.
+func ReplaceSQLPlainWithReport(ctx context.Context, src io.Reader, dst io.Writer, total int64, find, replacement []byte, opts BatchOptions) (SQLReplaceReport, error) {
+	var report SQLReplaceReport
+	var err error
+	report.Matches, err = replaceSQLPlain(ctx, src, dst, total, find, replacement, opts, &report)
+	return report, err
+}
+
+func replaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total int64, find, replacement []byte, opts BatchOptions, report *SQLReplaceReport) (int64, error) {
 	if src == nil || dst == nil {
 		return 0, errors.New("SQL replacement source and destination are required")
 	}
@@ -65,6 +86,9 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 	}
 	if len(replacement) > MaxSQLReplaceReplacementBytes {
 		return 0, fmt.Errorf("%w: replacement has %d bytes, maximum is %d", ErrSQLReplaceResourceLimit, len(replacement), MaxSQLReplaceReplacementBytes)
+	}
+	if !utf8.Valid(find) || !utf8.Valid(replacement) {
+		return 0, fmt.Errorf("%w: find and replacement text must be UTF-8", ErrUnsupportedSQLReplaceContext)
 	}
 	// Without an explicit dialect, emitting backslash/control escapes is
 	// ambiguous between MySQL and standard-conforming SQL. Quotes are safe
@@ -94,14 +118,19 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 	if readerSize < 4*1024 {
 		readerSize = 4 * 1024
 	}
-	reader := bufio.NewReaderSize(src, readerSize)
+	// Metadata samples only the beginning of the dump. Validate the full
+	// stream before its staged output can be published.
+	reader := bufio.NewReaderSize(transform.NewReader(src, encoding.UTF8Validator), readerSize)
+	mysql := hasMySQLDumpHeader(reader)
 	writer := bufio.NewWriterSize(dst, plainReplaceWriteBufferSize)
 	detector := sqlReplaceContextDetector{}
 	code := make([]byte, 0, 64*1024)
 	history := make([]byte, 0, 128)
 	state := sqlLexNormal
 	blockDepth := 0
+	executable := false
 	var processed int64
+	var regionStart int64
 	var matches int64
 	var nextProgress int64 = 4 * 1024 * 1024
 
@@ -123,7 +152,7 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 			return nil
 		}
 		if detector.Inspect(code) {
-			return ErrUnsupportedSQLReplaceContext
+			return fmt.Errorf("unsupported SQL mode or statement near byte %d: %w", processed, ErrUnsupportedSQLReplaceContext)
 		}
 		code = code[:0]
 		return nil
@@ -157,12 +186,17 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 		}
 		b, readErr := reader.ReadByte()
 		if readErr != nil {
+			if errors.Is(readErr, encoding.ErrInvalidUTF8) {
+				return matches, fmt.Errorf("invalid UTF-8 at byte %d: %w", processed, readErr)
+			}
 			if !errors.Is(readErr, io.EOF) {
 				return matches, readErr
 			}
 			switch state {
-			case sqlLexBlockComment, sqlLexBacktickIdentifier, sqlLexDoubleQuotedIdentifier, sqlLexBracketIdentifier:
-				return matches, ErrUnsupportedSQLReplaceContext
+			case sqlLexBlockComment:
+				return matches, fmt.Errorf("unterminated block comment at byte %d: %w", regionStart, ErrUnsupportedSQLReplaceContext)
+			case sqlLexBacktickIdentifier, sqlLexDoubleQuotedIdentifier, sqlLexBracketIdentifier:
+				return matches, fmt.Errorf("unterminated quoted region at byte %d: %w", regionStart, ErrUnsupportedSQLReplaceContext)
 			}
 			if err := flushCode(); err != nil {
 				return matches, err
@@ -191,6 +225,13 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 			}
 
 		case sqlLexBlockComment:
+			// Versioned comments can change SQL_MODE. Include their contents
+			// in the bounded directive scan before accepting another literal.
+			if executable {
+				if err := appendCode(b); err != nil {
+					return matches, err
+				}
+			}
 			if err := writeByte(b); err != nil {
 				return matches, err
 			}
@@ -203,7 +244,7 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 					}
 					blockDepth++
 					if blockDepth > maxSQLLexerNesting {
-						return matches, ErrUnsupportedSQLReplaceContext
+						return matches, fmt.Errorf("comment nesting exceeds %d levels at byte %d: %w", maxSQLLexerNesting, processed-2, ErrUnsupportedSQLReplaceContext)
 					}
 				}
 			} else if b == '*' {
@@ -236,6 +277,9 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 			if b == '\\' && state != sqlLexBracketIdentifier {
 				if escaped, escapeErr := reader.ReadByte(); escapeErr == nil {
 					processed++
+					if escaped == closeByte {
+						return matches, fmt.Errorf("ambiguous quoted identifier at byte %d: %w", processed-2, ErrUnsupportedSQLReplaceContext)
+					}
 					if err := writeByte(escaped); err != nil {
 						return matches, err
 					}
@@ -263,6 +307,10 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 			switch b {
 			case '-':
 				if next, peekErr := reader.Peek(1); peekErr == nil && next[0] == '-' {
+					if tail, _ := reader.Peek(2); len(tail) == 2 && tail[1] > ' ' {
+						return matches, fmt.Errorf("ambiguous double dash at byte %d: %w", processed-1, ErrUnsupportedSQLReplaceContext)
+					}
+					report.Comments++
 					if err := writeByte(b); err != nil {
 						return matches, err
 					}
@@ -285,6 +333,10 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 				}
 
 			case '#':
+				if tail, _ := reader.Peek(1); len(tail) == 1 && (tail[0] == '>' || tail[0] == '-') {
+					return matches, fmt.Errorf("ambiguous hash operator at byte %d: %w", processed-1, ErrUnsupportedSQLReplaceContext)
+				}
+				report.Comments++
 				if err := writeByte(b); err != nil {
 					return matches, err
 				}
@@ -295,6 +347,8 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 
 			case '/':
 				if next, peekErr := reader.Peek(1); peekErr == nil && next[0] == '*' {
+					report.Comments++
+					regionStart = processed - 1
 					if err := writeByte(b); err != nil {
 						return matches, err
 					}
@@ -308,6 +362,8 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 					}
 					state = sqlLexBlockComment
 					blockDepth = 1
+					marker, _ := reader.Peek(2)
+					executable = bytes.HasPrefix(marker, []byte("!")) || bytes.EqualFold(marker, []byte("M!"))
 					break
 				}
 				if err := writeByte(b); err != nil {
@@ -318,6 +374,8 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 				}
 
 			case '`':
+				report.QuotedRegions++
+				regionStart = processed - 1
 				if err := writeByte(b); err != nil {
 					return matches, err
 				}
@@ -327,6 +385,8 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 				state = sqlLexBacktickIdentifier
 
 			case '"':
+				report.QuotedRegions++
+				regionStart = processed - 1
 				if err := writeByte(b); err != nil {
 					return matches, err
 				}
@@ -336,6 +396,8 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 				state = sqlLexDoubleQuotedIdentifier
 
 			case '[':
+				report.QuotedRegions++
+				regionStart = processed - 1
 				if err := writeByte(b); err != nil {
 					return matches, err
 				}
@@ -346,7 +408,7 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 
 			case '$':
 				if beginsSQLDollarQuote(reader) {
-					return matches, ErrUnsupportedSQLReplaceContext
+					return matches, fmt.Errorf("unsupported dollar quote at byte %d: %w", processed-1, ErrUnsupportedSQLReplaceContext)
 				}
 				if err := writeByte(b); err != nil {
 					return matches, err
@@ -360,18 +422,20 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 					return matches, err
 				}
 				prefix := classifySQLLiteralPrefix(history)
-				decoded, raw, consumed, hasBackslash, literalErr := readSQLSingleQuotedLiteral(reader)
+				start := processed - 1
+				decoded, raw, consumed, hasBackslash, literalErr := readSQLSingleQuotedLiteral(ctx, reader, mysql)
 				processed += consumed
 				if literalErr != nil {
-					return matches, literalErr
+					return matches, fmt.Errorf("SQL literal at byte %d: %w", start, literalErr)
 				}
-				if bytes.Contains(bytes.ToUpper(decoded), []byte("NO_BACKSLASH_ESCAPES")) {
-					return matches, ErrUnsupportedSQLReplaceContext
+				if !detector.dataStatement() && bytes.Contains(bytes.ToUpper(decoded), []byte("NO_BACKSLASH_ESCAPES")) {
+					return matches, fmt.Errorf("NO_BACKSLASH_ESCAPES at byte %d: %w", start, ErrUnsupportedSQLReplaceContext)
 				}
 				if prefix == sqlLiteralUnsupported {
-					return matches, ErrUnsupportedSQLReplaceContext
+					return matches, fmt.Errorf("unsupported literal prefix at byte %d: %w", start, ErrUnsupportedSQLReplaceContext)
 				}
 				if prefix == sqlLiteralOpaque {
+					report.BinaryLiterals++
 					if _, err := writer.Write(raw); err != nil {
 						return matches, err
 					}
@@ -380,21 +444,22 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 					}
 					break
 				}
+				report.TextLiterals++
 				next, count, replaceErr := replaceSQLLiteralDecoded(decoded, find, replacement, opts)
 				if replaceErr != nil {
-					return matches, replaceErr
+					return matches, fmt.Errorf("SQL literal at byte %d: %w", start, replaceErr)
 				}
 				if count == 0 {
 					if _, err := writer.Write(raw); err != nil {
 						return matches, err
 					}
 				} else {
-					if hasBackslash {
-						return matches, ErrUnsupportedSQLReplaceContext
+					if hasBackslash && !mysql {
+						return matches, fmt.Errorf("escaped literal at byte %d requires a MySQL or MariaDB dump header: %w", start, ErrUnsupportedSQLReplaceContext)
 					}
-					encoded, encodeErr := appendSQLSingleQuotedLiteral(nil, next)
+					encoded, encodeErr := appendSQLSingleQuotedLiteral(nil, next, mysql)
 					if encodeErr != nil {
-						return matches, encodeErr
+						return matches, fmt.Errorf("encode SQL literal at byte %d: %w", start, encodeErr)
 					}
 					if _, err := writer.Write(encoded); err != nil {
 						return matches, err
@@ -417,705 +482,4 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 		}
 		reportProgress(false)
 	}
-}
-
-type sqlLiteralPrefix uint8
-
-const (
-	sqlLiteralText sqlLiteralPrefix = iota
-	sqlLiteralOpaque
-	sqlLiteralUnsupported
-)
-
-func classifySQLLiteralPrefix(history []byte) sqlLiteralPrefix {
-	if len(history) == 0 || isSQLSpace(history[len(history)-1]) {
-		return sqlLiteralText
-	}
-	end := len(history)
-	start := end
-	for start > 0 && isSQLIdentifierByte(history[start-1]) {
-		start--
-	}
-	if start == end {
-		return sqlLiteralText
-	}
-	token := strings.ToUpper(string(history[start:end]))
-	switch token {
-	case "X", "B":
-		return sqlLiteralOpaque
-	case "E":
-		return sqlLiteralUnsupported
-	case "N":
-		return sqlLiteralText
-	}
-	if strings.HasPrefix(token, "_") {
-		return sqlLiteralText
-	}
-	return sqlLiteralUnsupported
-}
-
-func beginsSQLDollarQuote(reader *bufio.Reader) bool {
-	const maxTagBytes = 64
-	peek, err := reader.Peek(maxTagBytes)
-	if err != nil && len(peek) == 0 {
-		return false
-	}
-	for index, b := range peek {
-		if b == '$' {
-			return index == 0 || isSQLDollarTagStart(peek[0])
-		}
-		if !isSQLIdentifierByte(b) {
-			return false
-		}
-	}
-	return false
-}
-
-func isSQLDollarTagStart(b byte) bool {
-	return b == '_' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z'
-}
-
-func isSQLIdentifierByte(b byte) bool {
-	return b == '_' || b == '$' || b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z'
-}
-
-func isSQLSpace(b byte) bool {
-	switch b {
-	case ' ', '\t', '\r', '\n', '\f':
-		return true
-	default:
-		return false
-	}
-}
-
-// readSQLSingleQuotedLiteral is called after the opening quote has already
-// been consumed. raw includes both delimiters exactly as read.
-func readSQLSingleQuotedLiteral(reader *bufio.Reader) (decoded []byte, raw []byte, consumed int64, hasBackslash bool, err error) {
-	raw = append(raw, '\'')
-	for {
-		b, readErr := reader.ReadByte()
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				return nil, nil, consumed, hasBackslash, ErrUnsupportedSQLReplaceContext
-			}
-			return nil, nil, consumed, hasBackslash, readErr
-		}
-		consumed++
-		raw = append(raw, b)
-		if b == '\'' {
-			next, peekErr := reader.Peek(1)
-			if peekErr == nil && next[0] == '\'' {
-				doubled, _ := reader.ReadByte()
-				consumed++
-				raw = append(raw, doubled)
-				decoded = append(decoded, '\'')
-				continue
-			}
-			return decoded, raw, consumed, hasBackslash, nil
-		}
-		if b == '\\' {
-			hasBackslash = true
-			escaped, escapeErr := reader.ReadByte()
-			if escapeErr != nil {
-				return nil, nil, consumed, hasBackslash, ErrUnsupportedSQLReplaceContext
-			}
-			consumed++
-			raw = append(raw, escaped)
-			decoded = append(decoded, decodeSQLBackslashEscape(escaped))
-		} else {
-			decoded = append(decoded, b)
-		}
-		if len(decoded) > MaxSQLSerializedLiteralBytes || len(raw) > 2*MaxSQLSerializedLiteralBytes+2 {
-			return nil, nil, consumed, hasBackslash, fmt.Errorf("%w: SQL string literal exceeds %d decoded bytes", ErrSQLReplaceResourceLimit, MaxSQLSerializedLiteralBytes)
-		}
-	}
-}
-
-func decodeSQLBackslashEscape(b byte) byte {
-	switch b {
-	case '0':
-		return 0
-	case 'b':
-		return '\b'
-	case 'n':
-		return '\n'
-	case 'r':
-		return '\r'
-	case 't':
-		return '\t'
-	case 'Z':
-		return 26
-	default:
-		return b
-	}
-}
-
-func appendSQLSingleQuotedLiteral(dst []byte, value []byte) ([]byte, error) {
-	if len(value) > MaxSQLSerializedOutputLiteralBytes {
-		return nil, fmt.Errorf("%w: rewritten SQL literal exceeds %d bytes", ErrSQLReplaceResourceLimit, MaxSQLSerializedOutputLiteralBytes)
-	}
-	dst = append(dst, '\'')
-	for _, b := range value {
-		switch b {
-		case '\'':
-			dst = append(dst, '\'', '\'')
-		case '\\', 0, 26:
-			return nil, ErrUnsupportedSQLReplaceContext
-		default:
-			dst = append(dst, b)
-		}
-	}
-	dst = append(dst, '\'')
-	return dst, nil
-}
-
-func replaceSQLLiteralDecoded(value []byte, find []byte, replacement []byte, opts BatchOptions) ([]byte, int, error) {
-	if !hasSQLPlainMatch(value, find, opts) {
-		return value, 0, nil
-	}
-	if !containsPHPSerialization(value) {
-		if encodedPHPSerializationHazard(value, find, opts) {
-			return nil, 0, ErrUnsupportedPHPSerializedData
-		}
-		return replaceBytesBounded(value, find, replacement, opts)
-	}
-	parser := phpSerializedRewriter{
-		input:           value,
-		find:            find,
-		replacement:     replacement,
-		caseInsensitive: opts.CaseInsensitive,
-		wholeWord:       opts.WholeWord,
-	}
-	out, err := parser.parseValue(0)
-	if err != nil {
-		return nil, 0, err
-	}
-	if parser.pos != len(value) {
-		return nil, 0, ErrUnsupportedPHPSerializedData
-	}
-	return out, parser.matches, nil
-}
-
-func hasSQLPlainMatch(value []byte, find []byte, opts BatchOptions) bool {
-	needle := find
-	if opts.CaseInsensitive {
-		needle = asciifold.Fold(find)
-	}
-	searchPos := 0
-	for searchPos < len(value) {
-		index := indexPlain(value[searchPos:], needle, opts.CaseInsensitive)
-		if index < 0 {
-			return false
-		}
-		start := searchPos + index
-		if replaceWordBoundaryOK(value, start, len(find), 0, int64(len(value)), opts.WholeWord) {
-			return true
-		}
-		searchPos = start + 1
-	}
-	return false
-}
-
-func replaceBytesBounded(value []byte, find []byte, replacement []byte, opts BatchOptions) ([]byte, int, error) {
-	needle := find
-	if opts.CaseInsensitive {
-		needle = asciifold.Fold(find)
-	}
-	positions := make([]int, 0, 8)
-	for searchPos := 0; searchPos < len(value); {
-		index := indexPlain(value[searchPos:], needle, opts.CaseInsensitive)
-		if index < 0 {
-			break
-		}
-		start := searchPos + index
-		if replaceWordBoundaryOK(value, start, len(find), 0, int64(len(value)), opts.WholeWord) {
-			positions = append(positions, start)
-			searchPos = start + len(find)
-		} else {
-			searchPos = start + 1
-		}
-	}
-	if len(positions) == 0 {
-		return value, 0, nil
-	}
-	outputLength := int64(len(value))
-	delta := int64(len(replacement)) - int64(len(find))
-	if delta > 0 {
-		count := int64(len(positions))
-		limit := int64(MaxSQLSerializedOutputLiteralBytes)
-		if outputLength > limit || count > (limit-outputLength)/delta {
-			return nil, 0, fmt.Errorf("%w: rewritten SQL literal exceeds %d bytes", ErrSQLReplaceResourceLimit, MaxSQLSerializedOutputLiteralBytes)
-		}
-		outputLength += count * delta
-	} else {
-		outputLength += int64(len(positions)) * delta
-	}
-	if outputLength < 0 || outputLength > int64(MaxSQLSerializedOutputLiteralBytes) {
-		return nil, 0, fmt.Errorf("%w: invalid rewritten SQL literal size", ErrSQLReplaceResourceLimit)
-	}
-	out := make([]byte, 0, int(outputLength))
-	writePos := 0
-	for _, start := range positions {
-		out = append(out, value[writePos:start]...)
-		out = append(out, replacement...)
-		writePos = start + len(find)
-	}
-	out = append(out, value[writePos:]...)
-	return out, len(positions), nil
-}
-
-func encodedPHPSerializationHazard(value []byte, find []byte, opts BatchOptions) bool {
-	trimmed := bytes.TrimSpace(value)
-	if len(trimmed) < 8 {
-		return false
-	}
-	if decoded, ok := decodeLikelyHex(trimmed); ok && containsPHPSerialization(decoded) {
-		return true
-	}
-	if decoded, ok := decodeLikelyBase64(trimmed); ok && containsPHPSerialization(decoded) {
-		return true
-	}
-	return false
-}
-
-func decodeLikelyHex(value []byte) ([]byte, bool) {
-	text := string(value)
-	if strings.HasPrefix(text, "0x") || strings.HasPrefix(text, "0X") {
-		text = text[2:]
-	}
-	if len(text) < 8 || len(text)%2 != 0 {
-		return nil, false
-	}
-	for _, char := range text {
-		if !((char >= '0' && char <= '9') || (char >= 'a' && char <= 'f') || (char >= 'A' && char <= 'F')) {
-			return nil, false
-		}
-	}
-	decoded, err := hex.DecodeString(text)
-	return decoded, err == nil
-}
-
-func decodeLikelyBase64(value []byte) ([]byte, bool) {
-	text := string(value)
-	if len(text) < 12 || len(text)%4 != 0 {
-		return nil, false
-	}
-	for _, char := range text {
-		if !((char >= 'A' && char <= 'Z') || (char >= 'a' && char <= 'z') ||
-			(char >= '0' && char <= '9') || char == '+' || char == '/' || char == '=') {
-			return nil, false
-		}
-	}
-	decoded, err := base64.StdEncoding.DecodeString(text)
-	return decoded, err == nil
-}
-
-type sqlReplaceContextDetector struct {
-	tail string
-}
-
-var unsupportedSQLReplaceContextMarkers = []string{
-	"DELIMITER",
-	"NO_BACKSLASH_ESCAPES",
-	"CREATE PROCEDURE",
-	"CREATE FUNCTION",
-	"CREATE TRIGGER",
-	"CREATE EVENT",
-	"CREATE OR REPLACE PROCEDURE",
-	"CREATE OR REPLACE FUNCTION",
-	"CREATE OR REPLACE TRIGGER",
-	"CREATE OR REPLACE EVENT",
-	"CREATE DEFINER",
-	"DO $$",
-	"COPY ",
-	"\\COPY ",
-	"SET TERM",
-	"\nGO\n",
-	"\r\nGO\r\n",
-}
-
-func (detector *sqlReplaceContextDetector) Inspect(chunk []byte) bool {
-	if len(chunk) == 0 {
-		return false
-	}
-	text := strings.ToUpper(detector.tail + string(chunk))
-	for _, marker := range unsupportedSQLReplaceContextMarkers {
-		if strings.Contains(text, marker) {
-			return true
-		}
-	}
-	const maxTail = 128
-	if len(text) > maxTail {
-		detector.tail = text[len(text)-maxTail:]
-	} else {
-		detector.tail = text
-	}
-	return false
-}
-
-type phpSerializationScanState uint8
-
-const (
-	phpSerializationIdle phpSerializationScanState = iota
-	phpSerializationWantColon
-	phpSerializationWantDigit
-	phpSerializationDigits
-	phpSerializationWantValueStart
-	phpSerializationEscapedQuote
-)
-
-// phpSerializationDetector recognizes high-confidence native PHP
-// serialization prefixes in constant memory, including across scan chunks.
-type phpSerializationDetector struct {
-	state      phpSerializationScanState
-	kind       byte
-	nextOffset int64
-	detected   bool
-}
-
-func (detector *phpSerializationDetector) Inspect(data []byte) {
-	if detector.detected {
-		detector.nextOffset += int64(len(data))
-		return
-	}
-	for index, b := range data {
-		detector.inspectByte(b, detector.nextOffset+int64(index))
-		if detector.detected {
-			break
-		}
-	}
-	detector.nextOffset += int64(len(data))
-}
-
-func (detector *phpSerializationDetector) inspectByte(b byte, offset int64) {
-	switch detector.state {
-	case phpSerializationIdle:
-		detector.restartAt(b)
-	case phpSerializationWantColon:
-		if b == ':' {
-			detector.state = phpSerializationWantDigit
-			return
-		}
-		detector.restartAt(b)
-	case phpSerializationWantDigit:
-		if isASCIIDigit(b) {
-			detector.state = phpSerializationDigits
-			return
-		}
-		detector.restartAt(b)
-	case phpSerializationDigits:
-		if isASCIIDigit(b) {
-			return
-		}
-		if b == ':' {
-			detector.state = phpSerializationWantValueStart
-			return
-		}
-		detector.restartAt(b)
-	case phpSerializationWantValueStart:
-		if detector.kind == 'a' {
-			if b == '{' {
-				detector.detected = true
-				return
-			}
-			detector.restartAt(b)
-			return
-		}
-		if b == '"' {
-			detector.detected = true
-			return
-		}
-		if b == '\\' {
-			detector.state = phpSerializationEscapedQuote
-			return
-		}
-		detector.restartAt(b)
-	case phpSerializationEscapedQuote:
-		if b == '\\' {
-			return
-		}
-		if b == '"' {
-			detector.detected = true
-			return
-		}
-		detector.restartAt(b)
-	default:
-		detector.state = phpSerializationIdle
-		detector.restartAt(b)
-	}
-	_ = offset
-}
-
-func (detector *phpSerializationDetector) restartAt(b byte) {
-	if isPHPSerializationLengthKind(b) {
-		detector.kind = b
-		detector.state = phpSerializationWantColon
-		return
-	}
-	detector.kind = 0
-	detector.state = phpSerializationIdle
-}
-
-func containsPHPSerialization(value []byte) bool {
-	var detector phpSerializationDetector
-	detector.Inspect(value)
-	return detector.detected
-}
-
-func isPHPSerializationLengthKind(b byte) bool {
-	switch b {
-	case 'a', 's', 'S', 'O', 'C', 'E':
-		return true
-	default:
-		return false
-	}
-}
-
-func isASCIIDigit(b byte) bool {
-	return b >= '0' && b <= '9'
-}
-
-type phpSerializedRewriter struct {
-	input           []byte
-	pos             int
-	find            []byte
-	replacement     []byte
-	caseInsensitive bool
-	wholeWord       bool
-	matches         int
-	nodes           int
-}
-
-func (parser *phpSerializedRewriter) parseValue(depth int) ([]byte, error) {
-	if depth > maxPHPSerializedDepth || parser.nodes >= maxPHPSerializedNodes || parser.pos >= len(parser.input) {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	parser.nodes++
-	switch parser.input[parser.pos] {
-	case 'N':
-		return parser.copyNull()
-	case 'b', 'i', 'd', 'r', 'R':
-		return parser.copyScalar()
-	case 's', 'E':
-		return parser.parseByteString(parser.input[parser.pos])
-	case 'S':
-		// Upper-case S uses escaped-byte semantics that cannot be treated as a
-		// raw byte string without a dedicated decoder.
-		return nil, ErrUnsupportedPHPSerializedData
-	case 'a':
-		return parser.parseArray(depth)
-	case 'O':
-		return parser.parseObject(depth)
-	case 'C':
-		// Serializable::serialize payloads are opaque application-defined data.
-		return nil, ErrUnsupportedPHPSerializedData
-	default:
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-}
-
-func (parser *phpSerializedRewriter) copyNull() ([]byte, error) {
-	if len(parser.input)-parser.pos < 2 || parser.input[parser.pos] != 'N' || parser.input[parser.pos+1] != ';' {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	parser.pos += 2
-	return []byte{'N', ';'}, nil
-}
-
-func (parser *phpSerializedRewriter) copyScalar() ([]byte, error) {
-	start := parser.pos
-	kind := parser.input[parser.pos]
-	if len(parser.input)-parser.pos < 3 || parser.input[parser.pos+1] != ':' {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	parser.pos += 2
-	valueStart := parser.pos
-	for parser.pos < len(parser.input) && parser.input[parser.pos] != ';' {
-		parser.pos++
-	}
-	if parser.pos >= len(parser.input) || parser.pos == valueStart {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	value := parser.input[valueStart:parser.pos]
-	if !validPHPSerializedScalar(kind, value) {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	parser.pos++
-	return append([]byte(nil), parser.input[start:parser.pos]...), nil
-}
-
-func validPHPSerializedScalar(kind byte, value []byte) bool {
-	switch kind {
-	case 'b':
-		return bytes.Equal(value, []byte{'0'}) || bytes.Equal(value, []byte{'1'})
-	case 'i', 'r', 'R':
-		start := 0
-		if kind == 'i' && len(value) > 1 && (value[0] == '-' || value[0] == '+') {
-			start = 1
-		}
-		if start == len(value) {
-			return false
-		}
-		for _, b := range value[start:] {
-			if !isASCIIDigit(b) {
-				return false
-			}
-		}
-		return true
-	case 'd':
-		_, err := strconv.ParseFloat(string(value), 64)
-		return err == nil || bytes.Equal(value, []byte("NAN")) || bytes.Equal(value, []byte("INF")) || bytes.Equal(value, []byte("-INF"))
-	default:
-		return false
-	}
-}
-
-func (parser *phpSerializedRewriter) parseByteString(kind byte) ([]byte, error) {
-	parser.pos++
-	length, err := parser.readLengthColon()
-	if err != nil || !parser.consume('"') || length < 0 {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	if len(parser.input)-parser.pos < 2 || length > len(parser.input)-parser.pos-2 {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	value := parser.input[parser.pos : parser.pos+length]
-	parser.pos += length
-	if !parser.consume('"') || !parser.consume(';') {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	next, count, err := replaceBytesBounded(value, parser.find, parser.replacement, BatchOptions{
-		CaseInsensitive: parser.caseInsensitive,
-		WholeWord:       parser.wholeWord,
-	})
-	if err != nil {
-		return nil, err
-	}
-	parser.matches += count
-	out := []byte{kind, ':'}
-	out = strconv.AppendInt(out, int64(len(next)), 10)
-	out = append(out, ':', '"')
-	out = append(out, next...)
-	out = append(out, '"', ';')
-	return out, nil
-}
-
-func (parser *phpSerializedRewriter) parseArray(depth int) ([]byte, error) {
-	parser.pos++
-	count, err := parser.readLengthColon()
-	if err != nil || !parser.consume('{') || count < 0 || count > maxPHPSerializedNodes/2 {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	valueCount := count * 2
-	if valueCount > maxPHPSerializedNodes-parser.nodes || valueCount > (len(parser.input)-parser.pos)/2 {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	out := []byte{'a', ':'}
-	out = strconv.AppendInt(out, int64(count), 10)
-	out = append(out, ':', '{')
-	for index := 0; index < valueCount; index++ {
-		value, valueErr := parser.parseValue(depth + 1)
-		if valueErr != nil {
-			return nil, valueErr
-		}
-		if len(out) > MaxSQLSerializedOutputLiteralBytes-len(value) {
-			return nil, fmt.Errorf("%w: rewritten serialized value exceeds %d bytes", ErrSQLReplaceResourceLimit, MaxSQLSerializedOutputLiteralBytes)
-		}
-		out = append(out, value...)
-	}
-	if !parser.consume('}') {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	out = append(out, '}')
-	return out, nil
-}
-
-func (parser *phpSerializedRewriter) parseObject(depth int) ([]byte, error) {
-	parser.pos++
-	class, err := parser.readLengthDelimitedBytes()
-	if err != nil {
-		return nil, err
-	}
-	properties, err := parser.readLengthColon()
-	if err != nil || !parser.consume('{') || properties < 0 || properties > maxPHPSerializedNodes/2 {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	valueCount := properties * 2
-	if valueCount > maxPHPSerializedNodes-parser.nodes || valueCount > (len(parser.input)-parser.pos)/2 {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	nextClass, classMatches, err := replaceBytesBounded(class, parser.find, parser.replacement, BatchOptions{
-		CaseInsensitive: parser.caseInsensitive,
-		WholeWord:       parser.wholeWord,
-	})
-	if err != nil {
-		return nil, err
-	}
-	parser.matches += classMatches
-	out := []byte{'O', ':'}
-	out = strconv.AppendInt(out, int64(len(nextClass)), 10)
-	out = append(out, ':', '"')
-	out = append(out, nextClass...)
-	out = append(out, '"', ':')
-	out = strconv.AppendInt(out, int64(properties), 10)
-	out = append(out, ':', '{')
-	for index := 0; index < valueCount; index++ {
-		value, valueErr := parser.parseValue(depth + 1)
-		if valueErr != nil {
-			return nil, valueErr
-		}
-		if len(out) > MaxSQLSerializedOutputLiteralBytes-len(value) {
-			return nil, fmt.Errorf("%w: rewritten serialized value exceeds %d bytes", ErrSQLReplaceResourceLimit, MaxSQLSerializedOutputLiteralBytes)
-		}
-		out = append(out, value...)
-	}
-	if !parser.consume('}') {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	out = append(out, '}')
-	return out, nil
-}
-
-func (parser *phpSerializedRewriter) readLengthDelimitedBytes() ([]byte, error) {
-	length, err := parser.readLengthColon()
-	if err != nil || !parser.consume('"') || length < 0 {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	if len(parser.input)-parser.pos < 2 || length > len(parser.input)-parser.pos-2 {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	value := parser.input[parser.pos : parser.pos+length]
-	parser.pos += length
-	if !parser.consume('"') || !parser.consume(':') {
-		return nil, ErrUnsupportedPHPSerializedData
-	}
-	return value, nil
-}
-
-func (parser *phpSerializedRewriter) readLengthColon() (int, error) {
-	if !parser.consume(':') {
-		return 0, ErrUnsupportedPHPSerializedData
-	}
-	start := parser.pos
-	value := 0
-	for parser.pos < len(parser.input) && isASCIIDigit(parser.input[parser.pos]) {
-		digit := int(parser.input[parser.pos] - '0')
-		if value > (int(^uint(0)>>1)-digit)/10 {
-			return 0, ErrUnsupportedPHPSerializedData
-		}
-		value = value*10 + digit
-		parser.pos++
-	}
-	if start == parser.pos || !parser.consume(':') {
-		return 0, ErrUnsupportedPHPSerializedData
-	}
-	return value, nil
-}
-
-func (parser *phpSerializedRewriter) consume(want byte) bool {
-	if parser.pos >= len(parser.input) || parser.input[parser.pos] != want {
-		return false
-	}
-	parser.pos++
-	return true
 }

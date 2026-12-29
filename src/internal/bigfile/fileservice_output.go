@@ -13,6 +13,7 @@ import (
 
 	"novera/internal/bigfile/document"
 	"novera/internal/bigfile/fileio"
+	"novera/internal/persistfile"
 )
 
 var (
@@ -28,6 +29,7 @@ type stagedServiceOutput struct {
 	sourceDoc   *document.FileDocument
 	finalPath   string
 	tempPath    string
+	tempInfo    fs.FileInfo
 	file        *os.File
 	written     int64
 	published   bool
@@ -111,14 +113,19 @@ func newStagedServiceOutput(doc *document.FileDocument, sourcePath, destination 
 		return nil, fmt.Errorf("inspect output: %w", statErr)
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(destination), ".novera-bigfile-*.tmp")
+	tmp, err := persistfile.CreateStage(filepath.Dir(destination), ".novera-bigfile-*.tmp")
 	if err != nil {
 		return nil, fmt.Errorf("create staged output: %w", err)
 	}
 	tempPath := tmp.Name()
+	tempInfo, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		return nil, fmt.Errorf("inspect staged output: %w", err)
+	}
 	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tempPath)
+		removeServiceStage(tempPath, tempInfo)
 		return nil, fmt.Errorf("set staged output permissions: %w", err)
 	}
 	return &stagedServiceOutput{
@@ -128,6 +135,7 @@ func newStagedServiceOutput(doc *document.FileDocument, sourcePath, destination 
 		sourceDoc:   doc,
 		finalPath:   destination,
 		tempPath:    tempPath,
+		tempInfo:    tempInfo,
 		file:        tmp,
 	}, nil
 }
@@ -148,11 +156,6 @@ func (o *stagedServiceOutput) commit(ctx context.Context, validate func(context.
 	if err := o.file.Sync(); err != nil {
 		return fmt.Errorf("sync staged output: %w", err)
 	}
-	if err := o.file.Close(); err != nil {
-		o.file = nil
-		return fmt.Errorf("close staged output: %w", err)
-	}
-	o.file = nil
 	if err := o.validateSource(); err != nil {
 		return err
 	}
@@ -165,6 +168,17 @@ func (o *stagedServiceOutput) commit(ctx context.Context, validate func(context.
 		return err
 	}
 	return publishServiceJobOutput(ctx, func() (bool, error) {
+		if err := persistfile.KeepStage(o.file); err != nil {
+			return false, fmt.Errorf("prepare staged output: %w", err)
+		}
+		err := o.file.Close()
+		o.file = nil
+		if err != nil {
+			return false, fmt.Errorf("close staged output: %w", err)
+		}
+		if info, err := os.Lstat(o.tempPath); err != nil || !os.SameFile(o.tempInfo, info) {
+			return false, errors.New("staged output was replaced before publication")
+		}
 		if err := replaceServiceOutput(o.tempPath, o.finalPath); err != nil {
 			return false, fmt.Errorf("publish staged output: %w", err)
 		}
@@ -206,7 +220,13 @@ func (o *stagedServiceOutput) abort() {
 		o.file = nil
 	}
 	if !o.published && o.tempPath != "" {
-		_ = os.Remove(o.tempPath)
+		removeServiceStage(o.tempPath, o.tempInfo)
+	}
+}
+
+func removeServiceStage(path string, expected fs.FileInfo) {
+	if actual, err := os.Lstat(path); err == nil && os.SameFile(actual, expected) {
+		_ = os.Remove(path)
 	}
 }
 

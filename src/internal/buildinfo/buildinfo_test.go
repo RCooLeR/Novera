@@ -41,3 +41,12 @@ func TestCleanBoundsAndNormalizesValues(t *testing.T) {
 		t.Fatalf("bounded length = %d, want %d", len(got), maxBuildValueLen)
 	}
 }
+
+func TestBuildTimeIsNeverTakenFromTheCommit(t *testing.T) {
+	original := BuildDate
+	t.Cleanup(func() { BuildDate = original })
+	BuildDate = unknownBuildValue
+	if got := Current().BuildDate; got != unknownBuildValue {
+		t.Fatalf("invented build date %q", got)
+	}
+}

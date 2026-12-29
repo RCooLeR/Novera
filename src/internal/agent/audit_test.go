@@ -193,9 +193,11 @@ func TestDispatchAuditJSONLExcludesArgumentsResultsAndErrors(t *testing.T) {
 	)
 	path := filepath.Join(t.TempDir(), "agent-audit.jsonl")
 	const toolName = "audit_secret_test_tool"
+	ws := trustedTestWorkspace(t)
 	s := &Service{
+		ws: ws,
 		runs: map[string]*runLease{
-			"run-audit": {done: make(chan struct{})},
+			"run-audit": {workspace: testAgentWorkspace(t, ws), done: make(chan struct{})},
 		},
 		approvals: map[string]chan bool{},
 		audit:     &auditLog{path: path},
@@ -248,5 +250,81 @@ func TestDispatchAuditJSONLExcludesArgumentsResultsAndErrors(t *testing.T) {
 	}
 	if !strings.Contains(entries[1].Summary, "db-1; SQL omitted") || !strings.Contains(entries[0].Summary, "query omitted") {
 		t.Fatalf("payload audit entries lost useful redacted metadata: %+v", entries)
+	}
+}
+
+func TestClearAuditLogRequiresIdleAndAllowsFutureRecords(t *testing.T) {
+	s := &Service{audit: &auditLog{path: filepath.Join(t.TempDir(), "audit.jsonl")}}
+	s.audit.record(auditAction{Tool: "read_file", RunID: "run-1", CallID: "call-1", Decision: "auto", Status: "ok"})
+	s.startAttempts = 1
+	if err := s.ClearAuditLog(); err == nil || len(s.audit.list(10)) != 1 {
+		t.Fatal("cleared during start")
+	}
+	s.startAttempts = 0
+	if err := s.ClearAuditLog(); err != nil {
+		t.Fatal(err)
+	}
+	if records, err := s.AuditLog(10); err != nil || len(records) != 0 {
+		t.Fatal("old records survived clear")
+	}
+	s.audit.record(auditAction{Tool: "read_file", RunID: "run-2", CallID: "call-2", Decision: "auto", Status: "ok"})
+	if records, err := s.AuditLog(10); err != nil || len(records) != 1 || records[0].RunID != "run-2" {
+		t.Fatalf("new records = %+v", records)
+	}
+}
+
+func TestAuditTargetIgnoresUnexpectedArguments(t *testing.T) {
+	for _, tool := range []string{"run_command", "db_query", "search_workspace", "http_request", "unknown_tool"} {
+		action := auditAction{
+			Tool: tool, WorkspaceID: "abc123",
+			Args: map[string]any{"path": "unrelated value", "table": "unrelated value"},
+		}
+		if got := action.summary(); got != "Folder abc123" {
+			t.Fatalf("%s persisted unrelated arguments: %q", tool, got)
+		}
+	}
+}
+
+func (a *auditLog) list(limit int) []AuditEntry {
+	entries, err := a.entries(limit)
+	if err != nil {
+		panic(err)
+	}
+	return entries
+}
+
+func TestAuditSkipsOversizedRecordAndSeparatesTornAppend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	entry, _ := json.Marshal(AuditEntry{FormatVersion: auditFormatVersion, Tool: "read_file"})
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", maxAuditEntryBytes+100)+"\n"+string(entry)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &auditLog{path: path}
+	if got := a.list(0); len(got) != 1 || got[0].Tool != "read_file" {
+		t.Fatalf("lost subsequent record: %+v", got)
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString("{")
+	if err := errors.Join(err, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if !a.record(auditAction{Tool: "read_file", Status: "ok"}) {
+		t.Fatal("could not append")
+	}
+	if got := a.list(0); len(got) != 2 {
+		t.Fatal("lost record following torn append")
+	}
+}
+
+func TestAuditFailureIsVisible(t *testing.T) {
+	a := &auditLog{path: t.TempDir()}
+	if a.record(auditAction{Tool: "read_file"}) {
+		t.Fatal("unsafe file accepted")
+	}
+	if _, err := a.entries(10); !errors.Is(err, errAuditRead) {
+		t.Fatalf("missing read failure: %v", err)
 	}
 }

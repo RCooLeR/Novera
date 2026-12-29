@@ -100,7 +100,9 @@ func DecodeSourceWindow(ctx context.Context, source io.Reader, opts DecodeWindow
 	case "UTF-16BE":
 		err = decodeUTF16Window(raw, binary.BigEndian, opts, &result)
 	case "WINDOWS-1251":
-		err = decodeWindows1251Window(raw, opts, &result)
+		err = decodeWindowsWindow(raw, opts, &result, charmap.Windows1251)
+	case "WINDOWS-1252":
+		err = decodeWindowsWindow(raw, opts, &result, charmap.Windows1252)
 	default:
 		err = fmt.Errorf("%w: %q", ErrCSVSourceEncodingUnsupported, opts.Encoding)
 	}
@@ -152,7 +154,7 @@ func normalizeSourceEncoding(name string) (string, error) {
 	switch strings.ToUpper(strings.TrimSpace(name)) {
 	case "", "UTF-8", "UTF8", "ASCII", "US-ASCII":
 		return "UTF-8", nil
-	case "UTF-16LE", "UTF-16BE", "WINDOWS-1251":
+	case "UTF-16LE", "UTF-16BE", "WINDOWS-1251", "WINDOWS-1252":
 		return strings.ToUpper(strings.TrimSpace(name)), nil
 	default:
 		return "", fmt.Errorf("%w: %q", ErrCSVSourceEncodingUnsupported, name)
@@ -278,19 +280,19 @@ func decodeUTF16Window(raw []byte, order binary.ByteOrder, opts DecodeWindowOpti
 	return nil
 }
 
-func decodeWindows1251Window(raw []byte, opts DecodeWindowOptions, result *DecodedWindow) error {
+func decodeWindowsWindow(raw []byte, opts DecodeWindowOptions, result *DecodedWindow, codec *charmap.Charmap) error {
 	if opts.AtBOF && (bytes.HasPrefix(raw, utf8BOM) || detectUTF16BOM(raw)) {
-		return fmt.Errorf("%w: BOM contradicts Windows-1251 metadata", ErrCSVSourceEncodingMalformed)
+		return fmt.Errorf("%w: BOM contradicts %s metadata", ErrCSVSourceEncodingMalformed, opts.Encoding)
 	}
 	for i, value := range raw {
-		r := charmap.Windows1251.DecodeByte(value)
+		r := codec.DecodeByte(value)
 		if r == utf8.RuneError {
-			return fmt.Errorf("%w: undefined Windows-1251 byte 0x%02X at raw byte %d", ErrCSVSourceEncodingMalformed, value, i)
+			return fmt.Errorf("%w: undefined %s byte 0x%02X at raw byte %d", ErrCSVSourceEncodingMalformed, opts.Encoding, value, i)
 		}
 		var encoded [utf8.UTFMax]byte
 		n := utf8.EncodeRune(encoded[:], r)
 		if int64(len(result.Data)+n) > opts.MaxDecodedBytes {
-			return fmt.Errorf("decoded Windows-1251 window exceeds the %d-byte UTF-8 limit", opts.MaxDecodedBytes)
+			return fmt.Errorf("decoded %s window exceeds the %d-byte UTF-8 limit", opts.Encoding, opts.MaxDecodedBytes)
 		}
 		result.Data = append(result.Data, encoded[:n]...)
 		if opts.TrackOffsets {
@@ -378,6 +380,12 @@ func ParseRecordWindow(ctx context.Context, data []byte, opts RecordWindowOption
 		inputEnd := int(reader.InputOffset())
 		if errors.Is(readErr, io.EOF) {
 			result.AtEOF = !opts.SourceTruncated
+			// CSV skips blank lines. At EOF those bytes belong to this page.
+			if result.AtEOF {
+				result.DecodedEnd = len(data)
+			} else if inputEnd > 0 && data[inputEnd-1] == '\n' {
+				result.DecodedEnd = inputEnd
+			}
 			break
 		}
 		if readErr != nil {
@@ -394,6 +402,9 @@ func ParseRecordWindow(ctx context.Context, data []byte, opts RecordWindowOption
 			return RecordWindow{}, fmt.Errorf("%w: record has %d columns, limit is %d", ErrCSVGridShapeLimit, len(record), opts.MaxColumns)
 		}
 		if result.Cells > opts.MaxCells-len(record) {
+			if len(result.Rows) > 0 {
+				break
+			}
 			return RecordWindow{}, fmt.Errorf("%w: response would exceed %d cells", ErrCSVGridShapeLimit, opts.MaxCells)
 		}
 		result.Rows = append(result.Rows, append([]string(nil), record...))
@@ -403,7 +414,7 @@ func ParseRecordWindow(ctx context.Context, data []byte, opts RecordWindowOption
 		}
 		result.DecodedEnd = inputEnd
 	}
-	if len(result.Rows) == 0 && opts.SourceTruncated && len(data) > 0 {
+	if result.DecodedEnd == 0 && opts.SourceTruncated && len(data) > 0 {
 		return RecordWindow{}, fmt.Errorf("%w: no complete record fits in the bounded raw page", ErrCSVGridRecordExceedsWindow)
 	}
 	if result.DecodedEnd == len(data) && !opts.SourceTruncated {

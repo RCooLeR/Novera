@@ -39,6 +39,28 @@ func TestNormalizeReadOnlyRejectsMultipleStatements(t *testing.T) {
 	}
 }
 
+func TestDollarQuotesFollowDatabaseDialect(t *testing.T) {
+	for _, kind := range SupportedKinds {
+		if _, err := NormalizeReadOnly("SELECT 1 AS a$$; SELECT 2 AS b$$", Options{Kind: kind}); err == nil {
+			t.Errorf("%s treated part of an identifier as a string delimiter", kind)
+		}
+		got, err := NormalizeReadOnly("SELECT 1 AS a$$ /* comment */", Options{Kind: kind})
+		if err != nil || got != "SELECT 1 AS a$$" {
+			t.Errorf("%s dollar identifier = %q, %v", kind, got, err)
+		}
+	}
+	const query = "SELECT $tag$one; /* data */ two$tag$"
+	got, err := NormalizeReadOnly(query+" -- comment", Options{Kind: "postgres"})
+	if err != nil || got != query {
+		t.Fatalf("Postgres dollar string = %q, %v", got, err)
+	}
+	for _, kind := range []string{"sqlite", "mysql"} {
+		if _, err := NormalizeReadOnly(query, Options{Kind: kind}); err == nil {
+			t.Errorf("%s accepted a PostgreSQL dollar string containing a statement separator", kind)
+		}
+	}
+}
+
 func TestNormalizeReadOnlyRejectsWrites(t *testing.T) {
 	for _, q := range []string{"DELETE FROM t", "UPDATE t SET a=1", "DROP TABLE t", "INSERT INTO t VALUES (1)"} {
 		if _, err := NormalizeReadOnly(q, Options{Kind: "postgres"}); err == nil {
@@ -57,7 +79,7 @@ func TestCommentDoesNotBypassDangerousFunction(t *testing.T) {
 		{"postgres", "SELECT pg_read_file('/etc/passwd')"},
 		{"postgres", "SELECT pg_read_file/**/('/etc/passwd')"},
 		{"postgres", "SELECT pg_sleep--c\n(10)"},
-		{"postgres", "SELECT pg_sleep#c\n(10)"},
+		{"mysql", "SELECT sleep#c\n(10)"},
 		{"mysql", "SELECT sleep/**/(10)"},
 		{"sqlite", "SELECT load_extension/**/('x')"},
 	}
@@ -108,6 +130,35 @@ func TestQuotedClauseIdentifiersDoNotHideSelectInto(t *testing.T) {
 	for _, query := range queries {
 		if _, err := NormalizeReadOnly(query, Options{Kind: "postgres"}); err == nil {
 			t.Errorf("SELECT INTO hidden by quoted clause identifier was not blocked: %q", query)
+		}
+	}
+}
+
+func TestDialectOperatorsAndFieldNames(t *testing.T) {
+	for _, tc := range []struct{ kind, query, want string }{
+		{"postgres", "SELECT 7 # 2", "SELECT 7 # 2"},
+		{"postgres", "SELECT doc #>> '{a}' FROM docs", "SELECT doc #>> '{a}' FROM docs"},
+		{"mysql", "SELECT 5--3", "SELECT 5--3"},
+		{"mysql", "SELECT 5-- 3", "SELECT 5"},
+		{"mysql", "SELECT 5 # 3", "SELECT 5"},
+		{"mysql", "SELECT INSERT('hello',1,1,'H')", "SELECT INSERT('hello',1,1,'H')"},
+		{"sqlite", "SELECT release, reset FROM versions", "SELECT release, reset FROM versions"},
+		{"sqlite", "SELECT v.release, v.lock FROM versions v", "SELECT v.release, v.lock FROM versions v"},
+	} {
+		if got, err := NormalizeReadOnly(tc.query, Options{Kind: tc.kind}); err != nil || got != tc.want {
+			t.Errorf("%s %q normalized to %q, %v", tc.kind, tc.query, got, err)
+		}
+	}
+	if _, err := NormalizeReadOnly("SELECT 1 FROM t LOCK IN SHARE MODE", Options{Kind: "mysql"}); err == nil {
+		t.Fatal("allowed a locking read")
+	}
+	for kind, query := range map[string]string{
+		"sqlite":   "SELECT x.load_extension('x')",
+		"mysql":    "SELECT 5--3; DROP TABLE t",
+		"postgres": "SELECT 3 # 2; DELETE FROM t",
+	} {
+		if _, err := NormalizeReadOnly(query, Options{Kind: kind}); err == nil {
+			t.Errorf("allowed %q", query)
 		}
 	}
 }

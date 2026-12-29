@@ -27,9 +27,9 @@ export function BuildInfo(): $CancellablePromise<buildinfo$0.Info> {
 }
 
 /**
- * OpenExternal opens a web/mail URL in the OS default handler. Only http(s) and
- * mailto are allowed; file/UNC and other schemes are rejected so a crafted
- * target can't trigger SMB/NTLM auth or launch arbitrary local handlers.
+ * OpenExternal is Novera's link handler. Its allowlist applies to calls
+ * through this service. Wails also exposes its own Browser.OpenURL runtime
+ * primitive, so keep untrusted content out of the renderer's execution context.
  */
 export function OpenExternal(target: string): $CancellablePromise<void> {
     return $Call.ByID(3864936749, target);
@@ -53,7 +53,7 @@ export function SelectFolder(): $CancellablePromise<string> {
 
 /**
  * SetUnsavedResources mirrors the renderer's aggregate dirty-resource state
- * for native diagnostics. Native close authorization does not trust this
+ * for Windows session-end queries. Normal close authorization never trusts this
  * asynchronous mirror; it uses the nonce-based live renderer handshake above.
  */
 export function SetUnsavedResources(unsaved: boolean): $CancellablePromise<void> {

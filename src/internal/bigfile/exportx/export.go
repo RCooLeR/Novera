@@ -14,8 +14,11 @@ import (
 type Options struct {
 	Progress      func(done int64, total int64)
 	ComputeSHA256 bool
-	WriteManifest bool
-	ManifestPath  string
+	// SeparateRanges adds LF between disjoint SQL statements in ExportByteRanges.
+	SeparateRanges bool
+	RangePreamble  string // counted and checksummed with the output
+	WriteManifest  bool
+	ManifestPath   string
 	// ValidateSource runs after the complete output has been synced and
 	// immediately before its no-clobber publication.
 	ValidateSource func(context.Context) error

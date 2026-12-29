@@ -37,7 +37,7 @@ func newSvc(t *testing.T) *Service {
 func TestQueryTableBrowsePaging(t *testing.T) {
 	s := newSvc(t)
 
-	p, err := s.QueryTable("data.csv", TableQuery{Offset: 0, Limit: 100, SortCol: -1})
+	p, err := s.QueryTable(t.Context(), "data.csv", TableQuery{Offset: 0, Limit: 100, SortCol: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestQueryTableBrowsePaging(t *testing.T) {
 	}
 
 	// A deep window returns the right rows.
-	p2, err := s.QueryTable("data.csv", TableQuery{Offset: 4990, Limit: 100, SortCol: -1})
+	p2, err := s.QueryTable(t.Context(), "data.csv", TableQuery{Offset: 4990, Limit: 100, SortCol: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestQueryTableRejectsFirstRowThatCannotFitBesideHeader(t *testing.T) {
 		{Limit: 10, Filter: "r", SortCol: -1},
 	}
 	for _, q := range queries {
-		if _, err := s.QueryTable("wide.csv", q); err == nil || !strings.Contains(err.Error(), "cannot fit beside the header") {
+		if _, err := s.QueryTable(t.Context(), "wide.csv", q); err == nil || !strings.Contains(err.Error(), "cannot fit beside the header") {
 			t.Fatalf("QueryTable(%+v) error = %v, want unpageable-row refusal", q, err)
 		}
 	}
@@ -95,7 +95,7 @@ func TestQueryTableBrowseResume(t *testing.T) {
 	// Page sequentially; the resume cursor must keep rows contiguous and correct.
 	off, seen := 0, 0
 	for {
-		p, err := s.QueryTable("data.csv", TableQuery{Offset: off, Limit: 500, SortCol: -1})
+		p, err := s.QueryTable(t.Context(), "data.csv", TableQuery{Offset: off, Limit: 500, SortCol: -1})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -118,13 +118,13 @@ func TestQueryTableBrowseResume(t *testing.T) {
 func TestQueryTableFilterWholeFile(t *testing.T) {
 	s := newSvc(t)
 	// "row-42" matches exactly one row anywhere in the file.
-	p, err := s.QueryTable("data.csv", TableQuery{Offset: 0, Limit: 1000, Filter: "row-42\n", SortCol: -1})
+	p, err := s.QueryTable(t.Context(), "data.csv", TableQuery{Offset: 0, Limit: 1000, Filter: "row-42\n", SortCol: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = p
 	// A filter that matches a single deep row proves the whole file was scanned.
-	p, err = s.QueryTable("data.csv", TableQuery{Offset: 0, Limit: 1000, Filter: "row-4242", SortCol: -1})
+	p, err = s.QueryTable(t.Context(), "data.csv", TableQuery{Offset: 0, Limit: 1000, Filter: "row-4242", SortCol: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestQueryTableFilterWholeFile(t *testing.T) {
 func TestTableInfoAndIndexedSeek(t *testing.T) {
 	s := newSvc(t) // 5000 rows, id,name
 
-	info, err := s.TableInfo("data.csv", "")
+	info, err := s.TableInfo(t.Context(), "data.csv", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestTableInfoAndIndexedSeek(t *testing.T) {
 
 	// A deep random window (not at a cursor position) must seek via the index and
 	// still return the exact rows.
-	p, err := s.QueryTable("data.csv", TableQuery{Offset: 3777, Limit: 5, SortCol: -1})
+	p, err := s.QueryTable(t.Context(), "data.csv", TableQuery{Offset: 3777, Limit: 5, SortCol: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,14 +174,14 @@ func TestScanCSVRowsQuotedNewlines(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Close)
-	info, err := s.TableInfo("q.csv", "")
+	info, err := s.TableInfo(t.Context(), "q.csv", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if info.Rows != 3 {
 		t.Fatalf("quoted-newline row count = %d, want 3", info.Rows)
 	}
-	p, err := s.QueryTable("q.csv", TableQuery{Offset: 0, Limit: 10, SortCol: -1})
+	p, err := s.QueryTable(t.Context(), "q.csv", TableQuery{Offset: 0, Limit: 10, SortCol: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,14 +209,14 @@ func TestCSVIndexUsesLazyQuotesParserOffsets(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Close)
-	info, err := s.TableInfo("lazy.csv", "")
+	info, err := s.TableInfo(t.Context(), "lazy.csv", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if info.Rows != 4500 || !info.Indexed {
 		t.Fatalf("TableInfo = %+v, want 4500 indexed rows", info)
 	}
-	p, err := s.QueryTable("lazy.csv", TableQuery{Offset: 3777, Limit: 4, SortCol: -1})
+	p, err := s.QueryTable(t.Context(), "lazy.csv", TableQuery{Offset: 3777, Limit: 4, SortCol: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ func TestQueryTableRejectsOversizedCell(t *testing.T) {
 		{Limit: 10, SortCol: -1},
 		{Limit: 10, SortCol: 0, SortDir: 1},
 	} {
-		if _, err := s.QueryTable("wide.csv", q); err == nil || !strings.Contains(err.Error(), "table cell") {
+		if _, err := s.QueryTable(t.Context(), "wide.csv", q); err == nil || !strings.Contains(err.Error(), "table cell") {
 			t.Fatalf("QueryTable(%+v) error = %v, want cell byte-limit refusal", q, err)
 		}
 	}
@@ -260,7 +260,7 @@ func TestQueryTableDelimiterDetectAndOverride(t *testing.T) {
 	t.Cleanup(s.Close)
 
 	// Auto-detect: should pick semicolon → 3 columns.
-	p, err := s.QueryTable("semi.csv", TableQuery{Limit: 10, SortCol: -1})
+	p, err := s.QueryTable(t.Context(), "semi.csv", TableQuery{Limit: 10, SortCol: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func TestQueryTableDelimiterDetectAndOverride(t *testing.T) {
 	}
 
 	// Override to comma: no commas present, so the whole line is one column.
-	p2, err := s.QueryTable("semi.csv", TableQuery{Limit: 10, SortCol: -1, Delimiter: "comma"})
+	p2, err := s.QueryTable(t.Context(), "semi.csv", TableQuery{Limit: 10, SortCol: -1, Delimiter: "comma"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +285,7 @@ func TestQueryTableSortWholeFile(t *testing.T) {
 	s := newSvc(t)
 	// Descending numeric sort on id: the global max (4999) must be first, proving
 	// the sort spans the whole file, not just a loaded window.
-	p, err := s.QueryTable("data.csv", TableQuery{Offset: 0, Limit: 10, SortCol: 0, SortDir: -1})
+	p, err := s.QueryTable(t.Context(), "data.csv", TableQuery{Offset: 0, Limit: 10, SortCol: 0, SortDir: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +296,7 @@ func TestQueryTableSortWholeFile(t *testing.T) {
 		t.Fatalf("desc numeric sort wrong: %v, %v", p.Rows[0], p.Rows[1])
 	}
 	// Numeric-aware: "10" must sort after "9", not before (lexical would invert).
-	asc, err := s.QueryTable("data.csv", TableQuery{Offset: 0, Limit: 12, SortCol: 0, SortDir: 1})
+	asc, err := s.QueryTable(t.Context(), "data.csv", TableQuery{Offset: 0, Limit: 12, SortCol: 0, SortDir: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

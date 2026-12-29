@@ -334,56 +334,83 @@ func TestRecoveryFailureStaysLatchedUntilLaterSuccessfulReconstruction(t *testin
 	}
 }
 
-func TestRecoveryDoesNotClearFailureUntilDirectoryResynchronizationSucceeds(t *testing.T) {
+func TestRecoveryKeepsWorkingDirectoriesAndRetriesFailedPaths(t *testing.T) {
 	root := t.TempDir()
-	backend := newFakeWatchBackend()
-	badReplacement := newFakeWatchBackend()
-	goodReplacement := newFakeWatchBackend()
-	addFailure := errors.New("replacement add failed")
-	badReplacement.addErr[root] = addFailure
+	initial := newFakeWatchBackend()
+	replacement := newFakeWatchBackend()
+	failure := errors.New("directory temporarily unavailable")
+	replacement.addErr[root] = failure
 	sink := newErrorSink()
 	created := 0
 	service := newService(staticRoot(root), func() (watchBackend, error) {
 		created++
-		switch created {
-		case 1:
-			return backend, nil
-		case 2:
-			return badReplacement, nil
-		default:
-			return goodReplacement, nil
+		if created == 1 {
+			return initial, nil
 		}
+		return replacement, nil
 	}, sink.report)
 	t.Cleanup(func() { _ = service.ServiceShutdown() })
-	if err := service.Watch([]string{"file.txt"}); err != nil {
+
+	files := []string{"file.txt", "good/file.txt"}
+	if err := service.Watch(files); err != nil {
 		t.Fatal(err)
 	}
-
-	backend.errorsCh <- errors.New("runtime failure")
+	initial.errorsCh <- errors.New("event overflow")
 	_ = receiveError(t, sink)
-	if err := service.Watch([]string{"file.txt"}); !errors.Is(err, addFailure) || !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("failed resynchronization error = %v", err)
+	if err := service.Watch(files); !errors.Is(err, failure) || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("expected only the failed path, got %v", err)
 	}
-	_, _, badCloses := badReplacement.snapshot()
-	if badCloses != 1 {
-		t.Fatalf("partially synchronized backend Close calls = %d, want 1", badCloses)
+	added, _, closed := replacement.snapshot()
+	if !added[filepath.Join(root, "good")] || added[root] || closed != 0 {
+		t.Fatalf("partial recovery lost a working watch: %v, closed %d", added, closed)
 	}
-	service.mu.Lock()
-	failedState := service.runtimeErr != nil && service.initErr != nil && service.w == nil && service.generation == nil
-	service.mu.Unlock()
-	if !failedState {
-		t.Fatal("partial directory resynchronization was incorrectly committed")
+	delete(replacement.addErr, root)
+	if err := service.Watch(files); err != nil {
+		t.Fatal(err)
 	}
+	added, _, _ = replacement.snapshot()
+	if !added[root] || created != 2 {
+		t.Fatalf("expected the same backend to retry missing entries: %v, created %d", added, created)
+	}
+}
 
-	if err := service.Watch([]string{"file.txt"}); err != nil {
-		t.Fatalf("retry after resynchronization failure = %v", err)
+func TestMissingDirectoryReattachesWithinWorkspace(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "src")
+	dir := filepath.Join(parent, "pkg")
+	backend := newFakeWatchBackend()
+	service := serviceWithFake(root, backend, newErrorSink())
+	t.Cleanup(func() { _ = service.ServiceShutdown() })
+	watch := func() {
+		t.Helper()
+		if err := service.Watch([]string{"src/pkg/main.go"}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	added, _, _ := goodReplacement.snapshot()
+	watch()
+	service.handle(fsnotify.Event{Name: dir, Op: fsnotify.Rename})
+	backend.addErr[dir], backend.addErr[parent] = os.ErrNotExist, os.ErrNotExist
+	watch()
 	service.mu.Lock()
-	healthy := service.runtimeErr == nil && service.initErr == nil && service.w == goodReplacement
+	wake := service.directoryChangedLocked(fsKey(parent), fsnotify.Create)
+	waiting := service.dirs[root] && !service.dirs[dir] && len(service.files) == 0
 	service.mu.Unlock()
-	if !healthy || !added[root] {
-		t.Fatalf("successful retry state: healthy=%v watches=%v", healthy, added)
+	if !waiting || !wake {
+		t.Fatal("missing tree did not arm a watch for its first absent component")
+	}
+	delete(backend.addErr, dir)
+	delete(backend.addErr, parent)
+	watch()
+	service.mu.Lock()
+	restored := service.dirs[dir] && !service.dirs[root] && service.files[fsKey(filepath.Join(dir, "main.go"))]
+	service.mu.Unlock()
+	if !restored {
+		t.Fatal("watch was not restored after the directory returned")
+	}
+	service.handle(fsnotify.Event{Name: dir, Op: fsnotify.Remove})
+	backend.addErr[dir], backend.addErr[parent], backend.addErr[root] = os.ErrNotExist, os.ErrNotExist, os.ErrNotExist
+	if err := service.Watch([]string{"src/pkg/main.go"}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("watch must not fall back above the workspace: %v", err)
 	}
 }
 

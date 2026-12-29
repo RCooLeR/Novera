@@ -2,10 +2,11 @@ package datatools
 
 import (
 	"bufio"
-	"encoding/csv"
 	"fmt"
 	"io"
 	"strings"
+
+	"novera/internal/bigfile/plugins/csv"
 )
 
 // SQLConvertOptions configures CSV→SQL generation.
@@ -16,7 +17,7 @@ type SQLConvertOptions struct {
 	ColumnTypes   []string // parallel to Columns; "" → TEXT
 	IncludeCreate bool
 	BatchSize     int      // rows per INSERT statement (default 500)
-	NullValues    []string // values treated as SQL NULL (empty string always is)
+	NullValues    []string // only explicitly configured values become SQL NULL
 }
 
 // SQLConvertSummary reports how much was generated.
@@ -75,7 +76,7 @@ func (c *countWriter) Write(p []byte) (int, error) {
 // ConvertCSVToSQL streams a CSV/TSV into CREATE TABLE + batched INSERT
 // statements. The header row is skipped (opts.Columns is authoritative). All
 // values are emitted as MySQL-escaped strings except NULLs; the column TYPES
-// still come from inference for the CREATE.
+// are supplied explicitly. Workspace conversions use LONGTEXT for every field.
 func ConvertCSVToSQL(r io.Reader, w io.Writer, opts SQLConvertOptions) (SQLConvertSummary, error) {
 	return writeCSVAsSQL(r, w, opts, 0)
 }
@@ -83,11 +84,21 @@ func ConvertCSVToSQL(r io.Reader, w io.Writer, opts SQLConvertOptions) (SQLConve
 // PreviewCSVToSQL returns the SQL that ConvertCSVToSQL would generate for the
 // first maxRows data rows (for an at-a-glance preview before writing a file).
 func PreviewCSVToSQL(r io.Reader, opts SQLConvertOptions, maxRows int) (string, error) {
-	var sb strings.Builder
+	var sb sqlPreview
 	if _, err := writeCSVAsSQL(r, &sb, opts, maxRows); err != nil {
 		return "", err
 	}
-	return sb.String(), nil
+	return sb.text.String(), nil
+}
+
+// A row count alone can still produce hundreds of MiB for the renderer.
+type sqlPreview struct{ text strings.Builder }
+
+func (s *sqlPreview) Write(data []byte) (int, error) {
+	if len(data) > (2<<20)-s.text.Len() {
+		return 0, fmt.Errorf("SQL preview exceeds 2 MiB; use Data tools to convert the file directly")
+	}
+	return s.text.Write(data)
 }
 
 func writeCSVAsSQL(r io.Reader, w io.Writer, opts SQLConvertOptions, maxRows int) (SQLConvertSummary, error) {
@@ -102,22 +113,39 @@ func writeCSVAsSQL(r io.Reader, w io.Writer, opts SQLConvertOptions, maxRows int
 	if strings.TrimSpace(opts.TableName) == "" {
 		opts.TableName = "data"
 	}
-	cr := csv.NewReader(r)
-	cr.Comma = comma
-	cr.FieldsPerRecord = -1
-	cr.LazyQuotes = true
-	cr.ReuseRecord = true
-	if _, err := cr.Read(); err != nil { // consume the header (opts.Columns is used)
+	cr, err := csv.NewTableReader(r, comma)
+	if err != nil {
+		return SQLConvertSummary{}, err
+	}
+	header, err := cr.Read()
+	if err != nil {
 		if err == io.EOF {
 			return SQLConvertSummary{}, nil
 		}
 		return SQLConvertSummary{}, err
 	}
 
+	if len(header) != len(opts.Columns) {
+		return SQLConvertSummary{}, fmt.Errorf("CSV header has %d fields, expected %d", len(header), len(opts.Columns))
+	}
+	if _, err := namedCSVColumns(opts.Columns); err != nil {
+		return SQLConvertSummary{}, err
+	}
+	if err := csv.ValidateMySQLNames(opts.TableName, opts.Columns); err != nil {
+		return SQLConvertSummary{}, err
+	}
+	for _, typ := range opts.ColumnTypes {
+		switch typ {
+		case "", "TEXT", "LONGTEXT", "BIGINT", "DOUBLE", "BOOLEAN":
+		default:
+			return SQLConvertSummary{}, fmt.Errorf("unsupported MySQL column type %q", typ)
+		}
+	}
 	cw := &countWriter{w: w}
 	bw := bufio.NewWriterSize(cw, 64<<10)
 	table := sqlIdent(opts.TableName)
 	cols := opts.Columns
+	bw.WriteString("SET NAMES utf8mb4;\n")
 
 	if opts.IncludeCreate && len(cols) > 0 {
 		fmt.Fprintf(bw, "CREATE TABLE IF NOT EXISTS %s (\n", table)
@@ -132,7 +160,7 @@ func writeCSVAsSQL(r io.Reader, w io.Writer, opts SQLConvertOptions, maxRows int
 			}
 			fmt.Fprintf(bw, "  %s %s%s\n", sqlIdent(c), typ, tail)
 		}
-		bw.WriteString(");\n")
+		bw.WriteString(") DEFAULT CHARACTER SET utf8mb4;\n")
 	}
 
 	idents := make([]string, len(cols))
@@ -168,14 +196,22 @@ func writeCSVAsSQL(r io.Reader, w io.Writer, opts SQLConvertOptions, maxRows int
 		}
 		bw.WriteString("  (")
 		for i := range cols {
-			v := ""
-			if i < len(rec) {
-				v = rec[i]
-			}
-			if v == "" || nullset[v] {
+			v := rec[i]
+			if nullset[v] {
 				bw.WriteString("NULL")
 			} else {
-				bw.WriteString(sqlStr(v))
+				if i < len(opts.ColumnTypes) && opts.ColumnTypes[i] == "BOOLEAN" {
+					switch strings.ToLower(v) {
+					case "1", "true":
+						bw.WriteString("1")
+					case "0", "false":
+						bw.WriteString("0")
+					default:
+						return SQLConvertSummary{}, fmt.Errorf("record %d column %d is not boolean", rows+1, i+1)
+					}
+				} else {
+					bw.WriteString(sqlStr(v))
+				}
 			}
 			if i < len(cols)-1 {
 				bw.WriteString(", ")

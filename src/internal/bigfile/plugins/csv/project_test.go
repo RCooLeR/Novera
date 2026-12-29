@@ -31,6 +31,19 @@ func TestProjectColumnsReordersAndRemovesColumns(t *testing.T) {
 	}
 }
 
+func TestProjectColumnsReusesShrinkingAndGrowingRows(t *testing.T) {
+	var out strings.Builder
+	_, err := ProjectColumns(t.Context(), strings.NewReader("a,b,c,d\nx,y\nz\n1,2,3\n"), &out, ProjectOptions{
+		Columns: []int{2, 0, 1}, AllowShortRecords: true, MissingValue: "-",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := out.String(), "c,a,b\n-,x,y\n-,z,-\n3,1,2\n"; got != want {
+		t.Fatalf("projection = %q, want %q", got, want)
+	}
+}
+
 func TestProjectColumnsHandlesTSV(t *testing.T) {
 	var out strings.Builder
 	_, err := ProjectColumns(context.Background(), strings.NewReader("id\tname\tcity\n1\tAda\tLondon\n"), &out, ProjectOptions{
@@ -42,6 +55,28 @@ func TestProjectColumnsHandlesTSV(t *testing.T) {
 	}
 	if got, want := out.String(), "name\tcity\nAda\tLondon\n"; got != want {
 		t.Fatalf("output = %q, want %q", got, want)
+	}
+}
+
+func TestProjectColumnsBufferedRowsPreserveLimitsAndShortFields(t *testing.T) {
+	const input = "head,a,b,c\r\n1,\"x\r\n\"\"y\"\"\"\r\n2\r\n3,δ,tail\r\n"
+	opts := ProjectOptions{Columns: []int{1, 0}, AllowShortRecords: true, MissingValue: "missing"}
+	for _, step := range []int{1, 17, len(input)} {
+		var out strings.Builder
+		summary, err := ProjectColumns(t.Context(), &seamReader{data: []byte(input), step: step}, &out, opts)
+		if err != nil || out.String() != "a,head\n\"x\n\"\"y\"\"\",1\nmissing,2\nδ,3\n" || summary.RecordsWritten != 4 {
+			t.Fatalf("step %d: %q, %+v, %v", step, out.String(), summary, err)
+		}
+	}
+	// The budget runs out between CR and LF after the closing quote.
+	const first = "id,v\r\n"
+	const last = "1,\"a\nb\"\r\n"
+	opts.MaxRecordBytes = int64(len(last) - 1)
+	var out strings.Builder
+	_, err := ProjectColumns(t.Context(), strings.NewReader(first+last), &out, opts)
+	var limit *RecordLimitError
+	if !errors.As(err, &limit) || limit.Record != 2 || limit.StartOffset != int64(len(first)) || limit.ObservedBytes != int64(len(last)) {
+		t.Fatalf("expected second-record byte limit, got %v", err)
 	}
 }
 

@@ -1,70 +1,117 @@
-/* Novera design tokens — dark-first IDE palette. */
+/* Daylight. Surfaces and text accents are distinct from filled actions. */
 :root {
-  /* surfaces */
-  --bg-app: #0d1117;
-  --bg-elevated: #161b22;
-  --bg-panel: #0f141a;
-  --bg-sidebar: #0c1117;
-  --bg-hover: #1b2230;
-  --bg-active: #233044;
-  --bg-input: #0b0f14;
-  --bg-overlay: rgba(1, 4, 9, 0.6);
-  --scrollbar-thumb: #2d3340;
-  --scrollbar-thumb-hover: #3c4453;
+  color-scheme: light;
+  --bg-app: #f3f5f8;
+  --bg-elevated: #ffffff;
+  --bg-panel: #ffffff;
+  --bg-sidebar: #f8f9fb;
+  --bg-hover: #edf0f4;
+  --bg-active: #eaf1fd;
+  --bg-input: #ffffff;
+  --bg-overlay: rgba(15, 23, 34, 0.32);
+  --scrollbar-thumb: #b5c0ce;
+  --scrollbar-thumb-hover: #8896a8;
+  --border: #d9dee6;
+  --border-strong: #c9ced8;
+  --border-accent: #0b5fd6;
+  --control-edge: #758396;
 
-  /* lines */
-  --border: #21262d;
-  --border-strong: #30363d;
-  --border-accent: #2f4f86;
+  --text: #1c2430;
+  --text-strong: #0f1722;
+  --text-muted: #4a5565;
+  --text-faint: #596575;
+  --accent: #0b5fd6;
+  --accent-hover: #0a52ba;
+  --accent-subtle: #eaf1fd;
+  --accent-ring: #0b5fd6;
+  --selection: #cfe0fb;
+  --action: #0b5fd6;
+  --action-hover: #0a52ba;
+  --on-action: #ffffff;
+  --danger: #c62a1e;
+  --danger-hover: #b42318;
+  --green: #1a7f37;
+  --green-bg: #e7f4ea;
+  --green-text: #14532d;
+  --red: #b42318;
+  --red-bg: #fdecea;
+  --amber: #8a4b00;
+  --amber-bg: #fff8e6;
+  --purple: #7a3e9d;
+  --cyan: #0f6e7a;
+  --syntax-comment: #5b6675;
+  --syntax-string: #1a6b2f;
+  --syntax-number: #9a4a00;
+  --syntax-keyword: #0b5fd6;
+  --syntax-key: #0f6e7a;
+  --match: #ffe08a;
+  --shadow-2: 0 16px 40px rgba(15, 23, 34, 0.18);
 
-  /* text */
-  --text: #c9d1d9;
-  --text-strong: #f0f6fc;
-  --text-muted: #8b949e;
-  --text-faint: #6e7681;
+  --git-modified: var(--amber);
+  --git-added: var(--green);
+  --git-deleted: var(--red);
 
-  /* brand / accent */
-  --accent: #4c8dff;
-  --accent-hover: #6ba1ff;
-  --accent-subtle: rgba(76, 141, 255, 0.16);
-  --accent-ring: rgba(76, 141, 255, 0.4);
-
-  /* status */
-  --green: #3fb950;
-  --red: #f85149;
-  --amber: #d29922;
-  --purple: #bc8cff;
-  --cyan: #39c5cf;
-
-  /* git status colors (untracked reuses --git-added in the UI) */
-  --git-modified: #d29922;
-  --git-added: #3fb950;
-  --git-deleted: #f85149;
-
-  /* metrics (sidebar/assistant/panel sizes are state-driven, not tokens) */
-  --activitybar-w: 52px;
+  /* Layout and typography are shared by both palettes. */
   --statusbar-h: 24px;
-  --titlebar-h: 36px;
+  --titlebar-h: 40px;
   --tab-h: 38px;
-  --radius: 6px;
-  --radius-lg: 10px;
-
-  /* type */
-  --sans: "Segoe UI", Inter, -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
-  --mono: "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace;
-  /* Chrome font sizes derive from --ui-base so the UI font setting scales
-     sidebars, tabs, panels, etc. (the editor has its own font size). */
+  --radius: 8px;
+  --radius-lg: 14px;
+  --sans: "DM Sans", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+  --mono: "DM Mono", "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace;
   --ui-base: 13px;
   --fs-xs: calc(var(--ui-base) - 2px);
   --fs-sm: calc(var(--ui-base) - 1px);
   --fs-md: var(--ui-base);
   --fs-lg: calc(var(--ui-base) + 2px);
-
-  /* elevation */
-  --shadow-2: 0 10px 30px rgba(0, 0, 0, 0.45);
-
-  /* z-index scale */
   --z-splitter: 5;
   --z-overlay: 100;
   --z-palette: 200;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-app: #0c1016;
+  --bg-elevated: #151b24;
+  --bg-panel: #151b24;
+  --bg-sidebar: #151b24;
+  --bg-hover: #1f2835;
+  --bg-active: #1a2a44;
+  --bg-input: #1b232e;
+  --bg-overlay: rgba(0, 0, 0, 0.55);
+  --scrollbar-thumb: #3a4452;
+  --scrollbar-thumb-hover: #5d6878;
+  --border: #2a3442;
+  --border-strong: #3a4452;
+  --border-accent: #6ea8ff;
+  --control-edge: #68798e;
+  --text: #d5dbe4;
+  --text-strong: #f3f6fa;
+  --text-muted: #a3aebd;
+  --text-faint: #8b97a8;
+  --accent: #6ea8ff;
+  --accent-hover: #9cc4ff;
+  --accent-subtle: #1a2a44;
+  --accent-ring: #6ea8ff;
+  --selection: #264a7a;
+  --action: #1f6feb;
+  --action-hover: #1a63d6;
+  --danger: #d9382c;
+  --danger-hover: #cc3127;
+  --green: #3ddc6a;
+  --green-bg: #12261a;
+  --green-text: #8fe0a6;
+  --red: #ff8a80;
+  --red-bg: #2a1412;
+  --amber: #f0b955;
+  --amber-bg: #211a08;
+  --purple: #c9a2f2;
+  --cyan: #5fd4e6;
+  --syntax-comment: #8b97a8;
+  --syntax-string: #6fdc8c;
+  --syntax-number: #f0a45d;
+  --syntax-keyword: #7eb2ff;
+  --syntax-key: #5fd4e6;
+  --match: #5c4a12;
+  --shadow-2: 0 16px 40px rgba(0, 0, 0, 0.5);
 }

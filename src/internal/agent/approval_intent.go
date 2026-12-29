@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -34,6 +35,7 @@ type approvalIntentEnvelope struct {
 	WorkspaceRoot       string                               `json:"workspaceRoot"`
 	WorkspaceGeneration uint64                               `json:"workspaceGeneration"`
 	Resources           []workspace.ApprovalResourceIdentity `json:"resources,omitempty"`
+	Rollback            string                               `json:"rollback,omitempty"`
 	ExpiresAt           string                               `json:"expiresAt"`
 }
 
@@ -71,9 +73,32 @@ func (s *Service) buildApprovalIntent(runID, callID, tool, rawArgs string, expir
 	}
 
 	root, generation := workspace.ApprovalWorkspaceIdentity(s.ws)
-	resources, err := s.captureApprovalResources(tool, args)
+	paths := approvalResourcePaths(tool, args)
+	var undo RollbackEntry
+	var summary string
+	if tool == "rollback_file_mutation" {
+		undo, err = s.rollback.lookup(s.ws, getStr(args, "id"))
+		if err != nil {
+			return state, err
+		}
+		paths = undo.Files
+		switch {
+		case undo.Tool == "move_file":
+			summary = fmt.Sprintf("Move %q back to %q", paths[1], paths[0])
+		case undo.snaps[0].before == "":
+			summary = fmt.Sprintf("Delete the file created at %q", paths[0])
+		default:
+			summary = fmt.Sprintf("Restore the previous contents of %q", paths[0])
+		}
+	}
+	resources, err := s.captureApprovalResources(paths)
 	if err != nil {
 		return state, err
+	}
+	for _, snap := range undo.snaps {
+		if err := checkRevision(resources, snap.path, snap.after); err != nil {
+			return state, err
+		}
 	}
 	if currentRoot, currentGeneration := workspace.ApprovalWorkspaceIdentity(s.ws); currentRoot != root || currentGeneration != generation {
 		return state, errors.New("workspace changed while the approval intent was being created")
@@ -88,6 +113,7 @@ func (s *Service) buildApprovalIntent(runID, callID, tool, rawArgs string, expir
 		WorkspaceRoot:       root,
 		WorkspaceGeneration: generation,
 		Resources:           resources,
+		Rollback:            summary,
 		ExpiresAt:           expiresAt.Format(time.RFC3339Nano),
 	}
 	// MarshalIndent is deterministic for this struct/map shape and makes the
@@ -120,8 +146,7 @@ func requireJSONEOF(decoder *json.Decoder) error {
 	return errors.New("multiple JSON values are not allowed")
 }
 
-func (s *Service) captureApprovalResources(tool string, args map[string]any) ([]workspace.ApprovalResourceIdentity, error) {
-	paths := approvalResourcePaths(tool, args)
+func (s *Service) captureApprovalResources(paths []string) ([]workspace.ApprovalResourceIdentity, error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
@@ -131,6 +156,9 @@ func (s *Service) captureApprovalResources(tool string, args map[string]any) ([]
 	resources := make([]workspace.ApprovalResourceIdentity, 0, len(paths))
 	var hashedBytes int64
 	for _, rel := range paths {
+		if err := s.checkAgentPath(rel); err != nil {
+			return nil, err
+		}
 		identity, err := workspace.CaptureApprovalResource(s.ws, rel)
 		if err != nil {
 			return nil, fmt.Errorf("capture approval resource %q: %w", rel, err)
@@ -162,11 +190,10 @@ func approvalResourcePaths(tool string, args map[string]any) []string {
 	seen := make(map[string]struct{}, len(keys))
 	paths := make([]string, 0, len(keys)+4)
 	add := func(value string) {
-		value = strings.TrimSpace(value)
 		if value == "" {
 			return
 		}
-		normalized := strings.ReplaceAll(value, "\\", "/")
+		normalized := filepath.ToSlash(value)
 		if _, exists := seen[normalized]; exists {
 			return
 		}
@@ -200,6 +227,9 @@ func (s *Service) validateApprovalIntent(state approvalIntentState) error {
 		return errors.New("workspace changed after the operation was reviewed")
 	}
 	for _, expected := range state.resources {
+		if err := s.checkAgentPath(expected.Path); err != nil {
+			return err
+		}
 		actual, err := workspace.CaptureApprovalResource(s.ws, expected.Path)
 		if err != nil {
 			return fmt.Errorf("revalidate approval resource %q: %w", expected.Path, err)

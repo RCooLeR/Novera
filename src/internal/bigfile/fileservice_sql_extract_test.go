@@ -65,12 +65,15 @@ func TestExportRangesValidatedPreservesDestinationOnValidationFailure(t *testing
 		t.Fatal(err)
 	}
 	defer doc.Close()
+	if _, err := exportRangesValidated(t.Context(), doc, sourcePath, outputPath, [][2]int64{{0, int64(len(source))}}, nil, nil); err == nil {
+		t.Fatal("existing output overwritten")
+	}
 	validationErr := errors.New("source snapshot mismatch")
 	_, err = exportRangesValidated(
 		t.Context(),
 		doc,
 		sourcePath,
-		outputPath,
+		filepath.Join(dir, "new.sql"),
 		[][2]int64{{0, int64(len(source))}},
 		nil,
 		func(context.Context) error { return validationErr },

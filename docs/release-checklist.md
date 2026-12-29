@@ -17,8 +17,9 @@ files remain at the repository root. See the
 - [ ] `SECURITY.md` names a monitored private route and supported-version window.
 - [ ] The curated changelog identifies security fixes, migrations,
   deprecations, breaking changes, and support changes.
-- [ ] The tag is immutable `vMAJOR.MINOR.PATCH`, points to the reviewed commit,
-  and the runtime/package/archive versions match it.
+- [ ] The owner selected an unused `vMAJOR.MINOR.PATCH` tag for the reviewed
+  commit. Check the workflow at the tag commit before authorizing publication.
+  The historical local `v0.1.0` tag has an older workflow without the gate.
 - [ ] The supported-target matrix in `README.md` matches actual hosted evidence.
 
 ## Exact-commit validation
@@ -35,20 +36,37 @@ files remain at the repository root. See the
 
 ## Native artifacts
 
-- [ ] Windows executable/installer has a protected Authenticode signature and
-  trusted timestamp; signatures verify before and after archive extraction.
+- [ ] On the approved Windows signing host, `task windows:sign:installer` builds
+  once, signs and verifies the app, signs and verifies the generated uninstaller
+  during NSIS compilation, then signs and verifies the outer installer. It
+  requires SignTool, NSIS 3.08 or later, `SIGN_THUMBPRINT`, and `TIMESTAMP_SERVER`
+  for the approved signing environment. Set `NOVERA_BUILD_VERSION`,
+  `NOVERA_BUILD_COMMIT`, `NOVERA_BUILD_DATE` and `NOVERA_BUILD_CHANNEL` to the
+  release identity in a clean checkout of the tag commit. Verify the installed
+  app and uninstaller again in the test VM.
+- [ ] Compare the Windows About version, PE product version, installer product
+  version, Installed Apps version, and archive tag. Numeric Windows file and
+  manifest versions use `MAJOR.MINOR.PATCH.0`.
+- [ ] Exercise fresh install and upgrade in disposable Windows VMs for each
+  architecture (AMD64 and ARM64). Include a
+  running app with unsaved changes and a machine missing WebView2. Verify setup
+  fails visibly if the Evergreen Runtime cannot be installed. Confirm unrelated
+  files in the install folder, profile files, and workspace data survive uninstall.
 - [ ] macOS app uses Developer ID, hardened runtime, notarization, stapling, and
   passes `codesign`, `spctl`, install, launch, and quit checks.
 - [ ] Linux uses the selected signed distribution/package strategy and package
   dependency metadata is install-tested on each supported distribution.
 - [ ] Every installer/archive is inspected for architecture, runtime version,
   executable identity, metadata, license/notices, forbidden debug settings, and
-  unexpected files.
+  unexpected files. Confirm the packaged icon preserves the original aspect
+  ratio and displays Novera artwork on Windows, macOS and Linux.
 
 ## Supply-chain evidence
 
-- [ ] Each shipped artifact has SHA-256 checksums, an artifact-specific
-  CycloneDX or SPDX SBOM, and GitHub/SLSA provenance bound to that artifact.
+- [ ] Each shipped artifact has SHA-256 checksums, runtime and renderer
+  dependency inventory in CycloneDX or SPDX, and GitHub/SLSA provenance bound
+  to that artifact. Verify the SBOM entries against the built binaries and
+  locked renderer dependencies.
 - [ ] Checksums and evidence are independently signed or covered by a verified
   attestation; verification instructions are included in release notes.
 - [ ] Action commits, builder image digests, downloaded tool checksums, and

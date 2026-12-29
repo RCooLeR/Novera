@@ -20,9 +20,13 @@ func TestMaskValue(t *testing.T) {
 		{RedactNull, "secret", ""},
 		{RedactFixed, "secret", "REDACTED"},
 		{RedactEmail, "alice@example.com", "a***@example.com"},
-		{RedactEmail, "noatsign", "n***"},
+		{RedactEmail, "noatsign", "***"},
 		{RedactEmail, "é@example.com", "é***@example.com"},
-		{RedactEmail, "Жанна", "Ж***"},
+		{RedactEmail, "Жанна", "***"},
+		{RedactEmail, "alice@example.org (private account)", "***"},
+		{RedactEmail, "alice@example.org;bob@example.net", "***"},
+		{RedactEmail, "alice@example.org\nnotes", "***"},
+		{RedactEmail, "alice@example.org@private.net", "***"},
 		{RedactEmail, "", ""},
 	}
 	for _, c := range cases {

@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   listJobs: vi.fn(),
   listArtifacts: vi.fn(),
   auditLog: vi.fn(),
+  clearAuditLog: vi.fn(),
 }));
 
 vi.mock("../api/services", () => ({
@@ -11,7 +12,7 @@ vi.mock("../api/services", () => ({
   Settings: {},
   Git: {},
   LLM: {},
-  Agent: { AuditLog: mocks.auditLog },
+  Agent: { AuditLog: mocks.auditLog, ClearAuditLog: mocks.clearAuditLog },
   Db: {},
   Watcher: {},
   Jobs: { ListJobs: mocks.listJobs },
@@ -176,4 +177,17 @@ describe("async view snapshot ownership", () => {
 
     expect(useStore.getState()).toMatchObject({ auditOpen: false, auditLoading: false, auditEntries: [] });
   });
+});
+
+it("retains displayed audit entries until an idle clear succeeds", async () => {
+  const entries = [audit("action")];
+  useStore.setState({ auditOpen: true, auditEntries: entries, chatStreaming: true });
+  await useStore.getState().clearAuditLog();
+  expect(mocks.clearAuditLog).not.toHaveBeenCalled();
+  useStore.setState({ chatStreaming: false });
+  mocks.clearAuditLog.mockRejectedValueOnce(new Error("busy")).mockResolvedValueOnce(undefined);
+  await useStore.getState().clearAuditLog();
+  expect(useStore.getState().auditEntries).toEqual(entries);
+  await useStore.getState().clearAuditLog();
+  expect(useStore.getState()).toMatchObject({ auditEntries: [], auditLoading: false });
 });

@@ -10,6 +10,38 @@ import (
 	"novera/internal/bigfile/regexutil"
 )
 
+func TestHarvestDialogAllowsReentrantShutdownAndRefresh(t *testing.T) {
+	for _, action := range []string{"shutdown", "refresh"} {
+		t.Run(action, func(t *testing.T) {
+			service := NewFileService()
+			meta, err := service.OpenFile(writeTempFile(t, "source.txt", []byte("id=12\n")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			previous := harvestSaveDialog
+			t.Cleanup(func() { harvestSaveDialog = previous })
+			dst := filepath.Join(t.TempDir(), "matches.txt")
+			harvestSaveDialog = func(string, string) (string, error) {
+				if action == "shutdown" {
+					return "", service.ServiceShutdown()
+				}
+				_, err := service.RefreshFile(meta.FileID)
+				return dst, err
+			}
+			_, err = service.HarvestMatchesViaDialog(meta.FileID, "id=12", false)
+			if action == "refresh" {
+				defer service.CloseFile(meta.FileID)
+				if !errors.Is(err, ErrOutputSourceChanged) {
+					t.Fatalf("after refresh: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			assertNoBigFileOutput(t, dst)
+		})
+	}
+}
+
 func TestHarvestMatchesToPathPublishesCompleteOutput(t *testing.T) {
 	path := writeTempFile(t, "source.txt", []byte("one id=12\ntwo id=34\n"))
 	service := NewFileService()

@@ -23,6 +23,7 @@ export {
     FileStateResult,
     HexLine,
     HexWindow,
+    JobSnapshot,
     LineResolution,
     MatchWindow,
     SaveResult,

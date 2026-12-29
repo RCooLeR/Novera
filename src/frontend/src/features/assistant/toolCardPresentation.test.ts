@@ -30,3 +30,11 @@ describe("toolCardPresentation", () => {
     });
   });
 });
+
+it("selects the actual action target in the presence of unrelated arguments", () => {
+  const raw = JSON.stringify({ url: "decoy", command: "test", path: "real", from: "old", to: "new", connectionId: "main" });
+  expect(toolCardPresentation("write_file", raw).summary).toBe("real");
+  expect(toolCardPresentation("move_file", raw).summary).toBe("old → new");
+  expect(toolCardPresentation("run_command", raw).summary).toBe("test");
+  expect(toolCardPresentation("db_query", raw).summary).toBe("main");
+});

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/url"
 	"os"
@@ -38,6 +39,7 @@ type AuditEntry struct {
 // from structured metadata so a future caller cannot accidentally persist a
 // tool result, error, command, SQL statement, or search query.
 type auditAction struct {
+	WorkspaceID  string
 	Time         string
 	RunID        string
 	CallID       string
@@ -80,9 +82,9 @@ func newAuditLog() *auditLog {
 // record appends an entry. Failures are logged, never fatal — auditing must not
 // break an agent run. All payload-derived text is reduced to safe metadata
 // before the JSON representation is created.
-func (a *auditLog) record(action auditAction) {
+func (a *auditLog) record(action auditAction) bool {
 	if a == nil {
-		return
+		return true
 	}
 	e := AuditEntry{
 		FormatVersion: auditFormatVersion,
@@ -90,7 +92,7 @@ func (a *auditLog) record(action auditAction) {
 		RunID:         action.RunID,
 		CallID:        action.CallID,
 		Tool:          action.Tool,
-		Summary:       auditSummary(action.Args),
+		Summary:       action.summary(),
 		Decision:      action.Decision,
 		Status:        action.Status,
 		Detail:        auditDetail(action.Status, action.ResultBytes),
@@ -101,7 +103,7 @@ func (a *auditLog) record(action auditAction) {
 	}
 	b, err := json.Marshal(e)
 	if err != nil {
-		return
+		return false
 	}
 	b = append(b, '\n')
 	a.mu.Lock()
@@ -109,45 +111,64 @@ func (a *auditLog) record(action auditAction) {
 	if !a.prepared {
 		if err := a.sanitizeAndCompactLocked(false, retainAuditBytes); err != nil {
 			log.Printf("agent audit: privacy migration: %v", err)
-			return
+			return false
 		}
 		a.prepared = true
 	}
 	dir := filepath.Dir(a.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		log.Printf("agent audit: mkdir: %v", err)
-		return
+		return false
 	}
 	dirInfo, err := os.Lstat(dir)
 	if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
 		log.Printf("agent audit: unsafe directory %q", dir)
-		return
+		return false
 	}
 	info, err := os.Lstat(a.path)
 	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			log.Printf("agent audit: unsafe file %q", a.path)
-			return
+			return false
 		}
 		if info.Size()+int64(len(b)) > maxAuditFileBytes {
 			if err := a.sanitizeAndCompactLocked(true, retainAuditBytes); err != nil {
 				log.Printf("agent audit: compact: %v", err)
-				return
+				return false
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		log.Printf("agent audit: inspect: %v", err)
-		return
+		return false
 	}
-	f, err := os.OpenFile(a.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(a.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		log.Printf("agent audit: open: %v", err)
-		return
+		return false
 	}
-	defer f.Close()
-	if _, err := f.Write(b); err != nil {
+	// A failed partial append must not absorb the next valid entry.
+	info, err = f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		return false
+	}
+	if info.Size() > 0 {
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+			_ = f.Close()
+			return false
+		}
+		if last[0] != '\n' {
+			b = append([]byte{'\n'}, b...)
+		}
+	}
+	_, writeErr := f.Write(b)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
 		log.Printf("agent audit: write: %v", err)
+		a.prepared = false
+		return false
 	}
+	return true
 }
 
 // sanitizeAndCompactLocked rewrites the application-owned audit journal using
@@ -209,10 +230,29 @@ func (a *auditLog) sanitizeAndCompactLocked(force bool, retainBytes int) error {
 	rewrite := force || info.Size() > int64(retainBytes)
 	lines := make([][]byte, 0, 256)
 	total := 0
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxAuditEntryBytes)
-	for scanner.Scan() {
-		raw := bytes.TrimSpace(scanner.Bytes())
+	reader := bufio.NewReaderSize(f, maxAuditEntryBytes)
+	for {
+		line, err := reader.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			// Consume only this record. Keep later entries after a damaged line.
+			rewrite = true
+			for errors.Is(err, bufio.ErrBufferFull) {
+				_, err = reader.ReadSlice('\n')
+			}
+			if err != nil && !errors.Is(err, io.EOF) {
+				return err
+			}
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if len(line) == 0 {
+				break
+			}
+			rewrite = true
+		} else if err != nil {
+			return err
+		}
+		raw := bytes.TrimSpace(line)
 		if len(raw) == 0 {
 			rewrite = true
 			continue
@@ -251,12 +291,6 @@ func (a *auditLog) sanitizeAndCompactLocked(force bool, retainBytes int) error {
 			rewrite = true
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		// An oversized/corrupt legacy line must not keep the old plaintext file
-		// in place. Publish the successfully sanitized newest window instead.
-		rewrite = true
-		log.Printf("agent audit: dropped unreadable legacy tail: %v", err)
-	}
 	if err := f.Close(); err != nil {
 		return err
 	}
@@ -271,35 +305,41 @@ func (a *auditLog) sanitizeAndCompactLocked(force bool, retainBytes int) error {
 	return persistfile.WriteAtomic(a.path, out, 0o600)
 }
 
-// list returns up to limit most-recent entries (newest first). limit<=0 returns
+var errAuditRead = errors.New("the Agent audit log could not be read. Check file access and refresh the log")
+
+// entries returns up to limit most-recent entries (newest first). limit<=0 returns
 // all retained entries.
-func (a *auditLog) list(limit int) []AuditEntry {
+func (a *auditLog) entries(limit int) ([]AuditEntry, error) {
 	out := []AuditEntry{}
 	if a == nil {
-		return out
+		return out, nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !a.prepared {
 		if err := a.sanitizeAndCompactLocked(false, retainAuditBytes); err != nil {
 			log.Printf("agent audit: privacy migration: %v", err)
-			return out
+			return nil, errAuditRead
 		}
 		a.prepared = true
 	}
 	raw, err := persistfile.Read(a.path, maxAuditFileBytes)
-	if err != nil {
-		return out // no log yet
+	if errors.Is(err, os.ErrNotExist) {
+		return out, nil
 	}
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+	if err != nil {
+		return nil, errAuditRead
+	}
+	for rawLine := range bytes.SplitSeq(raw, []byte{'\n'}) {
+		if len(rawLine) > maxAuditEntryBytes {
+			continue
+		}
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
 			continue
 		}
 		var e AuditEntry
-		if json.Unmarshal([]byte(line), &e) == nil {
+		if json.Unmarshal(line, &e) == nil {
 			if e.FormatVersion < auditFormatVersion {
 				// Older releases persisted caller-provided free-form summaries and
 				// tool output excerpts. Never surface those legacy payloads through
@@ -318,7 +358,7 @@ func (a *auditLog) list(limit int) []AuditEntry {
 	if limit > 0 && limit < len(out) {
 		out = out[:limit]
 	}
-	return out
+	return out, nil
 }
 
 // auditSummary extracts a short, secret-free description from a tool's args.
@@ -377,7 +417,11 @@ func auditDetail(status string, resultBytes int) string {
 	case "error":
 		return fmt.Sprintf("failed; result and diagnostic text omitted (%d bytes)", resultBytes)
 	case "denied":
-		return "not run; denied before dispatch"
+		return "Declined before dispatch"
+	case "timed_out":
+		return "Review timed out before dispatch"
+	case "stale":
+		return "Reviewed target changed before dispatch"
 	case "canceled":
 		return "canceled; result and diagnostic text omitted"
 	case "completed_after_cancel":
@@ -409,4 +453,25 @@ func auditConfigDir() string {
 		return dir
 	}
 	return os.TempDir()
+}
+
+// ClearAuditLog removes the local history only on explicit request. Replace
+// the log under its append lock so a concurrent record cannot be torn.
+func (s *Service) ClearAuditLog() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.runs) != 0 || s.startAttempts != 0 {
+		return errors.New("stop the current Agent task before clearing its audit log")
+	}
+	if s.audit == nil {
+		return nil
+	}
+	a := s.audit
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := persistfile.WriteAtomic(a.path, []byte{}, 0o600); err != nil {
+		return fmt.Errorf("clear local Agent audit log: %w", err)
+	}
+	a.prepared = true
+	return nil
 }

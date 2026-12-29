@@ -3,12 +3,10 @@ package csv
 import (
 	"bufio"
 	"context"
-	stdcsv "encoding/csv"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"strconv"
 	"strings"
 
 	"novera/internal/bigfile/fileio"
@@ -23,8 +21,8 @@ type TransformSummary struct {
 }
 
 type rowTransform struct {
-	reader *stdcsv.Reader
-	writer *stdcsv.Writer
+	reader *boundedCSVReader
+	writer *RecordWriter
 	bw     *bufio.Writer
 	in     *os.File
 	out    *fileio.AtomicOutput
@@ -35,7 +33,7 @@ type rowTransform struct {
 // sibling managed by fileio.AtomicOutput.
 func tempOutputPath(dst string) string { return dst + ".quarry-part" }
 
-func newRowStream(ctx context.Context, r io.Reader, w io.Writer, delim rune, maxRecordBytes int64) (*stdcsv.Reader, *stdcsv.Writer, error) {
+func newRowStream(ctx context.Context, r io.Reader, w io.Writer, delim rune, maxRecordBytes int64) (*boundedCSVReader, *RecordWriter, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -61,17 +59,16 @@ func newRowStream(ctx context.Context, r io.Reader, w io.Writer, delim rune, max
 	}
 	reader, err := newBoundedCSVReader(ctx, br, csvReaderConfig{
 		Delimiter: delim, MaxRecordBytes: limit,
-		FieldsPerRecord: -1, LazyQuotes: false,
+		FieldsPerRecord: -1, LazyQuotes: false, StrictLines: true,
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	writer := stdcsv.NewWriter(w)
-	writer.Comma = delim
+	writer := NewRecordWriter(w, delim)
 	return reader, writer, nil
 }
 
-func finishRowStream(writer *stdcsv.Writer) error {
+func finishRowStream(writer *RecordWriter) error {
 	writer.Flush()
 	return writer.Error()
 }
@@ -107,7 +104,7 @@ func openRowTransform(ctx context.Context, srcPath, dstPath string, delim rune, 
 	}
 	reader, err := newBoundedCSVReader(ctx, br, csvReaderConfig{
 		Delimiter: delim, MaxRecordBytes: limit,
-		FieldsPerRecord: -1, LazyQuotes: false,
+		FieldsPerRecord: -1, LazyQuotes: false, StrictLines: true,
 	})
 	if err != nil {
 		_ = in.Close()
@@ -115,8 +112,7 @@ func openRowTransform(ctx context.Context, srcPath, dstPath string, delim rune, 
 		return nil, err
 	}
 	bw := bufio.NewWriter(out)
-	writer := stdcsv.NewWriter(bw)
-	writer.Comma = delim
+	writer := NewRecordWriter(bw, delim)
 	return &rowTransform{reader: reader, writer: writer, bw: bw, in: in, out: out}, nil
 }
 
@@ -171,7 +167,12 @@ func ValidateFilterOptions(opts FilterOptions) error {
 		return err
 	}
 	switch opts.Op {
-	case "eq", "ne", "contains", "gt", "lt", "empty", "nonempty":
+	case "gt", "lt":
+		if _, ok := parseDecimal(opts.Value); !ok {
+			return errors.New("numeric filter requires a decimal comparison value")
+		}
+		return nil
+	case "eq", "ne", "contains", "empty", "nonempty":
 		return nil
 	default:
 		return fmt.Errorf("invalid filter operation %q", opts.Op)
@@ -197,19 +198,6 @@ func rowMatches(cell, op, value string) bool {
 		return strings.TrimSpace(cell) == ""
 	case "nonempty":
 		return strings.TrimSpace(cell) != ""
-	case "gt", "lt":
-		cn, e1 := strconv.ParseFloat(strings.TrimSpace(cell), 64)
-		vn, e2 := strconv.ParseFloat(strings.TrimSpace(value), 64)
-		if e1 == nil && e2 == nil {
-			if op == "gt" {
-				return cn > vn
-			}
-			return cn < vn
-		}
-		if op == "gt" {
-			return cell > value
-		}
-		return cell < value
 	default:
 		return false
 	}
@@ -262,8 +250,11 @@ func FilterRows(ctx context.Context, r io.Reader, w io.Writer, opts FilterOption
 	return sum, contextErr(ctx)
 }
 
-func filterRows(ctx context.Context, reader *stdcsv.Reader, writer *stdcsv.Writer, opts FilterOptions) (TransformSummary, error) {
+func filterRows(ctx context.Context, reader *boundedCSVReader, writer *RecordWriter, opts FilterOptions) (TransformSummary, error) {
 	sum := TransformSummary{Delimiter: opts.Delimiter}
+	reader.FieldsPerRecord = 0
+	numeric := opts.Op == "gt" || opts.Op == "lt"
+	threshold, _ := parseDecimal(opts.Value)
 	first := true
 	for {
 		if err := contextErr(ctx); err != nil {
@@ -278,6 +269,9 @@ func filterRows(ctx context.Context, reader *stdcsv.Reader, writer *stdcsv.Write
 		}
 		sum.RecordsRead++
 		reportEvery(opts.Progress, sum.RecordsRead, 50000)
+		if opts.Column >= len(rec) {
+			return sum, fmt.Errorf("filter column %d is outside record %d with %d fields", opts.Column+1, sum.RecordsRead, len(rec))
+		}
 		if first && opts.HasHeader {
 			first = false
 			if err := validateCSVOutputRecordSize("filtered CSV header record", rec, opts.Delimiter); err != nil {
@@ -290,11 +284,16 @@ func filterRows(ctx context.Context, reader *stdcsv.Reader, writer *stdcsv.Write
 			continue
 		}
 		first = false
-		cell := ""
-		if opts.Column >= 0 && opts.Column < len(rec) {
-			cell = rec[opts.Column]
-		}
+		cell := rec[opts.Column]
 		keep := rowMatches(cell, opts.Op, opts.Value)
+		if numeric {
+			value, ok := parseDecimal(cell)
+			if !ok {
+				return sum, fmt.Errorf("record %d column %d is not a decimal number", sum.RecordsRead, opts.Column+1)
+			}
+			cmp := value.compare(threshold)
+			keep = opts.Op == "gt" && cmp > 0 || opts.Op == "lt" && cmp < 0
+		}
 		if opts.Negate {
 			keep = !keep
 		}
@@ -382,7 +381,7 @@ func DedupeRows(ctx context.Context, r io.Reader, w io.Writer, opts DedupeOption
 	return sum, contextErr(ctx)
 }
 
-func dedupeRows(ctx context.Context, reader *stdcsv.Reader, writer *stdcsv.Writer, opts DedupeOptions, seen *dedupeSet) (TransformSummary, error) {
+func dedupeRows(ctx context.Context, reader *boundedCSVReader, writer *RecordWriter, opts DedupeOptions, seen *dedupeSet) (TransformSummary, error) {
 	sum := TransformSummary{Delimiter: opts.Delimiter}
 	first := true
 	for {
@@ -413,19 +412,23 @@ func dedupeRows(ctx context.Context, reader *stdcsv.Reader, writer *stdcsv.Write
 			continue
 		}
 		first = false
-		key, err := dedupeKeyContext(ctx, rec, opts.KeyColumn)
-		if err != nil {
-			return sum, err
-		}
-		if err := contextErr(ctx); err != nil {
-			return sum, err
-		}
-		added, err := seen.add(key, sum.RecordsRead)
-		if err != nil {
-			return sum, err
-		}
-		if !added {
-			continue
+		// Unknown keys do not establish identity. Keep missing and blank
+		// entries independently, even when the rest of a record repeats.
+		if opts.KeyColumn < 0 || (opts.KeyColumn < len(rec) && strings.TrimSpace(rec[opts.KeyColumn]) != "") {
+			key, err := dedupeKeyContext(ctx, rec, opts.KeyColumn)
+			if err != nil {
+				return sum, err
+			}
+			if err := contextErr(ctx); err != nil {
+				return sum, err
+			}
+			added, err := seen.add(key, sum.RecordsRead)
+			if err != nil {
+				return sum, err
+			}
+			if !added {
+				continue
+			}
 		}
 		if err := validateCSVOutputRecordSize("deduplicated CSV record", rec, opts.Delimiter); err != nil {
 			return sum, fmt.Errorf("record %d: %w", sum.RecordsRead, err)
@@ -511,7 +514,7 @@ func SampleRows(ctx context.Context, r io.Reader, w io.Writer, opts SampleOption
 	return sum, contextErr(ctx)
 }
 
-func sampleRows(ctx context.Context, reader *stdcsv.Reader, writer *stdcsv.Writer, opts SampleOptions) (TransformSummary, error) {
+func sampleRows(ctx context.Context, reader *boundedCSVReader, writer *RecordWriter, opts SampleOptions) (TransformSummary, error) {
 	sum := TransformSummary{Delimiter: opts.Delimiter}
 	first := true
 	var dataIdx int64

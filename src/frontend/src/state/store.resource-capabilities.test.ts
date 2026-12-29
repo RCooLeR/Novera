@@ -75,11 +75,34 @@ afterEach(() => {
     dataTools: null,
     status: null,
     artifacts: [],
+    artifactReview: null,
+    isOpen: false,
   });
   for (const mock of Object.values(mocks)) mock.mockReset();
 });
 
 describe("file command execution eligibility", () => {
+  it("requires review of the saved file and rejects an approval after a tab replacement", async () => {
+    useStore.setState({ isOpen: true });
+    mocks.listArtifacts.mockResolvedValue([]);
+    select(tab("report.txt", "file", { content: "unsaved" }));
+    const state = useStore.getState();
+    state.saveActiveAsArtifact("file");
+    expect(useStore.getState().artifactReview).toBeNull();
+
+    select(tab("report.txt", "file"));
+    state.saveActiveAsArtifact("file");
+    expect(useStore.getState().artifactReview?.path).toBe("report.txt");
+    select(tab("report.txt", "file"));
+    await state.confirmArtifact();
+    expect(mocks.createArtifact).not.toHaveBeenCalled();
+
+    state.saveActiveAsArtifact("file");
+    await state.confirmArtifact();
+    await state.confirmArtifact();
+    expect(mocks.createArtifact).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: "report.txt" }));
+  });
+
   it("rejects a CSV-looking diff key before any workspace or artifact bridge call", async () => {
     select(tab("diff:u:exports/data.csv", "diff", { rel: "exports/data.csv" }));
 
@@ -87,7 +110,7 @@ describe("file command execution eligibility", () => {
     await useStore.getState().runCsvToSql();
     await useStore.getState().saveActive();
     useStore.getState().openDataTools();
-    await useStore.getState().saveActiveAsArtifact("file");
+    useStore.getState().saveActiveAsArtifact("file");
 
     expect(mocks.inferTableSchema).not.toHaveBeenCalled();
     expect(mocks.previewCsvToSql).not.toHaveBeenCalled();
@@ -124,7 +147,7 @@ describe("file command execution eligibility", () => {
     select(tab("../outside.csv", "file"));
 
     await useStore.getState().runCsvSchema();
-    await useStore.getState().saveActiveAsArtifact("file");
+    useStore.getState().saveActiveAsArtifact("file");
 
     expect(mocks.inferTableSchema).not.toHaveBeenCalled();
     expect(mocks.createArtifact).not.toHaveBeenCalled();

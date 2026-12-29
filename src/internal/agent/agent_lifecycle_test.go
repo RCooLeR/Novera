@@ -86,7 +86,7 @@ func agentJSONResponse(req *http.Request, body string) *http.Response {
 	}
 }
 
-func newLifecycleService(transport http.RoundTripper) *Service {
+func newLifecycleService(t *testing.T, transport http.RoundTripper) *Service {
 	cfg := settings.Settings{
 		LLM: settings.LLM{
 			Provider: "custom",
@@ -95,6 +95,7 @@ func newLifecycleService(transport http.RoundTripper) *Service {
 		},
 	}
 	s := &Service{
+		ws:              trustedTestWorkspace(t),
 		settings:        staticAgentSettings{value: cfg},
 		http:            &http.Client{Transport: transport, CheckRedirect: netsafe.RedirectPolicy(5)},
 		rollback:        newRollbackJournal(),
@@ -160,6 +161,7 @@ func TestAgentRejectsCredentialBearingRemotePlaintextAtAdmissionAndRequest(t *te
 	}
 	cfg.APIKeyRef = ref
 	s := &Service{
+		ws:        trustedTestWorkspace(t),
 		settings:  staticAgentSettings{value: settings.Settings{LLM: cfg}},
 		secrets:   staticAgentSecrets{ref: "top-secret"},
 		runs:      map[string]*runLease{},
@@ -202,6 +204,7 @@ func TestAgentFailsClosedOnCheckedCredentialReadFailureOrMissingRef(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &Service{
+				ws:        trustedTestWorkspace(t),
 				settings:  staticAgentSettings{value: settings.Settings{LLM: cfg}},
 				secrets:   tc.secrets,
 				runs:      map[string]*runLease{},
@@ -216,6 +219,7 @@ func TestAgentFailsClosedOnCheckedCredentialReadFailureOrMissingRef(t *testing.T
 		})
 	}
 	s := &Service{
+		ws:        trustedTestWorkspace(t),
 		settings:  staticAgentSettings{value: settings.Settings{LLM: cfg}},
 		runs:      map[string]*runLease{},
 		approvals: map[string]chan bool{},
@@ -233,6 +237,7 @@ func TestAgentRejectsQuarantinedLegacyCredentialAtPointOfUse(t *testing.T) {
 		APIKeyRef: "llm.apikey",
 	}
 	s := &Service{
+		ws:        trustedTestWorkspace(t),
 		settings:  staticAgentSettings{value: settings.Settings{LLM: cfg}},
 		secrets:   staticAgentSecrets{"llm.apikey": "legacy-secret"},
 		runs:      map[string]*runLease{},
@@ -255,6 +260,7 @@ func TestResetInvalidatesStartAttemptBlockedInSettingsLoad(t *testing.T) {
 		release: release,
 	}
 	s := &Service{
+		ws:              trustedTestWorkspace(t),
 		settings:        reader,
 		runs:            map[string]*runLease{},
 		approvals:       map[string]chan bool{},
@@ -296,6 +302,7 @@ func TestResetInvalidatesStartAttemptBlockedInSecretResolution(t *testing.T) {
 	}
 	cfg.APIKeyRef = ref
 	s := &Service{
+		ws:              trustedTestWorkspace(t),
 		settings:        staticAgentSettings{value: settings.Settings{LLM: cfg}},
 		secrets:         secrets,
 		runs:            map[string]*runLease{},
@@ -373,7 +380,7 @@ func TestResetDeletesOnlyApprovalsOwnedByStoppedRuns(t *testing.T) {
 }
 
 func TestWorkspaceTransitionBarrierRejectsStartUntilLatestOwnerEnds(t *testing.T) {
-	s := newLifecycleService(agentRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+	s := newLifecycleService(t, agentRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return agentJSONResponse(req, `{"choices":[{"message":{"content":"done"}}]}`), nil
 	}))
 
@@ -456,7 +463,7 @@ func TestConcurrentWorkspaceBeginRejectsOwnerSupersededWhileWaiting(t *testing.T
 }
 
 func TestWorkspaceTransitionAbortRestoresTranscriptWhileEndCommitsReset(t *testing.T) {
-	s := newLifecycleService(agentRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+	s := newLifecycleService(t, agentRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return agentJSONResponse(req, `{"choices":[{"message":{"content":"unused"}}]}`), nil
 	}))
 	s.session = []wireMsg{{Role: "user", Content: "old turn"}, {Role: "assistant", Content: "old answer"}}
@@ -492,6 +499,7 @@ func TestBeginWorkspaceTransitionInvalidatesBlockedStartAndKeepsAdmissionClosed(
 		release: release,
 	}
 	s := &Service{
+		ws:              trustedTestWorkspace(t),
 		settings:        reader,
 		runs:            map[string]*runLease{},
 		approvals:       map[string]chan bool{},
@@ -574,7 +582,7 @@ func TestAgentPanicRollsBackUnpairedTranscriptAndMarksTerminal(t *testing.T) {
 		}
 		return agentJSONResponse(req, `{"choices":[{"message":{"content":"restart complete"}}]}`), nil
 	})
-	s := newLifecycleService(transport)
+	s := newLifecycleService(t, transport)
 	s.toolset["panic_test_tool"] = tool{
 		description: "panic transcript rollback test",
 		parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
@@ -626,7 +634,7 @@ func TestAgentPanicRollsBackUnpairedTranscriptAndMarksTerminal(t *testing.T) {
 }
 
 func TestCancelBetweenAssistantOutputAndDoneRollsBackAndEmitsOrderedTerminal(t *testing.T) {
-	s := newLifecycleService(agentRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+	s := newLifecycleService(t, agentRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return agentJSONResponse(req, `{"choices":[{"message":{"content":"tentative answer"}}]}`), nil
 	}))
 	assistantEmitting := make(chan struct{})
@@ -672,7 +680,7 @@ func TestCancelBetweenAssistantOutputAndDoneRollsBackAndEmitsOrderedTerminal(t *
 
 func TestCancelRequestedWithLiveContextFinalizesJobAsCanceled(t *testing.T) {
 	providerCalls := 0
-	s := newLifecycleService(agentRoundTripFunc(func(*http.Request) (*http.Response, error) {
+	s := newLifecycleService(t, agentRoundTripFunc(func(*http.Request) (*http.Response, error) {
 		providerCalls++
 		return nil, errors.New("provider must not be called after cancellation wins")
 	}))
@@ -728,11 +736,11 @@ func TestCanceledGatesAreAuditedAsCanceled(t *testing.T) {
 	})
 
 	t.Run("tool approval", func(t *testing.T) {
-		s := newLifecycleService(agentRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		s := newLifecycleService(t, agentRoundTripFunc(func(*http.Request) (*http.Response, error) {
 			return nil, errors.New("provider is not used")
 		}))
 		s.audit = &auditLog{path: filepath.Join(t.TempDir(), "agent-audit.jsonl")}
-		s.runs["run-tool"] = &runLease{done: make(chan struct{})}
+		s.runs["run-tool"] = &runLease{workspace: testAgentWorkspace(t, s.ws), done: make(chan struct{})}
 		const toolName = "cancel_audit_tool"
 		s.toolset[toolName] = tool{
 			description: "canceled approval audit test",
@@ -800,7 +808,7 @@ func TestCancelImmediateStartWaitsForDeferredProviderExit(t *testing.T) {
 		}
 		return agentJSONResponse(req, `{"choices":[{"message":{"content":"second run complete"}}]}`), nil
 	})
-	s := newLifecycleService(transport)
+	s := newLifecycleService(t, transport)
 
 	runID, err := s.Start("first run")
 	if err != nil {
@@ -855,7 +863,7 @@ func TestCancelImmediateStartWaitsForDeferredToolExitAndScopesCallID(t *testing.
 		}
 		return agentJSONResponse(req, `{"choices":[{"message":{"content":"new run complete"}}]}`), nil
 	})
-	s := newLifecycleService(transport)
+	s := newLifecycleService(t, transport)
 	s.audit = &auditLog{path: filepath.Join(t.TempDir(), "agent-audit.jsonl")}
 	s.toolset["deferred_test_tool"] = tool{
 		description: "deterministic cancellation barrier test tool",
@@ -999,7 +1007,7 @@ func TestResetConversationWaitsForDeferredToolAndClearsCanceledState(t *testing.
 	transport := agentRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return agentJSONResponse(req, `{"choices":[{"message":{"tool_calls":[{"id":"provider-id","type":"function","function":{"name":"reset_deferred_tool","arguments":"{}"}}]}}]}`), nil
 	})
-	s := newLifecycleService(transport)
+	s := newLifecycleService(t, transport)
 	s.toolset["reset_deferred_tool"] = tool{
 		description: "deterministic reset barrier test tool",
 		parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
@@ -1090,7 +1098,7 @@ func TestFailedTransitionRestoresPreRunSnapshotNotBlockedToolCall(t *testing.T) 
 		}
 		return agentJSONResponse(req, `{"choices":[{"message":{"content":"restart complete"}}]}`), nil
 	})
-	s := newLifecycleService(transport)
+	s := newLifecycleService(t, transport)
 	s.shutdownTimeout = 20 * time.Millisecond
 	s.toolset["transition_timeout_tool"] = tool{
 		description: "transition timeout snapshot test",

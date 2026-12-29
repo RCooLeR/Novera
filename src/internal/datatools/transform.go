@@ -3,7 +3,6 @@ package datatools
 import (
 	"bufio"
 	"context"
-	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"novera/internal/bigfile/plugins/csv"
 )
 
 // --- SQL dump cleanup presets (streaming regex transforms) ---
@@ -35,14 +36,15 @@ type DumpTransformSummary struct {
 }
 
 var (
-	reDefinerQuoted = regexp.MustCompile("(?i)\\s+DEFINER\\s*=\\s*`(?:``|[^`])+`\\s*@\\s*`(?:``|[^`])+`")
-	reDefinerBare   = regexp.MustCompile(`(?i)\s+DEFINER\s*=\s*[A-Za-z0-9_.$%-]+\s*@\s*[A-Za-z0-9_.$%-]+`)
-	reAutoInc       = regexp.MustCompile(`(?i)\s+AUTO_INCREMENT\s*=\s*\d+`)
-	reEngine        = regexp.MustCompile(`(?i)(ENGINE\s*=\s*)\w+`)
-	reCharset       = regexp.MustCompile(`(?i)((?:DEFAULT\s+)?(?:CHARSET|CHARACTER\s+SET)\s*=?\s*)\w+`)
-	reCollate       = regexp.MustCompile(`(?i)(COLLATE\s*=?\s*)\w+`)
-	reTableDDL      = regexp.MustCompile(`(?i)^\s*(?:CREATE\s+(?:TEMPORARY\s+)?TABLE|ALTER\s+TABLE)\b`)
-	reCreateStmt    = regexp.MustCompile(`(?i)^\s*CREATE\b`)
+	reRemainingDefiner = regexp.MustCompile(`(?i)\bDEFINER\s*(?:=|$)`)
+	reDefinerQuoted    = regexp.MustCompile("(?i)\\s+DEFINER\\s*=\\s*`(?:``|[^`])+`\\s*@\\s*`(?:``|[^`])+`")
+	reDefinerBare      = regexp.MustCompile(`(?i)\s+DEFINER\s*=\s*[A-Za-z0-9_.$%-]+\s*@\s*[A-Za-z0-9_.$%-]+`)
+	reAutoInc          = regexp.MustCompile(`(?i)\s+AUTO_INCREMENT\s*=\s*\d+`)
+	reEngine           = regexp.MustCompile(`(?i)(ENGINE\s*=\s*)\w+`)
+	reCharset          = regexp.MustCompile(`(?i)((?:DEFAULT\s+)?(?:CHARSET|CHARACTER\s+SET)\s*=?\s*)\w+`)
+	reCollate          = regexp.MustCompile(`(?i)(COLLATE\s*=?\s*)\w+`)
+	reTableDDL         = regexp.MustCompile(`(?i)^\s*CREATE\s+(?:TEMPORARY\s+)?TABLE\b`)
+	reCreateStmt       = regexp.MustCompile(`(?i)^\s*CREATE\b`)
 )
 
 func replaceLiteralSuffix(s string, re *regexp.Regexp, value string, count *int) string {
@@ -157,10 +159,12 @@ func validateDumpTransform(t DumpTransform) error {
 }
 
 type dumpLexState struct {
-	inBlockComment bool
-	tableDDL       bool
-	quote          byte
-	escaped        bool
+	inBlockComment  bool
+	tableDDL        bool
+	tableDefinition bool
+	depth           int
+	quote           byte
+	escaped         bool
 }
 
 type sqlSegment struct {
@@ -260,7 +264,7 @@ func splitSQLSegments(line string, state *dumpLexState) ([]sqlSegment, string) {
 	return segments, codeOnly.String()
 }
 
-func transformSQLLine(line string, state *dumpLexState, t DumpTransform, reUse, reQual *regexp.Regexp, count *int) string {
+func transformSQLLine(line string, state *dumpLexState, t DumpTransform, reUse, reQual, reRemaining *regexp.Regexp, count *int) (string, error) {
 	segments, codeOnly := splitSQLSegments(line, state)
 	trimmedCode := strings.TrimSpace(codeOnly)
 	if !state.tableDDL && reTableDDL.MatchString(trimmedCode) {
@@ -281,19 +285,7 @@ func transformSQLLine(line string, state *dumpLexState, t DumpTransform, reUse, 
 			}
 			if state.tableDDL {
 				text = transformOutsideBackticks(text, func(code string) string {
-					if t.DropAutoIncrement {
-						code = removeMatches(code, reAutoInc, count)
-					}
-					if t.Engine != "" {
-						code = replaceLiteralSuffix(code, reEngine, t.Engine, count)
-					}
-					if t.Charset != "" {
-						code = replaceLiteralSuffix(code, reCharset, t.Charset, count)
-					}
-					if t.Collation != "" {
-						code = replaceLiteralSuffix(code, reCollate, t.Collation, count)
-					}
-					return code
+					return transformTableOptions(code, state, t, count)
 				})
 			}
 			if reUse != nil {
@@ -304,12 +296,62 @@ func transformSQLLine(line string, state *dumpLexState, t DumpTransform, reUse, 
 				})
 			}
 		}
+		if segment.code && t.RemoveDefiner && reRemainingDefiner.MatchString(text) {
+			return "", errors.New("unsupported DEFINER syntax. Use a single CREATE line with a bare or backtick-quoted account")
+		}
+		if segment.code && reRemaining != nil && reRemaining.MatchString(text) {
+			return "", errors.New("unresolved source database name. Use backtick-quoted names and keep database clauses on one line")
+		}
 		out.WriteString(text)
 	}
 	if strings.Contains(codeOnly, ";") {
 		state.tableDDL = false
+		state.tableDefinition = false
+		state.depth = 0
 	}
-	return out.String()
+	return out.String(), nil
+}
+
+// Rewrite only table options after the CREATE definition's closing parenthesis.
+// Column-level CHARACTER SET, COLLATE and generated expressions are data here.
+func transformTableOptions(code string, state *dumpLexState, t DumpTransform, count *int) string {
+	for i := 0; i < len(code); i++ {
+		switch code[i] {
+		case '(':
+			state.depth++
+			state.tableDefinition = true
+		case ')':
+			if state.depth > 0 {
+				state.depth--
+			}
+		case ';':
+			state.tableDDL = false
+			return code
+		default:
+			if !state.tableDefinition || state.depth > 0 {
+				continue
+			}
+			end := strings.IndexAny(code[i:], "();")
+			if end < 0 {
+				end = len(code) - i
+			}
+			options := code[i : i+end]
+			if t.DropAutoIncrement {
+				options = removeMatches(options, reAutoInc, count)
+			}
+			if t.Engine != "" {
+				options = replaceLiteralSuffix(options, reEngine, t.Engine, count)
+			}
+			if t.Charset != "" {
+				options = replaceLiteralSuffix(options, reCharset, t.Charset, count)
+			}
+			if t.Collation != "" {
+				options = replaceLiteralSuffix(options, reCollate, t.Collation, count)
+			}
+			return code[:i] + options + code[i+end:]
+		}
+	}
+	return code
 }
 
 // TransformDump streams a SQL dump applying cleanup presets with bounded
@@ -331,9 +373,12 @@ func TransformDumpContext(ctx context.Context, r io.Reader, w io.Writer, t DumpT
 	var lex dumpLexState
 
 	// Per-call database-rename regexes (FromDatabase escaped).
-	var reUse, reQual *regexp.Regexp
+	var reUse, reQual, reRemaining *regexp.Regexp
 	if t.FromDatabase != "" && t.ToDatabase != "" {
 		q := regexp.QuoteMeta(t.FromDatabase)
+		if !strings.EqualFold(t.FromDatabase, t.ToDatabase) {
+			reRemaining = regexp.MustCompile("(?i)(^|[^a-z0-9_$])" + q + "([^a-z0-9_$]|$)")
+		}
 		reUse = regexp.MustCompile(`(?i)(USE\s+|CREATE\s+DATABASE\s+(?:IF\s+NOT\s+EXISTS\s+)?|DROP\s+DATABASE\s+(?:IF\s+EXISTS\s+)?)` + "`" + q + "`")
 		reQual = regexp.MustCompile("`" + q + "`\\.")
 	}
@@ -343,7 +388,23 @@ func TransformDumpContext(ctx context.Context, r io.Reader, w io.Writer, t DumpT
 		line := string(lineBytes)
 		in += int64(len(line))
 		if line != "" {
-			line = transformSQLLine(line, &lex, t, reUse, reQual, &count)
+			if !utf8.ValidString(line) || strings.ContainsRune(line, 0) || strings.Contains(strings.TrimSuffix(line, "\r\n"), "\r") {
+				return DumpTransformSummary{}, errors.New("dump cleanup requires UTF-8 text and LF or CRLF endings")
+			}
+			if strings.Contains(line, "/*!") || strings.Contains(strings.ToUpper(line), "/*M!") {
+				return DumpTransformSummary{}, errors.New("dump cleanup cannot safely rewrite executable comments; export plain SQL first")
+			}
+			if lex.quote == 0 && !lex.inBlockComment {
+				trimmed := strings.ToUpper(strings.TrimSpace(line))
+				if strings.HasPrefix(trimmed, "COPY ") || strings.HasPrefix(trimmed, "DELIMITER ") || strings.Contains(trimmed, "NO_BACKSLASH_ESCAPES") {
+					return DumpTransformSummary{}, errors.New("dump cleanup requires plain MySQL statements with default string escapes")
+				}
+			}
+			updated, transformErr := transformSQLLine(line, &lex, t, reUse, reQual, reRemaining, &count)
+			if transformErr != nil {
+				return DumpTransformSummary{}, fmt.Errorf("cleanup at byte %d: %w", in-int64(len(line)), transformErr)
+			}
+			line = updated
 			if _, werr := bw.WriteString(line); werr != nil {
 				return DumpTransformSummary{}, werr
 			}
@@ -354,6 +415,9 @@ func TransformDumpContext(ctx context.Context, r io.Reader, w io.Writer, t DumpT
 		if err != nil {
 			return DumpTransformSummary{}, err
 		}
+	}
+	if lex.quote != 0 || lex.inBlockComment {
+		return DumpTransformSummary{}, errors.New("truncated dump string or comment")
 	}
 	if err := bw.Flush(); err != nil {
 		return DumpTransformSummary{}, err
@@ -366,11 +430,10 @@ func TransformDumpContext(ctx context.Context, r io.Reader, w io.Writer, t DumpT
 // ProjectCSV rewrites a CSV/TSV keeping only the named columns, in the given
 // order. Streaming. Returns the number of data rows written.
 func ProjectCSV(r io.Reader, w io.Writer, comma rune, keep []string) (int64, error) {
-	cr := csv.NewReader(r)
-	cr.Comma = comma
-	cr.FieldsPerRecord = -1
-	cr.LazyQuotes = true
-	cr.ReuseRecord = true
+	cr, err := csv.NewTableReader(r, comma)
+	if err != nil {
+		return 0, err
+	}
 	header, err := cr.Read()
 	if err == io.EOF {
 		return 0, nil
@@ -378,22 +441,27 @@ func ProjectCSV(r io.Reader, w io.Writer, comma rune, keep []string) (int64, err
 	if err != nil {
 		return 0, err
 	}
-	pos := map[string]int{}
-	for i, h := range header {
-		if _, ok := pos[h]; !ok {
-			pos[h] = i
-		}
+	if len(keep) == 0 {
+		return 0, errors.New("select at least one column")
 	}
+	pos, err := namedCSVColumns(header)
+	if err != nil {
+		return 0, err
+	}
+	seen := map[int]bool{}
 	idx := make([]int, 0, len(keep))
 	for _, name := range keep {
-		i, ok := pos[name]
+		i, ok := pos[strings.TrimSpace(name)]
 		if !ok {
 			return 0, &columnError{name}
 		}
+		if seen[i] {
+			return 0, fmt.Errorf("column %q selected twice", name)
+		}
+		seen[i] = true
 		idx = append(idx, i)
 	}
-	cw := csv.NewWriter(w)
-	cw.Comma = comma
+	cw := csv.NewRecordWriter(w, comma)
 	if err := cw.Write(keep); err != nil {
 		return 0, err
 	}
@@ -408,11 +476,7 @@ func ProjectCSV(r io.Reader, w io.Writer, comma rune, keep []string) (int64, err
 			return rows, fmt.Errorf("read CSV data record %d: %w", rows+1, e)
 		}
 		for j, i := range idx {
-			if i < len(rec) {
-				out[j] = rec[i]
-			} else {
-				out[j] = ""
-			}
+			out[j] = rec[i]
 		}
 		if err := cw.Write(out); err != nil {
 			return rows, err
@@ -425,10 +489,13 @@ func ProjectCSV(r io.Reader, w io.Writer, comma rune, keep []string) (int64, err
 
 // AddCSVColumn appends a constant-valued column to every row of a CSV/TSV.
 func AddCSVColumn(r io.Reader, w io.Writer, comma rune, name, value string) (int64, error) {
-	cr := csv.NewReader(r)
-	cr.Comma = comma
-	cr.FieldsPerRecord = -1
-	cr.LazyQuotes = true
+	if !utf8.ValidString(name) || !utf8.ValidString(value) {
+		return 0, errors.New("column name and value must be UTF-8")
+	}
+	cr, err := csv.NewTableReader(r, comma)
+	if err != nil {
+		return 0, err
+	}
 	header, err := cr.Read()
 	if err == io.EOF {
 		return 0, nil
@@ -436,8 +503,21 @@ func AddCSVColumn(r io.Reader, w io.Writer, comma rune, name, value string) (int
 	if err != nil {
 		return 0, err
 	}
-	cw := csv.NewWriter(w)
-	cw.Comma = comma
+	columns, err := namedCSVColumns(header)
+	if err != nil {
+		return 0, err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return 0, errors.New("column name is required")
+	}
+	if _, exists := columns[name]; exists {
+		return 0, fmt.Errorf("column %q already exists", name)
+	}
+	if len(header) >= csv.MaxCSVFieldsPerRecord {
+		return 0, errors.New("output exceeds the CSV field limit")
+	}
+	cw := csv.NewRecordWriter(w, comma)
 	if err := cw.Write(append(append([]string{}, header...), name)); err != nil {
 		return 0, err
 	}
@@ -457,6 +537,23 @@ func AddCSVColumn(r io.Reader, w io.Writer, comma rune, name, value string) (int
 	}
 	cw.Flush()
 	return rows, cw.Error()
+}
+
+// A name-based operation cannot select one of several indistinguishable
+// columns safely. Use the same trimming policy as the schema preview.
+func namedCSVColumns(header []string) (map[string]int, error) {
+	columns := make(map[string]int, len(header))
+	for i, raw := range header {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return nil, fmt.Errorf("column %d has no name", i+1)
+		}
+		if _, exists := columns[name]; exists {
+			return nil, fmt.Errorf("ambiguous duplicate column %q", name)
+		}
+		columns[name] = i
+	}
+	return columns, nil
 }
 
 type columnError struct{ name string }

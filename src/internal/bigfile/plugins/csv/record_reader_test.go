@@ -27,6 +27,41 @@ func (r *seamReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+func TestBufferedCSVLinesKeepLogicalLimitsAndRawBytes(t *testing.T) {
+	const header = "id,note\n"
+	const row = "1,\"first,\nКиїв \"\"quoted\"\"\r\nlast\xff\"\r\n"
+	for _, limit := range []int64{int64(len(row)), int64(len(row) - 1)} {
+		reader, err := newBoundedCSVReader(t.Context(), strings.NewReader(header+row+"2,end\n"), csvReaderConfig{
+			Delimiter: ',', MaxRecordBytes: limit,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := reader.ReadAll()
+		if limit < int64(len(row)) {
+			assertRecordLimitError(t, err, 2, int64(len(header)), limit)
+			continue
+		}
+		want := [][]string{{"id", "note"}, {"1", "first,\nКиїв \"quoted\"\nlast\xff"}, {"2", "end"}}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("records = %q, err %v, want %q", got, err, want)
+		}
+	}
+}
+
+func TestBufferedCSVLinesAccumulateFieldCount(t *testing.T) {
+	const header = "h\n"
+	row := strings.Repeat("x,", MaxCSVFieldsPerRecord-1) + "\"multi\nline\",overflow\n"
+	reader, err := newBoundedCSVReader(t.Context(), strings.NewReader(header+row), csvReaderConfig{
+		Delimiter: ',', FieldsPerRecord: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = reader.ReadAll()
+	assertFieldLimitError(t, err, 2, int64(len(header)), MaxCSVFieldsPerRecord+1)
+}
+
 func TestBoundedCSVReaderPreservesMultilineEscapedQuotesAcrossSeams(t *testing.T) {
 	input := "id,note\r\n1,\"line one\nline \"\"two\"\"\"\r\n2,  padded\r\n"
 	for seam := 1; seam <= 7; seam++ {

@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"novera/internal/bigfile/encodingx"
-	"novera/internal/bigfile/plugins/csv"
 )
 
 func TestCSVServiceSamplesDecodeDocumentEncoding(t *testing.T) {
@@ -209,7 +208,7 @@ func TestGetCSVGridBOMOnlyAndShapeCaps(t *testing.T) {
 
 	columns := 201
 	row := strings.Repeat("x,", columns-1) + "x\n"
-	hostile := strings.Repeat(row, csvGridMaxCells/columns+1)
+	hostile := strings.Repeat(row, csvGridMaxCells/columns+1) + "\n\r\n"
 	hostilePath := writeCSVEncodingFixture(t, "UTF-8", false, hostile)
 	hostileService := NewFileService()
 	hostileMeta, err := hostileService.OpenFile(hostilePath)
@@ -217,8 +216,13 @@ func TestGetCSVGridBOMOnlyAndShapeCaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer hostileService.CloseFile(hostileMeta.FileID)
-	if _, err := hostileService.GetCsvGrid(hostileMeta.FileID, ",", 0, len(hostile)); !errors.Is(err, csv.ErrCSVGridShapeLimit) {
-		t.Fatalf("hostile shape error = %v, want ErrCSVGridShapeLimit", err)
+	wide, err := hostileService.GetCsvGrid(hostileMeta.FileID, ",", 0, len(hostile))
+	if err != nil || len(wide.Rows) != csvGridMaxCells/columns || wide.AtEof {
+		t.Fatalf("first wide page = %d rows, error %v", len(wide.Rows), err)
+	}
+	last, err := hostileService.GetCsvGrid(hostileMeta.FileID, ",", wide.NextByte, len(hostile))
+	if err != nil || len(last.Rows) != 1 || !last.AtEof || last.NextByte != hostileMeta.Size {
+		t.Fatalf("last wide page = %d rows, cursor %d, error %v", len(last.Rows), last.NextByte, err)
 	}
 }
 

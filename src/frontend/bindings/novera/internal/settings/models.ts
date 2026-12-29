@@ -155,6 +155,8 @@ export class LLM {
  * that a credential is usable.
  */
 export class LLMAPIKeyStatus {
+    "resetAvailable"?: boolean;
+
     /**
      * missing | verified | quarantined | unavailable
      */
@@ -190,8 +192,11 @@ export class LLMAPIKeyStatus {
  * Settings is the full persisted preference set.
  */
 export class Settings {
+    "formatVersion"?: number;
+    "disableIndexCache"?: boolean;
+
     /**
-     * app theme: "dark" | "light"
+     * app theme: "system" | "dark" | "light"
      */
     "theme": string;
     "lastWorkspace": string;
@@ -236,22 +241,22 @@ export class Settings {
      * Creates a new Settings instance from a string or object.
      */
     static createFrom($$source: any = {}): Settings {
-        const $$createField2_0 = $$createType0;
-        const $$createField4_0 = $$createType1;
-        const $$createField5_0 = $$createType2;
-        const $$createField6_0 = $$createType3;
+        const $$createField4_0 = $$createType0;
+        const $$createField6_0 = $$createType1;
+        const $$createField7_0 = $$createType2;
+        const $$createField8_0 = $$createType3;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("recentWorkspaces" in $$parsedSource) {
-            $$parsedSource["recentWorkspaces"] = $$createField2_0($$parsedSource["recentWorkspaces"]);
+            $$parsedSource["recentWorkspaces"] = $$createField4_0($$parsedSource["recentWorkspaces"]);
         }
         if ("editor" in $$parsedSource) {
-            $$parsedSource["editor"] = $$createField4_0($$parsedSource["editor"]);
+            $$parsedSource["editor"] = $$createField6_0($$parsedSource["editor"]);
         }
         if ("llm" in $$parsedSource) {
-            $$parsedSource["llm"] = $$createField5_0($$parsedSource["llm"]);
+            $$parsedSource["llm"] = $$createField7_0($$parsedSource["llm"]);
         }
         if ("agent" in $$parsedSource) {
-            $$parsedSource["agent"] = $$createField6_0($$parsedSource["agent"]);
+            $$parsedSource["agent"] = $$createField8_0($$parsedSource["agent"]);
         }
         return new Settings($$parsedSource as Partial<Settings>);
     }

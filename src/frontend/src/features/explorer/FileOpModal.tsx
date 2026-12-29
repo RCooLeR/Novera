@@ -1,59 +1,39 @@
 import { useEffect, useRef, useState } from "react";
+import { useDialogFocus } from "../../hooks/useDialogFocus";
+import { displayPath } from "../../lib/workspace/displayPath";
 import { useStore } from "../../state/store";
 import { validateFileName } from "../../lib/workspace/validate";
 
 export default function FileOpModal() {
   const op = useStore((s) => s.pendingFileOp);
+  const busy = useStore((s) => s.pendingFileOp !== null && s.pendingFileOp === s.submittingFileOp);
+  const failure = useStore((s) => s.fileOpError?.op === s.pendingFileOp ? s.fileOpError.message : null);
+  const root = useStore((s) => s.root);
   const submit = useStore((s) => s.submitFileOp);
   const cancel = useStore((s) => s.cancelFileOp);
   const [value, setValue] = useState("");
+  const [submittedValue, setSubmittedValue] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const error = value.trim() ? validateFileName(value) : "";
-  const canSubmit = !!value.trim() && !error;
+  const dialogRef = useDialogFocus(!!op, cancel, inputRef, '.sidebar [role="tree"]');
+  const validation = value ? validateFileName(value) : "";
+  const error = validation || (submittedValue === value ? failure : null);
+  const canSubmit = !!value && !validation && !busy;
+  const send = () => {
+    setSubmittedValue(value);
+    void submit(value);
+  };
 
   useEffect(() => {
     if (op) {
       setValue(op.initial);
-      const id = setTimeout(() => {
-        const el = inputRef.current;
-        if (el) {
-          el.focus();
-          const dot = op.initial.lastIndexOf(".");
-          el.setSelectionRange(0, dot > 0 ? dot : op.initial.length);
-        }
-      }, 0);
-      return () => clearTimeout(id);
+      setSubmittedValue(null);
+      const frame = requestAnimationFrame(() => {
+        const dot = op.initial.lastIndexOf(".");
+        inputRef.current?.setSelectionRange(0, dot > 0 ? dot : op.initial.length);
+      });
+      return () => cancelAnimationFrame(frame);
     }
   }, [op]);
-
-  // Window-level Escape (works regardless of which control has focus) and a Tab
-  // focus trap so keyboard focus can't leave the dialog while it's open.
-  useEffect(() => {
-    if (!op) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        cancel();
-        return;
-      }
-      if (e.key === "Tab") {
-        const focusable = dialogRef.current?.querySelectorAll<HTMLElement>("input, button:not([disabled])");
-        if (!focusable || focusable.length === 0) return;
-        const first = focusable[0];
-        const last = focusable[focusable.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [op, cancel]);
 
   if (!op) return null;
 
@@ -68,28 +48,34 @@ export default function FileOpModal() {
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="modal__title">{op.title}</div>
+        <div className="modal__text" id="file-op-location">
+          {op.type === "rename" ? "From" : "In"} <code><bdi>{displayPath(root, op.targetRel)}</bdi></code>
+        </div>
         <input
           ref={inputRef}
           className="modal__input"
           value={value}
+          disabled={busy}
           spellCheck={false}
+          aria-label={op.type === "rename" ? "New name" : op.type === "newFolder" ? "Folder name" : "File name"}
+          aria-describedby={error ? "file-op-location file-op-error" : "file-op-location"}
           aria-invalid={!!error}
           placeholder={op.type === "newFolder" ? "folder name" : "file name"}
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter") {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              if (canSubmit) void submit(value);
+              if (canSubmit) send();
             }
           }}
         />
-        {error && <div className="modal__error">{error}</div>}
+        {error && <div className="modal__error" id="file-op-error" role="alert">{error}</div>}
         <div className="modal__actions">
-          <button className="btn btn--primary" onClick={() => void submit(value)} disabled={!canSubmit}>
-            {op.type === "rename" ? "Rename" : "Create"}
-          </button>
-          <button className="btn" onClick={cancel}>
+          <button className="btn" disabled={busy} onClick={cancel}>
             Cancel
+          </button>
+          <button className="btn btn--primary" onClick={send} disabled={!canSubmit}>
+            {busy ? "Working…" : op.type === "rename" ? "Rename" : "Create"}
           </button>
         </div>
       </div>

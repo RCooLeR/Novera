@@ -1,18 +1,11 @@
 package datatools
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
-)
-
-var (
-	reAlterTable = regexp.MustCompile("(?i)^\\s*ALTER\\s+TABLE(?:\\s+ONLY)?\\s+`?([\\w.$]+)`?")
-	reIndexOn    = regexp.MustCompile("(?i)^\\s*CREATE\\s+(?:UNIQUE\\s+)?INDEX\\b.*?\\s+ON\\s+`?([\\w.$]+)`?")
 )
 
 // ExtractSQLTable writes every ordered statement/data span owned by table. It
@@ -23,136 +16,69 @@ func ExtractSQLTable(r io.Reader, table string, w io.Writer) (bytes int64, found
 }
 
 func ExtractSQLTableContext(ctx context.Context, r io.Reader, table string, w io.Writer) (bytes int64, found bool, err error) {
-	br := bufio.NewReaderSize(r, 256<<10)
+	d := newDumpScanner(ctx, r, false)
 	cw := &countWriter{w: w}
-	want := normTable(table)
-	if want == "" {
-		return 0, false, errors.New("table name is required")
+	match, err := matchDumpTable(table)
+	if err != nil {
+		return 0, false, err
 	}
+	for {
+		stmt, err := d.next()
+		if err == io.EOF {
+			return cw.n, found, nil
+		}
+		if err != nil {
+			return cw.n, found, err
+		}
+		selected, err := match(stmt.table)
+		if err != nil {
+			return cw.n, found, err
+		}
+		if selected {
+			found = true
+			if _, err := io.WriteString(cw, stmt.text+"\n"); err != nil {
+				return cw.n, found, err
+			}
+		}
+		if stmt.kind == "copy" {
+			err = d.copyRows(stmt.table, func(line []byte, _ bool) error {
+				if selected {
+					return writeAll(cw, line)
+				}
+				return nil
+			})
+			if err != nil {
+				return cw.n, found, err
+			}
+		}
+	}
+}
 
-	matchedTable := ""
-	match := func(candidate string) (bool, error) {
-		canonical := normTable(candidate)
-		if !tableMatches(canonical, want) {
+// A bare request can resolve to one qualified name, never two. Match the
+// parsed final segment rather than dots inside a quoted table identifier.
+func matchDumpTable(table string) (func(string) (bool, error), error) {
+	if strings.TrimSpace(table) == "" {
+		return nil, errors.New("table name is required")
+	}
+	want, tail, err := tableIdentifier(strings.TrimSpace(table))
+	if err != nil || tail != "" {
+		return nil, errors.New("invalid table name")
+	}
+	matched := ""
+	return func(candidate string) (bool, error) {
+		if candidate == "" {
 			return false, nil
 		}
-		if matchedTable != "" && matchedTable != canonical {
-			return false, fmt.Errorf("table name %q is ambiguous between %q and %q; use a schema-qualified name", table, matchedTable, canonical)
+		if candidate != want {
+			_, rest, err := readIdentifier(candidate)
+			if err != nil || rest != "."+want {
+				return false, nil
+			}
 		}
-		matchedTable = canonical
+		if matched != "" && matched != candidate {
+			return false, fmt.Errorf("ambiguous table %q; specify the schema", table)
+		}
+		matched = candidate
 		return true, nil
-	}
-
-	var statement statementTerminator
-	inStatement := false
-	writeStatement := false
-	inCopy := false
-	writeCopy := false
-	copyTable := ""
-
-	for {
-		line, readErr := readBoundedSQLLine(ctx, br, maxSQLLogicalLineBytes)
-		text := string(line)
-		trimmed := strings.TrimSpace(text)
-
-		switch {
-		case inCopy:
-			if writeCopy {
-				if err := writeAll(cw, line); err != nil {
-					return cw.n, found, err
-				}
-			}
-			if trimmed == `\.` {
-				inCopy = false
-				writeCopy = false
-				copyTable = ""
-			}
-
-		case inStatement:
-			if writeStatement {
-				if err := writeAll(cw, line); err != nil {
-					return cw.n, found, err
-				}
-			}
-			if statement.Feed(text) {
-				inStatement = false
-				writeStatement = false
-			}
-
-		default:
-			if copyMatch := reCopy.FindStringSubmatch(text); copyMatch != nil {
-				copyTable = normTable(copyMatch[1])
-				selected, matchErr := match(copyMatch[1])
-				if matchErr != nil {
-					return cw.n, found, matchErr
-				}
-				inCopy = true
-				writeCopy = selected
-				if selected {
-					found = true
-					if err := writeAll(cw, line); err != nil {
-						return cw.n, found, err
-					}
-				}
-				break
-			}
-
-			candidate := ownedStatementTable(text)
-			selected := false
-			if candidate != "" {
-				var matchErr error
-				selected, matchErr = match(candidate)
-				if matchErr != nil {
-					return cw.n, found, matchErr
-				}
-			}
-			if candidate != "" || startsSQLStatement(trimmed) {
-				statement = statementTerminator{}
-				writeStatement = selected
-				if selected {
-					found = true
-					if err := writeAll(cw, line); err != nil {
-						return cw.n, found, err
-					}
-				}
-				inStatement = !statement.Feed(text)
-			}
-		}
-
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return cw.n, found, readErr
-		}
-	}
-
-	if inCopy {
-		return cw.n, found, fmt.Errorf("truncated COPY block for table %q: missing \\. terminator", copyTable)
-	}
-	if inStatement && writeStatement {
-		return cw.n, found, fmt.Errorf("truncated SQL statement for table %q", matchedTable)
-	}
-	return cw.n, found, nil
-}
-
-func ownedStatementTable(line string) string {
-	for _, re := range []*regexp.Regexp{reCreate, reInsert, reAlterTable, reIndexOn} {
-		if match := re.FindStringSubmatch(line); match != nil {
-			return match[1]
-		}
-	}
-	return ""
-}
-
-func startsSQLStatement(trimmed string) bool {
-	if trimmed == "" || strings.HasPrefix(trimmed, "--") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "/*") {
-		return false
-	}
-	for _, keyword := range []string{"CREATE", "ALTER", "INSERT", "DROP", "SET", "USE", "LOCK", "UNLOCK", "GRANT", "REVOKE", "COMMENT", "SELECT"} {
-		if len(trimmed) >= len(keyword) && strings.EqualFold(trimmed[:len(keyword)], keyword) {
-			return true
-		}
-	}
-	return false
+	}, nil
 }

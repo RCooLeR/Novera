@@ -1,0 +1,8 @@
+.modal.about { width: 480px; max-width: 92vw; max-height: 90vh; overflow: auto; }
+.about__head { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }
+.about__logo { width: 52px; height: 52px; }
+.about__name { font-size: 22px; font-weight: 700; color: var(--text-strong); letter-spacing: -0.01em; }
+.about__tag { color: var(--text-muted); font-size: var(--fs-sm); margin-top: 2px; }
+.about__text { font-size: var(--fs-sm); color: var(--text); line-height: 1.6; margin-bottom: 12px; }
+.about__text em { color: var(--text-strong); font-style: italic; }
+.about__meta { font-size: var(--fs-xs); color: var(--text-faint); margin-bottom: 16px; }

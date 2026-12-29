@@ -596,10 +596,16 @@ export class DiffWindow {
  * FileMeta describes a freshly opened file.
  */
 export class FileMeta {
+    "generation": number;
+    "indexDeferred": boolean;
     "fileId": string;
     "path": string;
     "size": number;
     "encoding": string;
+    "encodingConfidence": number;
+    "encodingRequiresConfirmation": boolean;
+    "encodingOverride": string;
+    "hasBOM": boolean;
     "detected": string;
     "binary": boolean;
 
@@ -610,6 +616,12 @@ export class FileMeta {
 
     /** Creates a new FileMeta instance. */
     constructor($$source: Partial<FileMeta> = {}) {
+        if (!("generation" in $$source)) {
+            this["generation"] = 0;
+        }
+        if (!("indexDeferred" in $$source)) {
+            this["indexDeferred"] = false;
+        }
         if (!("fileId" in $$source)) {
             this["fileId"] = "";
         }
@@ -621,6 +633,18 @@ export class FileMeta {
         }
         if (!("encoding" in $$source)) {
             this["encoding"] = "";
+        }
+        if (!("encodingConfidence" in $$source)) {
+            this["encodingConfidence"] = 0;
+        }
+        if (!("encodingRequiresConfirmation" in $$source)) {
+            this["encodingRequiresConfirmation"] = false;
+        }
+        if (!("encodingOverride" in $$source)) {
+            this["encodingOverride"] = "";
+        }
+        if (!("hasBOM" in $$source)) {
+            this["hasBOM"] = false;
         }
         if (!("detected" in $$source)) {
             this["detected"] = "";
@@ -762,12 +786,43 @@ export class HexWindow {
 }
 
 /**
+ * JobSnapshot describes the same service-wide job as the live events. Keep the
+ * sequence even when idle so a delayed start cannot revive a completed job.
+ */
+export class JobSnapshot {
+    "sequence": number;
+    "active"?: { [_ in string]?: any };
+
+    /** Creates a new JobSnapshot instance. */
+    constructor($$source: Partial<JobSnapshot> = {}) {
+        if (!("sequence" in $$source)) {
+            this["sequence"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new JobSnapshot instance from a string or object.
+     */
+    static createFrom($$source: any = {}): JobSnapshot {
+        const $$createField1_0 = $$createType12;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("active" in $$parsedSource) {
+            $$parsedSource["active"] = $$createField1_0($$parsedSource["active"]);
+        }
+        return new JobSnapshot($$parsedSource as Partial<JobSnapshot>);
+    }
+}
+
+/**
  * LineResolution distinguishes a real offset zero, an approximate known line
  * start, a line proven absent, an incomplete index, and a bounded-scan fallback.
  * When Exact is false and Found is true, ResolvedLine is the actual line at
  * Offset; it must not be mistaken for proof that the requested line was found.
  */
 export class LineResolution {
+    "indexFailed": boolean;
     "offset": number;
     "resolvedLine": number;
     "exact": boolean;
@@ -777,6 +832,9 @@ export class LineResolution {
 
     /** Creates a new LineResolution instance. */
     constructor($$source: Partial<LineResolution> = {}) {
+        if (!("indexFailed" in $$source)) {
+            this["indexFailed"] = false;
+        }
         if (!("offset" in $$source)) {
             this["offset"] = 0;
         }
@@ -840,7 +898,7 @@ export class MatchWindow {
      * Creates a new MatchWindow instance from a string or object.
      */
     static createFrom($$source: any = {}): MatchWindow {
-        const $$createField0_0 = $$createType12;
+        const $$createField0_0 = $$createType13;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("window" in $$parsedSource) {
             $$parsedSource["window"] = $$createField0_0($$parsedSource["window"]);
@@ -888,6 +946,7 @@ export class SaveResult {
  * SearchAllHit is one match in a whole-file search, with a preview line.
  */
 export class SearchAllHit {
+    "approximate": boolean;
     "offset": number;
     "length": number;
     "line": number;
@@ -895,6 +954,9 @@ export class SearchAllHit {
 
     /** Creates a new SearchAllHit instance. */
     constructor($$source: Partial<SearchAllHit> = {}) {
+        if (!("approximate" in $$source)) {
+            this["approximate"] = false;
+        }
         if (!("offset" in $$source)) {
             this["offset"] = 0;
         }
@@ -955,7 +1017,7 @@ export class SearchAllResult {
      * Creates a new SearchAllResult instance from a string or object.
      */
     static createFrom($$source: any = {}): SearchAllResult {
-        const $$createField0_0 = $$createType14;
+        const $$createField0_0 = $$createType15;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("hits" in $$parsedSource) {
             $$parsedSource["hits"] = $$createField0_0($$parsedSource["hits"]);
@@ -1080,7 +1142,7 @@ export class SqlLintResult {
      * Creates a new SqlLintResult instance from a string or object.
      */
     static createFrom($$source: any = {}): SqlLintResult {
-        const $$createField0_0 = $$createType16;
+        const $$createField0_0 = $$createType17;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("findings" in $$parsedSource) {
             $$parsedSource["findings"] = $$createField0_0($$parsedSource["findings"]);
@@ -1130,7 +1192,7 @@ export class SqlSchemaDiffResult {
     static createFrom($$source: any = {}): SqlSchemaDiffResult {
         const $$createField2_0 = $$createType0;
         const $$createField3_0 = $$createType0;
-        const $$createField4_0 = $$createType18;
+        const $$createField4_0 = $$createType19;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("addedTables" in $$parsedSource) {
             $$parsedSource["addedTables"] = $$createField2_0($$parsedSource["addedTables"]);
@@ -1180,7 +1242,7 @@ export class SqlSummaryResult {
      * Creates a new SqlSummaryResult instance from a string or object.
      */
     static createFrom($$source: any = {}): SqlSummaryResult {
-        const $$createField0_0 = $$createType20;
+        const $$createField0_0 = $$createType21;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("tables" in $$parsedSource) {
             $$parsedSource["tables"] = $$createField0_0($$parsedSource["tables"]);
@@ -1275,6 +1337,8 @@ export class StagedEdit {
  */
 export class StagingState {
     "editCount": number;
+    "savedCopy": boolean;
+    "resumeByte": number;
     "originalSize": number;
     "editedSize": number;
     "netDelta": number;
@@ -1285,6 +1349,12 @@ export class StagingState {
     constructor($$source: Partial<StagingState> = {}) {
         if (!("editCount" in $$source)) {
             this["editCount"] = 0;
+        }
+        if (!("savedCopy" in $$source)) {
+            this["savedCopy"] = false;
+        }
+        if (!("resumeByte" in $$source)) {
+            this["resumeByte"] = 0;
         }
         if (!("originalSize" in $$source)) {
             this["originalSize"] = 0;
@@ -1352,6 +1422,7 @@ export class TransformResult {
  * the per-line global coordinates the editor gutter needs.
  */
 export class Window {
+    "continuesLine": boolean;
     "fileId": string;
 
     /**
@@ -1388,6 +1459,9 @@ export class Window {
 
     /** Creates a new Window instance. */
     constructor($$source: Partial<Window> = {}) {
+        if (!("continuesLine" in $$source)) {
+            this["continuesLine"] = false;
+        }
         if (!("fileId" in $$source)) {
             this["fileId"] = "";
         }
@@ -1423,14 +1497,14 @@ export class Window {
      * Creates a new Window instance from a string or object.
      */
     static createFrom($$source: any = {}): Window {
-        const $$createField4_0 = $$createType21;
-        const $$createField5_0 = $$createType21;
+        const $$createField5_0 = $$createType22;
+        const $$createField6_0 = $$createType22;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("lineOffsets" in $$parsedSource) {
-            $$parsedSource["lineOffsets"] = $$createField4_0($$parsedSource["lineOffsets"]);
+            $$parsedSource["lineOffsets"] = $$createField5_0($$parsedSource["lineOffsets"]);
         }
         if ("lineNumbers" in $$parsedSource) {
-            $$parsedSource["lineNumbers"] = $$createField5_0($$parsedSource["lineNumbers"]);
+            $$parsedSource["lineNumbers"] = $$createField6_0($$parsedSource["lineNumbers"]);
         }
         return new Window($$parsedSource as Partial<Window>);
     }
@@ -1449,13 +1523,14 @@ const $$createType8 = CsvSqlColumnConfig.createFrom;
 const $$createType9 = $Create.Array($$createType8);
 const $$createType10 = HexLine.createFrom;
 const $$createType11 = $Create.Array($$createType10);
-const $$createType12 = Window.createFrom;
-const $$createType13 = SearchAllHit.createFrom;
-const $$createType14 = $Create.Array($$createType13);
-const $$createType15 = SqlLintFinding.createFrom;
-const $$createType16 = $Create.Array($$createType15);
-const $$createType17 = schemadiff$0.TableDiff.createFrom;
-const $$createType18 = $Create.Array($$createType17);
-const $$createType19 = SqlTable.createFrom;
-const $$createType20 = $Create.Array($$createType19);
-const $$createType21 = $Create.Array($Create.Any);
+const $$createType12 = $Create.Map($Create.Any, $Create.Any);
+const $$createType13 = Window.createFrom;
+const $$createType14 = SearchAllHit.createFrom;
+const $$createType15 = $Create.Array($$createType14);
+const $$createType16 = SqlLintFinding.createFrom;
+const $$createType17 = $Create.Array($$createType16);
+const $$createType18 = schemadiff$0.TableDiff.createFrom;
+const $$createType19 = $Create.Array($$createType18);
+const $$createType20 = SqlTable.createFrom;
+const $$createType21 = $Create.Array($$createType20);
+const $$createType22 = $Create.Array($Create.Any);

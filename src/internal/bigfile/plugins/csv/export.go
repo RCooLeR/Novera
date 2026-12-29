@@ -2,6 +2,7 @@ package csv
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 type JSONLOptions struct {
 	Delimiter      rune
 	HasHeader      bool
+	UniqueKeys     bool // suffix duplicate object keys in column order
 	NumberKeys     bool // emit numeric-looking cells as JSON numbers, not strings
 	MaxRecordBytes int64
 	Progress       func(records int64)
@@ -77,7 +79,7 @@ func ExportJSONL(ctx context.Context, r io.Reader, w io.Writer, opts JSONLOption
 	}
 	reader, err := newBoundedCSVReader(ctx, br, csvReaderConfig{
 		Delimiter: opts.Delimiter, MaxRecordBytes: opts.MaxRecordBytes,
-		FieldsPerRecord: 0, LazyQuotes: false,
+		FieldsPerRecord: 0, LazyQuotes: false, StrictLines: true,
 	})
 	if err != nil {
 		return ExportSummary{}, err
@@ -96,9 +98,9 @@ func ExportJSONL(ctx context.Context, r io.Reader, w io.Writer, opts JSONLOption
 	} else {
 		sum.RecordsRead++
 		if opts.HasHeader {
-			keys, err = jsonlColumnKeys(first)
+			keys, err = jsonlColumnKeys(first, opts.UniqueKeys)
 		} else {
-			keys, err = jsonlColumnKeys(make([]string, len(first)))
+			keys, err = jsonlColumnKeys(make([]string, len(first)), false)
 			if err == nil {
 				err = validateJSONLRecord(first, sum.RecordsRead)
 			}
@@ -110,21 +112,46 @@ func ExportJSONL(ctx context.Context, r io.Reader, w io.Writer, opts JSONLOption
 	}
 
 	bw := bufio.NewWriterSize(w, 1<<20)
-	enc := json.NewEncoder(bw)
+	// Preserve source column order. A map would sort the keys on every row.
+	var encoded bytes.Buffer
+	enc := json.NewEncoder(&encoded)
 	enc.SetEscapeHTML(false)
+	for i, key := range keys {
+		encoded.Reset()
+		if err := enc.Encode(key); err != nil {
+			return sum, err
+		}
+		keys[i] = strings.TrimSuffix(encoded.String(), "\n") + ":"
+	}
 	writeRecord := func(rec []string) error {
 		if err := validateJSONLRecord(rec, sum.RecordsRead); err != nil {
 			return err
 		}
-		obj := make(map[string]any, len(rec))
+		if err := bw.WriteByte('{'); err != nil {
+			return err
+		}
 		for i, cell := range rec {
+			if i != 0 {
+				if err := bw.WriteByte(','); err != nil {
+					return err
+				}
+			}
+			if _, err := bw.WriteString(keys[i]); err != nil {
+				return err
+			}
+			var value any = cell
 			if opts.NumberKeys {
-				obj[keys[i]] = maybeNumber(cell)
-			} else {
-				obj[keys[i]] = cell
+				value = maybeNumber(cell)
+			}
+			encoded.Reset()
+			if err := enc.Encode(value); err != nil {
+				return err
+			}
+			if _, err := bw.Write(bytes.TrimSuffix(encoded.Bytes(), []byte{'\n'})); err != nil {
+				return err
 			}
 		}
-		if err := enc.Encode(obj); err != nil {
+		if _, err := bw.WriteString("}\n"); err != nil {
 			return err
 		}
 		sum.RecordsWritten++
@@ -187,9 +214,10 @@ func ExportJSONLFile(ctx context.Context, srcPath, dstPath string, opts JSONLOpt
 	return summary, nil
 }
 
-func jsonlColumnKeys(header []string) ([]string, error) {
+func jsonlColumnKeys(header []string, unique bool) ([]string, error) {
 	keys := make([]string, len(header))
 	seen := make(map[string]int, len(header))
+	next := make(map[string]int)
 	for i := range header {
 		key := header[i]
 		if !utf8.ValidString(key) {
@@ -197,6 +225,16 @@ func jsonlColumnKeys(header []string) ([]string, error) {
 		}
 		if strings.TrimSpace(key) == "" {
 			key = fmt.Sprintf("col%d", i+1)
+		}
+		if unique {
+			base := key
+			for {
+				if _, exists := seen[key]; !exists {
+					break
+				}
+				next[base]++
+				key = fmt.Sprintf("%s_%d", base, next[base]+1)
+			}
 		}
 		if previous, exists := seen[key]; exists {
 			return nil, fmt.Errorf("JSONL object key %q is derived by both CSV columns %d and %d", key, previous+1, i+1)
@@ -290,12 +328,13 @@ func MarkdownPreview(header []string, rows [][]string) string {
 		return ""
 	}
 	var b strings.Builder
+	escape := strings.NewReplacer("\\", "\\\\", "|", "\\|", "\r", " ", "\n", " ", "<", "&lt;", ">", "&gt;", "`", "\\`", "[", "\\[", "]", "\\]", "*", "\\*", "_", "\\_")
 	cell := func(r []string, i int) string {
 		v := ""
 		if i < len(r) {
 			v = r[i]
 		}
-		return strings.ReplaceAll(strings.ReplaceAll(v, "|", "\\|"), "\n", " ")
+		return escape.Replace(v)
 	}
 	// header
 	b.WriteByte('|')
@@ -305,7 +344,7 @@ func MarkdownPreview(header []string, rows [][]string) string {
 			h = header[i]
 		}
 		b.WriteByte(' ')
-		b.WriteString(strings.ReplaceAll(h, "|", "\\|"))
+		b.WriteString(escape.Replace(h))
 		b.WriteString(" |")
 	}
 	b.WriteByte('\n')

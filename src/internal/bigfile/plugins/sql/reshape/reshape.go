@@ -688,19 +688,38 @@ func lower(c byte) byte {
 // keyword in an INSERT statement, or -1. It uses a lexer so a column named
 // `values` (backtick-quoted) or the word inside a string isn't matched.
 func findValues(b []byte) int {
+	depth := 0
 	lex := lexer{}
 	for i := 0; i < len(b); i++ {
 		top := lex.step(b[i])
 		if !top || lex.inLiteral() {
 			continue
 		}
-		// match VALUES at a word boundary
-		if matchKeyword(b, i, "values") {
-			return i + len("values")
+		// Skip column names inside the INSERT column list.
+		if b[i] == '(' {
+			depth++
+			continue
 		}
-		if matchKeyword(b, i, "value") {
-			return i + len("value")
+		if b[i] == ')' {
+			depth--
+			continue
 		}
+		if depth != 0 {
+			continue
+		}
+		// A table named value can precede a column list or the VALUES keyword.
+		word := "values"
+		if !matchKeyword(b, i, word) {
+			word = "value"
+			if !matchKeyword(b, i, word) {
+				continue
+			}
+		}
+		before := bytes.TrimSpace(b[:i])
+		if bytes.HasSuffix(before, []byte(".")) || (len(before) >= 4 && matchKeyword(before, len(before)-4, "into")) {
+			continue
+		}
+		return i + len(word)
 	}
 	return -1
 }
@@ -801,6 +820,9 @@ func splitTuplesStrict(b []byte) ([]string, error) {
 
 // FormatNote returns a short human description of a reshape result.
 func FormatNote(mode Mode, sum Summary) string {
+	if sum.InsertsRewritten == 0 {
+		return "No INSERT statements were reshaped. The copy retains the original row layout."
+	}
 	switch mode {
 	case ModeMultiRow:
 		return fmt.Sprintf("%d rows batched into %d INSERTs", sum.RowsSeen, sum.InsertsRewritten)

@@ -608,7 +608,11 @@ func diffOptions(a, b ParsedTable) []OptionChange {
 func optionMap(options []TableOption) map[string]TableOption {
 	indexed := make(map[string]TableOption, len(options))
 	for _, option := range options {
-		indexed[option.Name] = option
+		// A table's next generated ID is mutable data. The column's own
+		// AUTO_INCREMENT attribute is still part of its definition.
+		if option.Name != "auto-increment" {
+			indexed[option.Name] = option
+		}
 	}
 	return indexed
 }

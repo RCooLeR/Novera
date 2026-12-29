@@ -1,0 +1,30 @@
+.artifacts { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.artifacts__bar > .icon-btn { margin-left: auto; }
+.artifacts__bar { display: flex; align-items: center; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.artifacts__filter { padding: 5px 10px; border-radius: 6px; font-size: var(--fs-xs); color: var(--text-muted); }
+.artifacts__filter.active { background: var(--bg-active); color: var(--text-strong); }
+.artifacts__empty { color: var(--text-faint); font-size: var(--fs-sm); padding: 14px; line-height: 1.5; }
+.artifacts__list { flex: 1; overflow: auto; min-height: 0; }
+.artifacts__item { position: relative; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+.artifacts__item:hover { background: var(--bg-hover); }
+.artifacts__main { display: flex; align-items: center; gap: 7px; width: calc(100% - 52px); min-height: 20px; text-align: left; color: var(--text); font-size: var(--fs-sm); }
+.artifacts__main:disabled { opacity: 0.55; }
+.artifacts__kind { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; padding: 1px 6px; border-radius: 9px; background: var(--accent-subtle); color: var(--accent); flex: none; }
+.artifacts__title {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.artifacts__warn { color: var(--amber); flex: none; }
+.artifacts__meta { display: flex; gap: 8px; margin-top: 6px; font-size: var(--fs-xs); color: var(--text-faint); }
+.artifacts__path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); flex: 1; }
+.artifacts__time { white-space: nowrap; }
+.artifacts__lineage { margin-top: 2px; font-size: var(--fs-xs); color: var(--text-faint); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.artifacts__actions { position: absolute; top: 6px; right: 6px; display: flex; align-items: center; gap: 2px; }
+.artifacts__stale { font-size: var(--fs-xs); color: var(--amber); }
+.artifacts__registry { margin: 0; padding: 8px 12px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: var(--fs-xs); line-height: 1.5; overflow-wrap: anywhere; }
+.artifacts__item:focus-within { background: var(--bg-hover); }
+.artifacts__actions .icon-btn { width: 24px; height: 24px; }
+.artifacts__stale { display: block; margin-top: 3px; }

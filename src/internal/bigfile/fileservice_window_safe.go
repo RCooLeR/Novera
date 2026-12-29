@@ -110,6 +110,11 @@ func (s *FileService) GetMatchWindow(fileID string, hitOffset int64, hitLength i
 	if matchEnd-hint > int64(budget) {
 		hint = matchEnd - int64(budget)
 	}
+	if aligned, _, err := f.Doc.AlignedWindowStart(hint, int64(windowLineLookback)); err != nil {
+		return MatchWindow{}, err
+	} else if matchEnd-aligned <= int64(budget) {
+		hint = aligned
+	}
 	rendered, err := renderBoundedWindow(f, hint, budget, -1)
 	if err != nil {
 		return MatchWindow{}, err
@@ -254,7 +259,7 @@ func renderBoundedWindowAligned(f *session.File, requestedStart int64, budget in
 
 	start := requestedStart
 	if alignLine {
-		start, _, err = f.Doc.AlignedWindowStart(requestedStart, int64(min(budget, rowDisplayBytes)))
+		start, _, err = f.Doc.AlignedWindowStart(requestedStart, int64(min(budget, windowLineLookback)))
 	} else {
 		start, err = f.Doc.AlignTextOffsetBackward(requestedStart)
 	}
@@ -273,6 +278,10 @@ func renderBoundedWindowAligned(f *session.File, requestedStart int64, budget in
 	if err != nil {
 		return boundedRenderedWindow{}, err
 	}
+	alignedEnd, err = f.Doc.AlignViewportBreak(alignedEnd, false)
+	if err != nil {
+		return boundedRenderedWindow{}, err
+	}
 	if exclusiveEnd >= 0 && alignedEnd != end {
 		return boundedRenderedWindow{}, fmt.Errorf("%w: exclusive window end %d", document.ErrTextBoundary, end)
 	}
@@ -286,14 +295,12 @@ func renderBoundedWindowAligned(f *session.File, requestedStart int64, budget in
 	}
 
 	rawBudget := int(end - start)
-	if _, err := f.Doc.DecodeAlignedRange(start, end, int64(rawBudget)); err != nil {
-		return boundedRenderedWindow{}, err
-	}
-	maxLineBytes := min(rowDisplayBytes, rawBudget)
-	visualLineLimit := windowLineTarget + (rawBudget+maxLineBytes-1)/maxLineBytes
-	page, err := f.Doc.VisiblePageFromOffset(start, visualLineLimit, document.VisibleLineOptions{
+	// The viewer maps malformed UTF-8 to U+FFFD with raw byte offsets.
+	// Editing and transforms retain their strict decoders. Keep one row per
+	// logical line, including every byte up to the bounded page edge.
+	page, err := f.Doc.VisiblePageFromOffset(start, windowLineTarget, document.VisibleLineOptions{
 		MaxBytes:        rawBudget,
-		MaxLineBytes:    maxLineBytes,
+		MaxLineBytes:    rawBudget,
 		FirstLineNumber: firstLine,
 	})
 	if err != nil {
@@ -318,28 +325,15 @@ func renderBoundedWindowAligned(f *session.File, requestedStart int64, budget in
 	}
 	var text strings.Builder
 	textUnits := 0
-	lastLineNumber := int64(-1)
-	logicalLines := 0
 	for _, visual := range page.Lines {
-		if logicalLines > 0 && visual.LineNumber == lastLineNumber {
-			continue
+		if len(result.rows) == 0 {
+			result.window.ContinuesLine = visual.HasLeftHidden
 		}
-		if logicalLines == windowLineTarget {
-			result.window.NextByte = visual.DisplayOffset
-			result.window.AtEOF = result.window.NextByte >= size
-			break
-		}
-		logicalLines++
-		visual = truncateBoundedVisualLine(visual, maxRowDisplayRunes)
 		separatorBytes := 0
 		if len(result.rows) > 0 {
 			separatorBytes = 1
 		}
-		marker := ""
-		if visual.Truncated || visual.HasRightHidden {
-			marker = " \u22ef"
-		}
-		if text.Len()+separatorBytes+len(visual.Text)+len(marker) > maxWindowDecodedBytes {
+		if text.Len()+separatorBytes+len(visual.Text) > maxWindowDecodedBytes {
 			return boundedRenderedWindow{}, errors.New("decoded window exceeds the hard text allocation limit")
 		}
 		if separatorBytes != 0 {
@@ -348,8 +342,7 @@ func renderBoundedWindowAligned(f *session.File, requestedStart int64, budget in
 		}
 		textStart := textUnits
 		text.WriteString(visual.Text)
-		text.WriteString(marker)
-		textUnits += utf16CodeUnits(visual.Text) + utf16CodeUnits(marker)
+		textUnits += utf16CodeUnits(visual.Text)
 		result.rows = append(result.rows, boundedRenderedRow{
 			rawStart:       visual.DisplayOffset,
 			rawEnd:         visual.DisplayEndOffset,
@@ -359,7 +352,6 @@ func renderBoundedWindowAligned(f *session.File, requestedStart int64, budget in
 		})
 		result.window.LineOffsets = append(result.window.LineOffsets, visual.DisplayOffset)
 		result.window.LineNumbers = append(result.window.LineNumbers, visual.LineNumber)
-		lastLineNumber = visual.LineNumber
 	}
 	result.window.Text = text.String()
 	return result, nil
@@ -463,30 +455,6 @@ func boundedWindowFirstLine(doc *document.FileDocument, start int64) (int64, boo
 		return approximate, true
 	}
 	return 1, true
-}
-
-func truncateBoundedVisualLine(line document.VisualLine, maxRunes int) document.VisualLine {
-	if maxRunes <= 0 || len(line.DisplayRuneByteOffsets) <= maxRunes+1 {
-		return line
-	}
-	byteEnd := 0
-	count := 0
-	for index := range line.Text {
-		if count == maxRunes {
-			byteEnd = index
-			break
-		}
-		count++
-	}
-	if byteEnd == 0 && count < maxRunes {
-		return line
-	}
-	line.Text = line.Text[:byteEnd]
-	line.DisplayRuneByteOffsets = line.DisplayRuneByteOffsets[:maxRunes+1]
-	line.DisplayEndOffset = line.DisplayOffset + int64(line.DisplayRuneByteOffsets[maxRunes])
-	line.Truncated = true
-	line.HasRightHidden = true
-	return line
 }
 
 func utf16CodeUnits(text string) int {

@@ -217,7 +217,7 @@ describe("large-file navigation inputs", () => {
       kind: "position",
       offset: 0,
       exact: false,
-      message: "Exact line lookup reached its bounded scan limit; using nearest known line 1 instead.",
+      message: "Showing the nearest known line 1. Press Enter again to continue scanning for line 2.",
     });
   });
 

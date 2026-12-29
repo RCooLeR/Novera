@@ -1,30 +1,40 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { Check, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { useStore } from "../../state/store";
 import { useDialogFocus } from "../../hooks/useDialogFocus";
+import "./audit.css";
 
-// Decision badge color: denied = red, approved = amber (a mutation you allowed),
-// auto = muted (a read tool that ran without a gate).
 function decisionClass(decision: string): string {
   if (decision === "denied") return "audit__badge audit__badge--denied";
   if (decision === "approved") return "audit__badge audit__badge--approved";
   return "audit__badge audit__badge--auto";
 }
 
-function fmtTime(iso: string): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  return isNaN(d.getTime()) ? iso : d.toLocaleString();
+function AuditTime({ value }: { value: string }) {
+  const date = new Date(value);
+  if (!value || Number.isNaN(date.getTime())) return <>{value}</>;
+  return <time dateTime={value}>{date.toLocaleTimeString()}<span>{date.toLocaleDateString()}</span></time>;
 }
 
-// Read-only viewer over the persisted agent audit log (Agent.AuditLog) — the
-// durable record of every agent tool action and which mutations were
-// approved/denied.
+function AuditTarget({ summary }: { summary: string }) {
+  const match = /^(Folder [a-f0-9]{12})(?: · (.*))?$/u.exec(summary);
+  if (!match) return <>{summary || "—"}</>;
+  return <>{match[2]}<span className="audit__folder">{match[1]}</span></>;
+}
+
 export default function AuditLogModal() {
   const open = useStore((s) => s.auditOpen);
   const entries = useStore((s) => s.auditEntries);
   const loading = useStore((s) => s.auditLoading);
-  const close = useStore((s) => s.closeAuditLog);
+  const error = useStore((s) => s.auditError);
+  const [confirming, setConfirming] = useState(false);
+  const closeLog = useStore((s) => s.closeAuditLog);
+  const clear = useStore((s) => s.clearAuditLog);
+  const streaming = useStore((s) => s.chatStreaming);
+  const close = () => {
+    setConfirming(false);
+    closeLog();
+  };
   const reload = useStore((s) => s.openAuditLog);
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useDialogFocus(open, close, closeRef);
@@ -35,7 +45,7 @@ export default function AuditLogModal() {
     <div className="modal-overlay" onMouseDown={close}>
       <div
         ref={dialogRef}
-        className="modal toolsmodal"
+        className="modal toolsmodal audit"
         role="dialog"
         aria-modal="true"
         aria-label="Agent audit log"
@@ -43,11 +53,12 @@ export default function AuditLogModal() {
       >
         <div className="toolsmodal__head">
           <span className="modal__title">
-            <ShieldCheck size={15} style={{ verticalAlign: "-2px", marginRight: 6 }} />
+            <ShieldCheck size={16} aria-hidden />
             Agent audit log
           </span>
-          <span style={{ flex: 1 }} />
-          <button className="icon-btn" title="Refresh" aria-label="Refresh" onClick={() => void reload()}>
+          <button className="btn" disabled={streaming || loading || !entries.length || confirming}
+            onClick={() => setConfirming(true)}>Clear history…</button>
+          <button disabled={loading || confirming} className="icon-btn" title="Refresh" aria-label="Refresh" onClick={() => void reload()}>
             <RefreshCw size={14} aria-hidden focusable={false} />
           </button>
           <button ref={closeRef} className="icon-btn" title="Close" aria-label="Close" onClick={close}>
@@ -55,13 +66,24 @@ export default function AuditLogModal() {
           </button>
         </div>
         <div className="toolsmodal__body">
-          <div className="toolsmodal__meta">
-            Every tool the agent ran, newest first. Approved/denied mark mutations you gated; auto are read-only tools.
-          </div>
+          {confirming && (
+            <div className="audit__confirm">
+              <p>Clear all saved Agent actions on this computer for this account? This includes older entries and other folders.</p>
+              <div className="modal__actions">
+                <button className="btn" onClick={() => setConfirming(false)}>Cancel</button>
+                <button className="btn btn--danger" disabled={loading || streaming} onClick={() => {
+                  setConfirming(false);
+                  void clear();
+                }}>Clear all actions</button>
+              </div>
+            </div>
+          )}
           {loading ? (
-            <div className="dbq__empty">Loading…</div>
+            <div className="audit__empty" role="status">Loading…</div>
+          ) : error ? (
+            <p role="alert">{error}</p>
           ) : entries.length === 0 ? (
-            <div className="dbq__empty">No agent actions recorded yet.</div>
+            <div className="audit__empty" role="status">No agent actions recorded yet.</div>
           ) : (
             <table className="toolsmodal__table audit__table">
               <thead>
@@ -76,16 +98,18 @@ export default function AuditLogModal() {
               <tbody>
                 {entries.map((e, i) => (
                   <tr key={i}>
-                    <td className="audit__time">{fmtTime(e.time)}</td>
+                    <td className="audit__time"><AuditTime value={e.time} /></td>
                     <td className="audit__tool">{e.tool}</td>
                     <td className="audit__summary" title={e.summary}>
-                      {e.summary}
+                      <AuditTarget summary={e.summary} />
                     </td>
                     <td>
                       <span className={decisionClass(e.decision)}>{e.decision}</span>
                     </td>
-                    <td className={e.status === "error" ? "audit__err" : ""} title={e.detail}>
-                      {e.status === "ok" ? <Check size={13} /> : e.status}
+                    <td className={e.status.startsWith("error") ? "audit__err" : ""} title={e.detail}>
+                      {e.status === "ok" ? (
+                        <span className="audit__result"><Check size={13} aria-hidden /> OK</span>
+                      ) : e.status.replaceAll("_", " ")}
                     </td>
                   </tr>
                 ))}
@@ -93,6 +117,10 @@ export default function AuditLogModal() {
             </table>
           )}
         </div>
+        <p className="audit__foot">
+          Latest 500 actions across all workspaces. Folder IDs identify workspaces without storing their full paths.
+          Automatic reads run without a separate approval.
+        </p>
       </div>
     </div>
   );

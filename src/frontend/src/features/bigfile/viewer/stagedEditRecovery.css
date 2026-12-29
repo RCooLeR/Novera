@@ -1,0 +1,2 @@
+.modal.staged-recovery { width: 660px; max-height: 90vh; overflow: auto; }
+.staged-recovery textarea { resize: vertical; }

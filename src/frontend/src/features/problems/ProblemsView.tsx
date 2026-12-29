@@ -1,6 +1,7 @@
 import { useEffect } from "react";
-import { AlertTriangle, CircleAlert, Info, Loader2, RefreshCw } from "lucide-react";
+import { AlertTriangle, CircleAlert, Info, RefreshCw, Square } from "lucide-react";
 import { useStore } from "../../state/store";
+import "./problems.css";
 
 function icon(severity: string) {
   if (severity === "error") return <CircleAlert size={14} color="var(--red)" />;
@@ -11,28 +12,40 @@ function icon(severity: string) {
 export default function ProblemsView() {
   const diagnostics = useStore((s) => s.diagnostics);
   const loading = useStore((s) => s.loadingDiagnostics);
+  const diagnosticsError = useStore((s) => s.diagnosticsError);
+  const canScan = useStore((s) => s.isOpen && !s.workspaceTransitioning);
+  const cancelDiagnostics = useStore((s) => s.cancelDiagnostics);
   const runDiagnostics = useStore((s) => s.runDiagnostics);
   const openFileAt = useStore((s) => s.openFileAt);
 
   useEffect(() => {
-    if (!diagnostics) void runDiagnostics();
-  }, [diagnostics, runDiagnostics]);
+    if (canScan && !diagnostics && !diagnosticsError && !loading) void runDiagnostics();
+  }, [canScan, diagnostics, diagnosticsError, loading, runDiagnostics]);
 
   const items = diagnostics?.items ?? [];
+  const files = diagnostics?.fileCount ?? 0;
+  const summary = items.length === 0
+    ? "No problems detected in scanned files"
+    : `${items.length} item${items.length === 1 ? "" : "s"} in ${files} file${files === 1 ? "" : "s"}`;
 
   return (
     <div className="problems">
       <div className="problems__bar">
         <span className="problems__summary" role="status" aria-live="polite">
-          {loading
-            ? "Scanning…"
-            : items.length === 0
-              ? "No problems detected"
-              : `${items.length} item${items.length === 1 ? "" : "s"} in ${diagnostics?.fileCount} file${diagnostics?.fileCount === 1 ? "" : "s"}${diagnostics?.truncated ? " (truncated)" : ""}`}
+          {loading ? "Scanning…" : diagnosticsError || (diagnostics ? summary : "Scan workspace for problems")}
+          {!loading && diagnostics?.truncated && " (truncated)"}
+          {!loading && !!diagnostics?.skipped && <span> · Skipped {diagnostics.skipped} {diagnostics.skipped === 1 ? "item" : "items"}</span>}
         </span>
-        <button className="icon-btn" title="Rescan" onClick={() => void runDiagnostics()}>
-          {loading ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
-        </button>
+        {loading ? (
+          <button type="button" className="icon-btn" title="Stop scan" aria-label="Stop scan" onClick={cancelDiagnostics}>
+            <Square size={14} />
+          </button>
+        ) : (
+          <button type="button" className="icon-btn" title="Rescan" aria-label="Rescan workspace for problems"
+            disabled={!canScan} onClick={() => void runDiagnostics()}>
+            <RefreshCw size={14} />
+          </button>
+        )}
       </div>
       <div className="problems__list">
         {items.map((d, i) => (
