@@ -33,6 +33,36 @@ func TestPrimaryWindowPreservesLongLineAndExactHit(t *testing.T) {
 	}
 }
 
+func TestJumpOnLongLineLFCanPageBackward(t *testing.T) {
+	raw := strings.Repeat("a", 5000) + "\r\n" + strings.Repeat("b", 255) + "match"
+	service, meta, _ := openPrimaryWindowFixture(t, []byte(raw))
+	page, err := service.GetWindow(meta.FileID, 5001, 1024)
+	if err != nil || page.StartByte != 5000 {
+		t.Fatalf("jump start %d, err %v", page.StartByte, err)
+	}
+	prev, err := service.GetPrevWindow(meta.FileID, page.StartByte, 1024)
+	if err != nil || prev.NextByte != page.StartByte {
+		t.Fatalf("previous page ends at %d: %v", prev.NextByte, err)
+	}
+	hit, err := service.GetMatchWindow(meta.FileID, 5257, 5, 1024)
+	if err != nil || !hit.Found || hit.Window.StartByte != 5000 {
+		t.Fatalf("match window starts at %d, found %t: %v", hit.Window.StartByte, hit.Found, err)
+	}
+}
+
+func TestHexPagesAdvanceToNextRow(t *testing.T) {
+	service, meta, _ := openPrimaryWindowFixture(t, bytes.Repeat([]byte("x"), 65))
+	for _, budget := range []int{1, 10, 16, 17, 31} {
+		for start := int64(0); start < 65; {
+			page, err := service.GetHexWindow(meta.FileID, start, budget)
+			if err != nil || page.StartByte != start || page.NextByte <= start || !page.AtEof && page.NextByte%16 != 0 {
+				t.Fatalf("budget %d, offset %d: %+v, err %v", budget, start, page, err)
+			}
+			start = page.NextByte
+		}
+	}
+}
+
 func TestPrimaryWindowKeepsCRLFTogether(t *testing.T) {
 	for _, enc := range []string{"UTF-8", "UTF-16LE", "UTF-16BE"} {
 		data, err := encodingx.EncodeString(enc, "first\r\nsecond\r\n")
@@ -297,6 +327,54 @@ func TestTailWindowAcceptsBlankLinesAndBOMOnlySources(t *testing.T) {
 				t.Fatalf("tail window = %+v, want bounded progress through %d bytes", window, len(test.raw))
 			}
 		})
+	}
+}
+
+func TestGrowingViewerUsesOriginalExtentAndStrictMatches(t *testing.T) {
+	const original = "one\ntwo\n"
+	service, meta, path := openPrimaryWindowFixture(t, []byte(original))
+	if _, err := service.GetWindow(meta.FileID, 0, 64); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.WriteString("three\n")
+	if err := errors.Join(err, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	tail, err := service.GetTailWindow(meta.FileID, 64)
+	if err != nil || tail.NextByte != meta.Size || !strings.Contains(tail.Text, "two") || strings.Contains(tail.Text, "three") {
+		t.Fatalf("tail %+v, %v", tail, err)
+	}
+	if next, err := service.GetNextWindow(meta.FileID, 4, 64); err != nil || next.NextByte != meta.Size {
+		t.Fatalf("next %+v, %v", next, err)
+	}
+	if prev, err := service.GetPrevWindow(meta.FileID, 4, 64); err != nil || prev.NextByte != 4 {
+		t.Fatalf("previous %+v, %v", prev, err)
+	}
+	if _, err := service.GetMatchWindow(meta.FileID, 0, 3, 64); !errors.Is(err, document.ErrSourceChanged) {
+		t.Fatalf("match on stale generation: %v", err)
+	}
+}
+
+func TestTailWindowIncludesOddUTF16Byte(t *testing.T) {
+	for _, name := range []string{"UTF-16LE", "UTF-16BE"} {
+		text, err := encodingx.EncodeString(name, "one\ntwo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := append(append(encodingx.BOMBytes(name), text...), 0x61)
+		service, meta, _ := openPrimaryWindowFixture(t, raw)
+		tail, err := service.GetTailWindow(meta.FileID, 64)
+		if err != nil || !tail.AtEOF || tail.NextByte != meta.Size || !strings.Contains(tail.Text, "two\uFFFD") {
+			t.Fatalf("%s tail %+v, %v", name, tail, err)
+		}
+		next, err := service.GetNextWindow(meta.FileID, meta.Size-1, 1)
+		if err != nil || !next.AtEOF || !strings.Contains(next.Text, "\uFFFD") {
+			t.Fatalf("%s dangling byte %+v, %v", name, next, err)
+		}
 	}
 }
 

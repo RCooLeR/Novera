@@ -43,7 +43,7 @@ func TestReadRangeNeverReturnsStaleCachedBytesAfterDetectedSourceChange(t *testi
 	}
 }
 
-func TestDeferredIndexCacheHydrationKeepsPointerStable(t *testing.T) {
+func TestLargeIndexRebuildKeepsPointerStable(t *testing.T) {
 	path, size, _, _ := prepareDeferredIndexCache(t)
 
 	doc, err := OpenFile(path)
@@ -57,14 +57,14 @@ func TestDeferredIndexCacheHydrationKeepsPointerStable(t *testing.T) {
 		t.Fatal(err)
 	}
 	if doc.idx != stable {
-		t.Fatal("deferred hydration replaced the stable Index pointer")
+		t.Fatal("large index rebuild replaced the stable Index pointer")
 	}
 	if progress := doc.IndexProgress(); !progress.Done || progress.Lines != 2 || progress.Bytes != size {
-		t.Fatalf("progress = %#v, want hydrated cached snapshot", progress)
+		t.Fatalf("progress = %#v, want scanned snapshot", progress)
 	}
 }
 
-func TestDeferredIndexCacheHydrationRejectsChangedSourceAfterFingerprint(t *testing.T) {
+func TestLargeIndexRebuildRejectsChangedSourceAfterFingerprint(t *testing.T) {
 	path, _, info, hash := prepareDeferredIndexCache(t)
 
 	doc, err := OpenFile(path)
@@ -93,11 +93,11 @@ func TestDeferredIndexCacheHydrationRejectsChangedSourceAfterFingerprint(t *test
 		t.Fatal(err)
 	}
 
-	if doc.hydrateIndexCache(context.Background()) {
-		t.Fatal("cache hydration accepted a source changed after its cached fingerprint")
+	if err := doc.StartIndexing(context.Background()); err == nil {
+		t.Fatal("large index rebuild accepted a source changed after its cached fingerprint")
 	}
 	if doc.idx != stable {
-		t.Fatal("rejected hydration replaced the stable Index pointer")
+		t.Fatal("rejected rebuild replaced the stable Index pointer")
 	}
 	if progress := doc.IndexProgress(); progress.Done {
 		t.Fatalf("rejected cache marked the index complete: %#v", progress)

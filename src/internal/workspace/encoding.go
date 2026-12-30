@@ -137,7 +137,7 @@ func decodeTextPage(data []byte, enc string, absoluteOffset int64) (string, erro
 	case encUTF16LE, encUTF16BE:
 		text, ok := decodeUTF16(data, enc == encUTF16BE)
 		if !ok {
-			return "", fmt.Errorf("selected %s page ends on a partial code unit", enc)
+			return "", fmt.Errorf("selected %s page contains invalid UTF-16: partial code unit, unpaired surrogate or NUL", enc)
 		}
 		return text, nil
 	case encLatin1:
@@ -200,7 +200,39 @@ func decodeUTF16(b []byte, bigEndian bool) (string, bool) {
 			u[i] = uint16(b[2*i+1])<<8 | uint16(b[2*i])
 		}
 	}
+	for i := 0; i < len(u); i++ {
+		switch {
+		case u[i] == 0:
+			return "", false
+		case u[i] >= 0xD800 && u[i] <= 0xDBFF:
+			if i+1 >= len(u) || u[i+1] < 0xDC00 || u[i+1] > 0xDFFF {
+				return "", false
+			}
+			i++
+		case u[i] >= 0xDC00 && u[i] <= 0xDFFF:
+			return "", false
+		}
+	}
 	return string(utf16.Decode(u)), true
+}
+
+// UTF-16 labels intentionally remain unchanged on the wire. When an existing
+// file keeps its encoding, preserve whether it had a BOM using the same bytes
+// whose revision the caller verified. New files and explicit conversions keep
+// encodeText's BOM default.
+func encodeTextPreserving(content, enc string, original []byte) ([]byte, error) {
+	data, err := encodeText(content, enc)
+	if err != nil || (enc != encUTF16LE && enc != encUTF16BE) || original == nil {
+		return data, err
+	}
+	_, originalEncoding, ok := decodeText(original)
+	if !ok {
+		return nil, fmt.Errorf("cannot preserve encoding of binary or invalid original text")
+	}
+	if originalEncoding == enc && !bytes.HasPrefix(original, bomUTF16LE) && !bytes.HasPrefix(original, bomUTF16BE) {
+		return data[2:], nil
+	}
+	return data, nil
 }
 
 // encodeText converts UTF-8 editor content into the on-disk bytes for enc,
@@ -208,6 +240,9 @@ func decodeUTF16(b []byte, bigEndian bool) (string, bool) {
 // UTF-8. latin-1 fails loudly if the content gained a character it cannot
 // represent, rather than silently corrupting it.
 func encodeText(content, enc string) ([]byte, error) {
+	if !utf8.ValidString(content) {
+		return nil, fmt.Errorf("editor content is not valid UTF-8")
+	}
 	switch enc {
 	case "", encUTF8:
 		return []byte(content), nil

@@ -20,6 +20,7 @@ import (
 
 const (
 	statusTimeout    = 5 * time.Second
+	snapshotTimeout  = 30 * time.Second
 	diffTimeout      = 8 * time.Second
 	mutationTimeout  = 5 * time.Minute
 	gitWaitDelay     = 2 * time.Second
@@ -173,7 +174,7 @@ func (s *Service) statusAt(root gitWorkspace) (Status, error) {
 }
 
 func (s *Service) readRepositorySnapshot(root gitWorkspace) (repositorySnapshot, error) {
-	raw, err := s.gitAt(root, statusTimeout, "status", "--porcelain=v2", "-z", "--branch")
+	raw, err := s.gitAt(root, snapshotTimeout, "status", "--porcelain=v2", "-z", "--branch")
 	if err != nil {
 		return repositorySnapshot{}, fmt.Errorf("read git status: %w", err)
 	}

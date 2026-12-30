@@ -9,12 +9,13 @@ import (
 )
 
 func TestAnalyzeMaskedRunsKeepStatementOffsetsAcrossWindows(t *testing.T) {
+	const banner = "-- MySQL dump 10.13\n"
 	const first = "INSERT INTO logs VALUES ('"
 	const next = "RePlAcE INTO logs VALUES (2);"
 	quoted := strings.Repeat("a", 64*1024-len(first)-1) + "\\';\r\n''  INSERT INTO hidden VALUES (1);"
 	stmt := first + quoted + "');"
 	gap := "\n/*" + strings.Repeat("masked ; ", 2000) + "*/   \n"
-	input := stmt + gap + next
+	input := banner + stmt + gap + next
 	for _, size := range []int{1023, analyzerCarrySize + 7, 64 * 1024, len(input)} {
 		summary, err := Analyze(t.Context(), memReader{data: []byte(input)}, Options{ChunkSize: size})
 		if err != nil {
@@ -24,8 +25,8 @@ func TestAnalyzeMaskedRunsKeepStatementOffsetsAcrossWindows(t *testing.T) {
 			t.Fatalf("chunk %d: unexpected tables %+v", size, summary.Tables)
 		}
 		regions := summary.Tables[0].Regions
-		if regions[0].StartOffset != 0 || regions[0].EndOffset != int64(len(stmt)) ||
-			regions[1].StartOffset != int64(len(stmt)+len(gap)) || regions[1].EndOffset != int64(len(input)) {
+		if regions[0].StartOffset != int64(len(banner)) || regions[0].EndOffset != int64(len(banner)+len(stmt)) ||
+			regions[1].StartOffset != int64(len(banner)+len(stmt)+len(gap)) || regions[1].EndOffset != int64(len(input)) {
 			t.Fatalf("chunk %d: unexpected regions %+v", size, regions)
 		}
 	}
@@ -63,7 +64,7 @@ func TestAnalyzePayloadStopsAtHazards(t *testing.T) {
 }
 
 func TestAnalyzeDefaultWindowMatchesExplicitLargeRead(t *testing.T) {
-	const head = "INSERT INTO logs VALUES ('"
+	const head = "-- MySQL dump 10.13\nINSERT INTO logs VALUES ('"
 	// Split an escape at the lexer snapshot, with a false statement inside the string.
 	input := head + strings.Repeat("x", DefaultChunkBytes-analyzerCarrySize-len(head)-1) +
 		"\\';\r\nINSERT INTO hidden VALUES (1);');\n" + strings.Repeat(" ", analyzerCarrySize) +

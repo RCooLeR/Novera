@@ -33,6 +33,8 @@ type stagedServiceOutput struct {
 	file        *os.File
 	written     int64
 	published   bool
+	destination *outputDestination
+	publish     func(string, string, bool) error
 }
 
 // writeSafeOutput runs producer against an exclusive same-directory temporary
@@ -77,7 +79,11 @@ func writeSafeOutputValidatedContext(ctx context.Context, doc *document.FileDocu
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	out, err := newStagedServiceOutput(doc, sourcePath, destination)
+	expected, err := destinationFromContext(ctx, destination)
+	if err != nil {
+		return 0, err
+	}
+	out, err := newStagedServiceOutput(doc, sourcePath, destination, expected)
 	if err != nil {
 		return 0, err
 	}
@@ -91,7 +97,7 @@ func writeSafeOutputValidatedContext(ctx context.Context, doc *document.FileDocu
 	return out.written, nil
 }
 
-func newStagedServiceOutput(doc *document.FileDocument, sourcePath, destination string) (*stagedServiceOutput, error) {
+func newStagedServiceOutput(doc *document.FileDocument, sourcePath, destination string, reviewed ...*outputDestination) (*stagedServiceOutput, error) {
 	if strings.TrimSpace(destination) == "" {
 		return nil, errors.New("output path is required")
 	}
@@ -104,13 +110,18 @@ func newStagedServiceOutput(doc *document.FileDocument, sourcePath, destination 
 	}
 
 	mode := fs.FileMode(0o600)
-	if info, statErr := os.Stat(destination); statErr == nil {
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("output is not a regular file: %s", destination)
-		}
-		mode = info.Mode().Perm()
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return nil, fmt.Errorf("inspect output: %w", statErr)
+	expected, err := captureOutputDestination(destination)
+	if err != nil {
+		return nil, err
+	}
+	if len(reviewed) > 0 {
+		expected = reviewed[0]
+	}
+	if err := expected.validate(); err != nil {
+		return nil, err
+	}
+	if expected.info != nil {
+		mode = expected.info.Mode().Perm()
 	}
 
 	tmp, err := persistfile.CreateStage(filepath.Dir(destination), ".novera-bigfile-*.tmp")
@@ -137,6 +148,8 @@ func newStagedServiceOutput(doc *document.FileDocument, sourcePath, destination 
 		tempPath:    tempPath,
 		tempInfo:    tempInfo,
 		file:        tmp,
+		destination: expected,
+		publish:     publishServiceOutput,
 	}, nil
 }
 
@@ -176,10 +189,24 @@ func (o *stagedServiceOutput) commit(ctx context.Context, validate func(context.
 		if err != nil {
 			return false, fmt.Errorf("close staged output: %w", err)
 		}
-		if info, err := os.Lstat(o.tempPath); err != nil || !os.SameFile(o.tempInfo, info) {
-			return false, errors.New("staged output was replaced before publication")
-		}
-		if err := replaceServiceOutput(o.tempPath, o.finalPath); err != nil {
+		if err := persistfile.RetryFileOperation(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if info, err := os.Lstat(o.tempPath); err != nil || !os.SameFile(o.tempInfo, info) {
+				return errors.New("staged output was replaced before publication")
+			}
+			if err := o.validateSource(); err != nil {
+				return err
+			}
+			if err := rejectServiceOutputAlias(o.sourcePath, o.sourceInfo, o.finalPath); err != nil {
+				return err
+			}
+			if err := o.destination.validate(); err != nil {
+				return err
+			}
+			return o.publish(o.tempPath, o.finalPath, o.destination.info != nil)
+		}); err != nil {
 			return false, fmt.Errorf("publish staged output: %w", err)
 		}
 		o.published = true

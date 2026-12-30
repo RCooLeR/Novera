@@ -76,7 +76,7 @@ func (s *Service) registerInspectTools(m map[string]tool) {
 		description: "List the immediate (non-recursive) entries of one directory, including generated files that list_files hides. Use \"\" or \".\" for the workspace root (path is optional).",
 		parameters:  strSchema(map[string]any{"path": prop("Workspace-relative directory path, empty for root")}),
 		run: func(args map[string]any) (string, error) {
-			rel := getStr(args, "path")
+			rel := directoryArgument(getStr(args, "path"))
 			if rel != "" && rel != "." {
 				if err := s.checkAgentPath(rel); err != nil {
 					return "", err

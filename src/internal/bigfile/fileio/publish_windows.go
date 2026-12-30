@@ -25,10 +25,12 @@ func (o *AtomicOutput) publishExclusive() error {
 	if err != nil {
 		return err
 	}
-	if err := o.verifyOwnedTemp(); err != nil {
-		return err
-	}
-	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH); err != nil {
+	if err := persistfile.RetryFileOperation(func() error {
+		if err := o.verifyOwnedTemp(); err != nil {
+			return err
+		}
+		return windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH)
+	}); err != nil {
 		return err
 	}
 	o.tempPath = ""

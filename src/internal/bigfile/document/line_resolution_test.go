@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"novera/internal/bigfile/lineindex"
 )
 
 func TestLookupLineStartPreservesOffsetZeroAndPendingIndex(t *testing.T) {
@@ -50,6 +52,8 @@ func TestLookupLineStartHardCapReturnsHonestHugeLineFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer doc.Close()
+	// A restored stride-only index still needs bounded fallback scans.
+	doc.idx = lineindex.New(doc.idx.EveryLines)
 	if err := doc.StartIndexing(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -73,6 +77,10 @@ func TestLookupLineStartHardCapReturnsHonestHugeLineFallback(t *testing.T) {
 	if readCalls != 2 {
 		t.Fatalf("read calls = %d, want one full chunk plus one capped remainder", readCalls)
 	}
+	resumed, err := doc.LookupLineStart(t.Context(), 2, budget)
+	if err != nil || resumed.Status != LineStartLookupExact || resumed.Offset != budget+2 {
+		t.Fatalf("second bounded request = %+v, %v, want exact line 2", resumed, err)
+	}
 }
 
 func TestLookupLineStartCancellationReturnsFallbackWithoutAnotherRead(t *testing.T) {
@@ -87,6 +95,7 @@ func TestLookupLineStartCancellationReturnsFallbackWithoutAnotherRead(t *testing
 		t.Fatal(err)
 	}
 	defer doc.Close()
+	doc.idx = lineindex.New(doc.idx.EveryLines)
 	if err := doc.StartIndexing(context.Background()); err != nil {
 		t.Fatal(err)
 	}

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Download, Scissors, X } from "lucide-react";
+import { Scissors, X } from "lucide-react";
 import { Workspace, errMessage } from "../../api/services";
 import { dataToolSource, dataToolSourceProblem } from "../../state/slices/toolsSlice";
 import { useStore } from "../../state/store";
@@ -22,16 +22,14 @@ export default function ToolsModal() {
   });
   const busy = useStore((s) => s.toolBusy);
   const close = useStore((s) => s.closeToolResult);
-  const saveCsvToSql = useStore((s) => s.saveCsvToSql);
+  const writeCsvOutput = useStore((s) => s.writeCsvOutput);
   const writeDumpOutput = useStore((s) => s.writeDumpOutput);
-  const exportCsvColumns = useStore((s) => s.exportCsvColumns);
-  const addCsvColumn = useStore((s) => s.addCsvColumn);
 
   // Editable inputs for the CSV→SQL flow + selected columns for schema export.
   const [table, setTable] = useState("");
   const [sample, setSample] = useState<{ table: string; sql: string } | null>(null);
   const [previewError, setPreviewError] = useState("");
-  const [out, setOut] = useState("");
+  const [csvOutput, setCsvOutput] = useState<"add" | "columns" | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [newCol, setNewCol] = useState("");
   const [newVal, setNewVal] = useState("");
@@ -40,13 +38,13 @@ export default function ToolsModal() {
   const dialogRef = useDialogFocus(!!result, close, closeRef);
   useEffect(() => {
     setDumpSelection(null);
+    setCsvOutput(null);
     setSample(null);
     setPreviewError("");
     setNewCol("");
     setNewVal("");
     if (result?.kind === "sql") {
       setTable(result.table);
-      setOut(result.out);
     } else if (result?.kind === "schema") {
       setSelected(result.schema.columns.map((c) => c.name));
     }
@@ -104,14 +102,9 @@ export default function ToolsModal() {
                   className="btn toolsmodal__splitbtn"
                   disabled={busy || Boolean(sourceIssue) || selected.length === 0}
                   title="Write a new CSV keeping only the checked columns"
-                  onClick={() =>
-                    void exportCsvColumns(
-                      result.rel,
-                      result.schema.columns.map((c) => c.name).filter((n) => selected.includes(n)),
-                    )
-                  }
+                  onClick={() => setCsvOutput("columns")}
                 >
-                  Export {selected.length} columns →
+                  Export {selected.length} {selected.length === 1 ? "column" : "columns"} →
                 </button>
               </div>
               <p className="toolsmodal__meta">The first row supplies column names. Exports keep the source delimiter and formulas. Output is UTF-8 with LF line endings.</p>
@@ -157,11 +150,26 @@ export default function ToolsModal() {
                   className="btn"
                   disabled={busy || Boolean(sourceIssue) || !newCol.trim()}
                   title="Write a new CSV with this constant column appended"
-                  onClick={() => void addCsvColumn(result.rel, newCol, newVal)}
+                  onClick={() => setCsvOutput("add")}
                 >
                   Add column →
                 </button>
               </div>
+              {csvOutput && (
+                <DumpOutputForm
+                  key={csvOutput}
+                  rel={result.rel}
+                  initialOutput={result.rel.replace(/\.(csv|tsv)$/i, csvOutput === "add" ? "-plus.$1" : "-cols.$1")}
+                  outputLabel="Output file"
+                  submitLabel={csvOutput === "add" ? "Save with added column" : "Save selected columns"}
+                  focusPath
+                  disabled={Boolean(sourceIssue) || (csvOutput === "add" ? !newCol.trim() : !selected.length)}
+                  write={(outRel) => csvOutput === "add"
+                    ? writeCsvOutput({ kind: "add", rel: result.rel, outRel, name: newCol, value: newVal })
+                    : writeCsvOutput({ kind: "columns", rel: result.rel, outRel,
+                        columns: result.schema.columns.map((c) => c.name).filter((name) => selected.includes(name)) })}
+                />
+              )}
             </>
           )}
 
@@ -239,19 +247,17 @@ export default function ToolsModal() {
                   Table
                   <input value={table} spellCheck={false} onChange={(e) => { setTable(e.target.value); setPreviewError(""); }} />
                 </label>
-                <label>
-                  Output file
-                  <input value={out} spellCheck={false} onChange={(e) => setOut(e.target.value)} />
-                </label>
                 {!current && <button className="btn" disabled={busy || Boolean(sourceIssue) || !table.trim()} onClick={() => void preview()}>Update preview</button>}
-                <button
-                  className="btn btn--primary"
-                  disabled={busy || Boolean(sourceIssue) || !current || !out.trim()}
-                  onClick={() => void saveCsvToSql(result.rel, out, table.trim())}
-                >
-                  <Download size={13} /> Save .sql
-                </button>
               </div>
+              <DumpOutputForm
+                key={result.rel}
+                rel={result.rel}
+                initialOutput={result.out}
+                outputLabel="Output file"
+                submitLabel="Save .sql"
+                disabled={Boolean(sourceIssue) || !current}
+                write={(outRel) => writeCsvOutput({ kind: "sql", rel: result.rel, outRel, table: table.trim() })}
+              />
               <p className="toolsmodal__meta">MySQL preview · up to 50 rows. Row 1 supplies column names. New columns use LONGTEXT. Use an empty table with MySQL backslash escapes enabled.</p>
               {previewError && <div role="alert" className="dbq__error">{previewError}</div>}
               {current && <pre className="toolsmodal__sql">{current}</pre>}

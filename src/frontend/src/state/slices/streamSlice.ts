@@ -91,6 +91,7 @@ export const createStreamSlice: StateCreator<State, [], [], StreamSlice> = (set,
       set({ streamReqId: reqId });
       get().flushStreamEvents(reqId);
     } catch (e) {
+      void get().checkSettingsError();
       if (get().streamAttempt !== attempt) return;
       const msg = errMessage(e);
       streamEventQueues.clear();

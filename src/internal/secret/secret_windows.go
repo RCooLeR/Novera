@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"syscall"
 
 	"github.com/billgraziano/dpapi"
 	"golang.org/x/sys/windows"
@@ -49,12 +50,25 @@ func newCiphertextDecryptor(bool) (ciphertextDecryptor, error) {
 		if err == nil {
 			return plaintext, nil
 		}
-		// ERROR_INVALID_DATA is DPAPI's definitive response for a ciphertext
-		// that cannot authenticate under this user/entropy. Other OS failures
-		// are returned as retryable backend errors and are not lifetime-latched.
-		if errors.Is(err, windows.ERROR_INVALID_DATA) {
-			return "", fmt.Errorf("%w: DPAPI rejected the ciphertext", ErrCiphertextAuthentication)
-		}
-		return "", fmt.Errorf("DPAPI decrypt backend failed: %w", err)
+		return "", classifyDPAPIDecryptError(err)
 	}, nil
+}
+
+// Only definitive ciphertext/key failures permit the explicit backed-up reset.
+// Keep access, service and other backend failures retryable. HRESULT_FROM_WIN32
+// may wrap ERROR_INVALID_DATA; the NTE codes are already HRESULT values.
+func classifyDPAPIDecryptError(err error) error {
+	if err == nil {
+		return nil
+	}
+	for _, code := range []syscall.Errno{
+		windows.ERROR_INVALID_DATA,
+		0x8007000d, // HRESULT_FROM_WIN32(ERROR_INVALID_DATA)
+		0x8009000b, // NTE_BAD_KEY_STATE
+	} {
+		if errors.Is(err, code) {
+			return fmt.Errorf("%w: DPAPI cannot open the ciphertext with the current user key: %w", ErrCiphertextAuthentication, err)
+		}
+	}
+	return fmt.Errorf("DPAPI decrypt backend failed: %w", err)
 }

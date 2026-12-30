@@ -42,7 +42,8 @@ func assertNoBigFileOutput(t *testing.T, outputPath string) {
 }
 
 func TestSQLReplaceReceiptDescribesSkippedRegions(t *testing.T) {
-	const input = "-- 'old'\nSELECT 'old',\"old\",ARRAY['old'],_binary 'old', X'6f6c64', 'a:1:{s:3:\"old\";s:3:\"old\";}';"
+	const prefix = "/*!50001 VIEW v AS SELECT 'old' */;\nSELECT 0x0102, 0b110;\n"
+	const input = prefix + "-- 'old'\nSELECT 'old',\"old\",ARRAY['old'],_binary 'old', X'6f6c64', 'a:1:{s:3:\"old\";s:3:\"old\";}';"
 	s := NewFileService()
 	t.Cleanup(func() { _ = s.ServiceShutdown() })
 	meta, err := s.OpenFile(writeTempFile(t, "scope.sql", []byte(input)))
@@ -55,12 +56,32 @@ func TestSQLReplaceReceiptDescribesSkippedRegions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, part := range []string{"Replacements 2", "Single-quoted values checked 2", "quoted or bracketed regions 2", "Binary literals skipped 2", "Comments skipped 1"} {
+	for _, part := range []string{"Replacements 2", "Single-quoted values checked 2", "quoted or bracketed regions 2", "Binary literals skipped 4", "Comments skipped 1", "Executable SQL comments left unchanged 1", "Containing search text 1"} {
 		if !strings.Contains(result.Note, part) {
 			t.Errorf("missing %q in %q", part, result.Note)
 		}
 	}
-	assertBigFileBytes(t, path, []byte("-- 'old'\nSELECT 'new',\"old\",ARRAY['old'],_binary 'old', X'6f6c64', 'a:1:{s:3:\"old\";s:3:\"new\";}';"))
+	assertBigFileBytes(t, path, []byte(prefix+"-- 'old'\nSELECT 'new',\"old\",ARRAY['old'],_binary 'old', X'6f6c64', 'a:1:{s:3:\"old\";s:3:\"new\";}';"))
+}
+
+func TestSQLReplaceAmbiguousModesDoNotPublish(t *testing.T) {
+	for _, src := range []string{
+		"-- MySQL dump 10.13\nSET SQL_MODE=\"NO_BACKSLASH_ESCAPES\";\nINSERT INTO t VALUES ('new-site');",
+		"INSERT INTO t VALUES ('new-site'),('D:\\new-site\\image.png');",
+	} {
+		s := NewFileService()
+		t.Cleanup(func() { _ = s.ServiceShutdown() })
+		meta, err := s.OpenFile(writeTempFile(t, "ambiguous.sql", []byte(src)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "out.sql")
+		installSQLSaveDialog(t, func(string, string) (string, error) { return path, nil })
+		if _, err := s.SqlReplaceViaDialog(meta.FileID, "new-site", "shop", false, false, false); err == nil {
+			t.Fatal("expected ambiguous escape mode refusal")
+		}
+		assertNoBigFileOutput(t, path)
+	}
 }
 
 func TestSqlReplaceViaDialogRecountsWordPressSerializedStringLengths(t *testing.T) {

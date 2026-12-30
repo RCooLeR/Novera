@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -95,6 +96,9 @@ func (s *Service) writeReviewedText(approved approvalIntentState, tool, path, co
 	if fc.Binary || fc.TooLarge {
 		return RollbackEntry{}, errors.New("cannot write a binary or oversized file")
 	}
+	if strings.Contains(fc.Content, "\n") {
+		content = matchLineEndings(fc.Content, content)
+	}
 	if tool == "append_file" {
 		content = fc.Content + content
 	}
@@ -105,11 +109,11 @@ func (s *Service) commitText(approved approvalIntentState, tool, path, content s
 	if err := checkRevision(approved.resources, path, fc.Revision); err != nil {
 		return RollbackEntry{}, err
 	}
-	data, err := workspace.EncodeFileText(content, fc.Encoding)
+	e, err := s.rollback.snapshot(s.ws, tool, tool+" "+path, path)
 	if err != nil {
 		return RollbackEntry{}, err
 	}
-	e, err := s.rollback.snapshot(s.ws, tool, tool+" "+path, path)
+	data, err := workspace.EncodeFileTextPreserving(content, fc.Encoding, e.snaps[0].data)
 	if err != nil {
 		return RollbackEntry{}, err
 	}

@@ -18,6 +18,14 @@ bounded rotation with a documented total byte ceiling and retention period.
 Failure to write diagnostics must not overwrite an existing settings, secret,
 artifact, recovery, or user-data file.
 
+## Private action history
+
+The [Agent action audit](agent-runtime.md) is separate from support
+diagnostics. Its local `agent-audit.jsonl` records a short workspace
+fingerprint and can include file and directory names from tool targets.
+Never attach it to an issue or include it in a diagnostics bundle. Use
+**Agent audit log → Clear history** to remove the retained entries.
+
 ## Prohibited default fields
 
 Never log secrets or credential references, authorization headers, cookies,
@@ -35,15 +43,16 @@ This file contains a timestamp and a fixed error category. It omits panic
 text, stack traces, document paths and provider payloads. A forced process
 termination may leave no record.
 
-The production application should provide a top-level renderer error boundary,
-global error/rejected-promise capture, and a startup failure surface that can
-show a sanitized error code and the diagnostic location. Event-schema rejection
-must be visible and bounded. Cleanup errors should retain operation/build state
-without including the data being cleaned up.
+The renderer installs global error and unhandled promise rejection handlers
+before loading the workbench. A startup message remains visible if the entry
+cannot load. The window retains at most 32 records in memory. Each has a
+timestamp, a fixed error code and a fixed operation name. The renderer
+omits error text, stacks and event payloads. Dismissing the error notice
+clears the records. Reloading or closing the window also clears them.
 
-This policy does not claim those runtime facilities are all implemented yet;
-their absence remains a release blocker rather than permission to collect raw
-logs.
+For a report, record the displayed code and the build identity from About.
+Event-schema rejection must be visible and bounded. Cleanup errors should
+retain operation and build state without including the data being cleaned up.
 
 ## Opt-in support bundle
 

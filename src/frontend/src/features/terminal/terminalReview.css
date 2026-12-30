@@ -1,0 +1,3 @@
+.terminal-view__review { flex-direction: column; align-items: stretch; }
+.terminal-view__review > div { display: flex; gap: 8px; }
+.terminal-view__reviewtext { max-height: 240px; overflow: auto; margin: 0; padding: 8px; background: var(--bg-input); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }

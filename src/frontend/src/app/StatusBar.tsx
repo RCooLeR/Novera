@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, CircleAlert, X } from "lucide-react";
 import { Breadcrumb } from "../features/editor";
 import { nextLinearIndex, type LinearNavigationKey } from "../lib/ui/keyboardNavigation";
-import { lineEnding } from "../lib/workspace/lineEndings";
+import { bufferLineEnding } from "../features/editor/bufferLineEnding";
 import { encodingChoices, encodingLabel, unknownEncoding } from "../lib/workspace/encodingChoices";
 import { useStore } from "../state/store";
 
@@ -52,8 +52,7 @@ export function WorkspaceFooter({ visible }: { visible: boolean }) {
   const encItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const editable = !!tab && tab.kind === "file" && !tab.recovery && !tab.binary && !tab.tooLarge;
-  const text = editable ? tab.content : undefined;
-  const eol = useMemo(() => text === undefined ? null : lineEnding(text), [text]);
+  const eol = editable ? bufferLineEnding(tab) : null;
   const enc = tab?.encoding || "utf-8";
   const choices = useMemo(() => encodingChoices(enc), [enc]);
   const nonUtf8 = enc !== "utf-8";

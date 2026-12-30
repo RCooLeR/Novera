@@ -154,6 +154,19 @@ func TestApproxOffsetToLine(t *testing.T) {
 	}
 }
 
+func TestEstimateStaysBetweenSparseAnchorsAndWithinTotal(t *testing.T) {
+	idx := New(2)
+	long := strings.Repeat("x", 4000)
+	if err := idx.Build(context.Background(), strings.NewReader(long+"\nb\nc\nd\n"+long)); err != nil {
+		t.Fatal(err)
+	}
+	for offset, limit := range map[int64]int64{3900: 2, 4004: 4, 7999: 5} {
+		if est, ok := idx.ApproxOffsetToLine(offset); !ok || est.Line < 1 || est.Line > limit {
+			t.Fatalf("at byte %d got %+v, want a line through %d", offset, est, limit)
+		}
+	}
+}
+
 func TestApproxUsesPriorityEntries(t *testing.T) {
 	idx := New(4)
 	idx.AddPriorityEntry(Entry{Line: 1, Offset: 0})

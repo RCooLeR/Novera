@@ -16,7 +16,7 @@ func TestStagedEditRecoveryAfterExternalChange(t *testing.T) {
 	}
 	id := meta.FileID
 	prepareEditSessionForTest(t, s, id)
-	if _, err := s.StageEdit(id, 4, 3, "d🙂f"); err != nil {
+	if _, err := s.StageEdit(id, 4, 3, "d🙂f", editRevisionForTest(s, id)); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte("different bytes\n"), 0o600); err != nil {
@@ -48,21 +48,21 @@ func TestStagedEditRecoveryRejectsReusedRevision(t *testing.T) {
 	}
 	id := meta.FileID
 	prepareEditSessionForTest(t, s, id)
-	if _, err := s.StageEdit(id, 0, 1, "X"); err != nil {
+	if _, err := s.StageEdit(id, 0, 1, "X", editRevisionForTest(s, id)); err != nil {
 		t.Fatal(err)
 	}
 	page, err := s.GetStagedEditRecovery(id, "", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.DiscardEdits(id); err != nil {
+	if _, err := s.DiscardEdits(id, editRevisionForTest(s, id)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.GetStagedEditRecovery(id, page.Revision, 0, 0); err == nil {
 		t.Fatal("accepted a discarded session")
 	}
 	prepareEditSessionForTest(t, s, id)
-	if _, err := s.StageEdit(id, 0, 1, "Y"); err != nil {
+	if _, err := s.StageEdit(id, 0, 1, "Y", editRevisionForTest(s, id)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.GetStagedEditRecovery(id, page.Revision, 0, 0); err == nil {

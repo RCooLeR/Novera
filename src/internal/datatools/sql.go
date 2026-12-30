@@ -28,40 +28,6 @@ type SQLConvertSummary struct {
 
 func sqlIdent(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
 
-// sqlStr emits a MySQL-compatible string literal. Escaping backslashes before
-// quotes is essential: under MySQL's default SQL mode, an input backslash can
-// otherwise consume the first quote of a doubled-quote escape and let the
-// remainder of an untrusted CSV value escape the literal.
-func sqlStr(s string) string {
-	var b strings.Builder
-	b.Grow(len(s) + 2)
-	b.WriteByte('\'')
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case 0:
-			b.WriteString(`\0`)
-		case '\b':
-			b.WriteString(`\b`)
-		case '\t':
-			b.WriteString(`\t`)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case 0x1a:
-			b.WriteString(`\Z`)
-		case '\\':
-			b.WriteString(`\\`)
-		case '\'':
-			b.WriteString("''")
-		default:
-			b.WriteByte(s[i])
-		}
-	}
-	b.WriteByte('\'')
-	return b.String()
-}
-
 type countWriter struct {
 	w io.Writer
 	n int64
@@ -210,7 +176,11 @@ func writeCSVAsSQL(r io.Reader, w io.Writer, opts SQLConvertOptions, maxRows int
 						return SQLConvertSummary{}, fmt.Errorf("record %d column %d is not boolean", rows+1, i+1)
 					}
 				} else {
-					bw.WriteString(sqlStr(v))
+					literal, err := csv.MySQLTextLiteral(v)
+					if err != nil {
+						return SQLConvertSummary{}, fmt.Errorf("record %d column %d: %w", rows+1, i+1, err)
+					}
+					bw.WriteString(literal)
 				}
 			}
 			if i < len(cols)-1 {

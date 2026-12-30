@@ -85,6 +85,7 @@ type regionBoundaryState struct {
 	compound           compoundPrefixDetector
 	seenDatabase       bool
 	externalDDL        bool
+	changes            DataChanges
 	dollar             dollarQuoteDetector
 	target             targetPrefixDetector
 }
@@ -115,6 +116,10 @@ func (s *regionBoundaryState) appendRegion(table *Table, kind RegionKind, offset
 	*count++
 	return regionRef{table: table, index: index}, nil
 }
+
+// MaxMergedInsertBytes also bounds the fixture sampler's multi-statement
+// input. A larger region must contain exactly one statement.
+const MaxMergedInsertBytes = 1 << 20
 
 // A dense run of small INSERTs can otherwise exhaust the region budget.
 // Check the raw gap, since a comment in the masked stream looks like spaces.
@@ -314,7 +319,7 @@ func resolveRegionBoundaries(scan, raw []byte, windowStart int64, candidates can
 				if state.mergePrevious {
 					table := state.ref.table
 					previous := &table.Regions[state.ref.index-1]
-					if region.EndOffset-previous.StartOffset <= 1<<20 {
+					if region.EndOffset-previous.StartOffset <= MaxMergedInsertBytes {
 						previous.EndOffset = region.EndOffset
 						table.Regions = table.Regions[:state.ref.index]
 						*count--
@@ -325,6 +330,7 @@ func resolveRegionBoundaries(scan, raw []byte, windowStart int64, candidates can
 			}
 			state.hasContent = false
 			state.externalDDL = state.externalDDL || state.compound.externalDDL
+			state.changes |= state.compound.changes
 			state.compound.Reset()
 			state.dollar.Reset()
 			state.target.Reset()

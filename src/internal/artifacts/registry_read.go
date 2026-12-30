@@ -133,7 +133,7 @@ func readRegistryFile(path string) ([]byte, error) {
 	} else if linked {
 		return nil, fmt.Errorf("%w: registry file %q resolves to %q", ErrRegistryUnsafePath, path, resolved)
 	}
-	if !info.Mode().IsRegular() {
+	if !registryRegularMode(info.Mode()) {
 		return nil, fmt.Errorf("%w: registry file %q is not a regular file", ErrRegistryUnsafePath, path)
 	}
 	f, err := os.Open(path)
@@ -145,7 +145,7 @@ func readRegistryFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !openedInfo.Mode().IsRegular() {
+	if !registryOpenedRegular(f, openedInfo) {
 		return nil, fmt.Errorf("%w: opened registry file %q is not regular", ErrRegistryUnsafePath, path)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxRegistryBytes+1))
@@ -235,6 +235,14 @@ func parseRegistry(data []byte) ([]Artifact, error) {
 }
 
 func validateArtifactStrings(a Artifact) error {
+	if err := validateArtifactPath(a.Path); err != nil {
+		return fmt.Errorf("artifact path: %w", err)
+	}
+	for i, source := range a.Sources {
+		if err := validateArtifactPath(source); err != nil {
+			return fmt.Errorf("source %d: %w", i, err)
+		}
+	}
 	values := []struct {
 		label string
 		value string
@@ -269,6 +277,17 @@ func validateArtifactStrings(a Artifact) error {
 		if total > maxArtifactTextBytes {
 			return fmt.Errorf("artifact text exceeds the aggregate %d-byte safety limit", maxArtifactTextBytes)
 		}
+	}
+	return nil
+}
+
+func validateArtifactPath(path string) error {
+	if len(path) > maxArtifactPathBytes {
+		return fmt.Errorf("path exceeds the %d-byte safety limit", maxArtifactPathBytes)
+	}
+	// Count before cleaning: even redundant components cost SecureJoin work.
+	if strings.Count(strings.ReplaceAll(path, "\\", "/"), "/")+1 > maxArtifactPathComponents {
+		return fmt.Errorf("path exceeds the %d-component safety limit", maxArtifactPathComponents)
 	}
 	return nil
 }

@@ -132,6 +132,23 @@ func (s *FileService) GetMatchWindow(fileID string, hitOffset int64, hitLength i
 	return MatchWindow{Window: rendered.window}, nil
 }
 
+// A growth retry is display-only. Match windows always use the exact source.
+func displayWindow(f *session.File, render func(*session.File) (Window, error)) (Window, error) {
+	window, err := render(f)
+	if !errors.Is(err, document.ErrSourceChanged) || f.HasStagedEdits() {
+		return window, err
+	}
+	err = f.Doc.WithGrowingView(func(view *document.FileDocument) error {
+		var renderErr error
+		window, renderErr = render(&session.File{ID: f.ID, Doc: view})
+		return renderErr
+	})
+	if err != nil {
+		return Window{}, err
+	}
+	return window, nil
+}
+
 // GetTailWindow returns the final non-empty bounded window ending at the
 // retained generation's EOF. An empty source honestly returns an empty
 // BOF/EOF window.
@@ -144,6 +161,12 @@ func (s *FileService) GetTailWindow(fileID string, maxBytes int) (Window, error)
 		return Window{}, fmt.Errorf("unknown file id %q", fileID)
 	}
 	defer f.Release()
+	return displayWindow(f, func(view *session.File) (Window, error) {
+		return tailWindowForFile(view, maxBytes)
+	})
+}
+
+func tailWindowForFile(f *session.File, maxBytes int) (Window, error) {
 	budget, err := validateStrictWindowBudget(maxBytes)
 	if err != nil {
 		return Window{}, err

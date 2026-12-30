@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -40,10 +41,14 @@ func BenchmarkSparseLogSearch(b *testing.B) {
 		copy(body[i-4:], marker)
 	}
 	reader := bytes.NewReader(body)
-	for _, name := range []string{"FoldedPlain", "Regex", "FoldedRegex"} {
+	for _, name := range []string{"FoldedPlain", "Regex", "FoldedRegex", "WideRegex", "FoldedWideRegex"} {
 		b.Run(name, func(b *testing.B) {
 			pattern := "ALERT-[0-9]{6}"
-			if name == "FoldedRegex" {
+			if strings.Contains(name, "Wide") {
+				// Force the cancellable reader path with a large maximum width.
+				pattern += "(?:Z.{0,200})?"
+			}
+			if strings.HasPrefix(name, "Folded") {
 				pattern = "(?i)" + pattern
 			}
 			re := regexp.MustCompile(pattern)

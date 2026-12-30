@@ -13,9 +13,14 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"novera/internal/winprocess"
 )
 
 func newShellCommand(root, command string) (*exec.Cmd, error) {
+	if err := checkCommandDirectory(root); err != nil {
+		return nil, err
+	}
 	system, err := windows.GetSystemDirectory()
 	if err != nil {
 		return nil, err
@@ -23,6 +28,9 @@ func newShellCommand(root, command string) (*exec.Cmd, error) {
 	// Avoid PATH lookup and os/exec's argv quoting, which cmd.exe does not parse.
 	cmd := exec.Command(filepath.Join(system, "cmd.exe"))
 	cmd.Dir = root
+	// A bare tool name should use PATH. Running a workspace script requires
+	// an explicit path in the reviewed command.
+	cmd.Env = append(cmd.Environ(), "NoDefaultCurrentDirectoryInExePath=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: windows.CREATE_SUSPENDED,
@@ -65,58 +73,11 @@ func ownCommandTree(cmd *exec.Cmd) (*commandTree, error) {
 		windows.CloseHandle(job)
 		return nil, err
 	}
-	if err := resumeOwnedShell(uint32(cmd.Process.Pid)); err != nil {
+	if err := winprocess.ResumePrimaryThread(uint32(cmd.Process.Pid)); err != nil {
 		windows.CloseHandle(job)
 		return nil, err
 	}
 	return &commandTree{job: job}, nil
-}
-
-// os/exec releases the primary thread handle immediately. A newly created
-// suspended shell must have exactly one thread. Keep it suspended until its
-// descendants will inherit our job, or fail closed and let the caller reap it.
-func resumeOwnedShell(pid uint32) error {
-	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
-	if err != nil {
-		return err
-	}
-	defer windows.CloseHandle(snapshot)
-	var entry windows.ThreadEntry32
-	entry.Size = uint32(unsafe.Sizeof(entry))
-	var id uint32
-	for err = windows.Thread32First(snapshot, &entry); err == nil; err = windows.Thread32Next(snapshot, &entry) {
-		if entry.OwnerProcessID != pid {
-			continue
-		}
-		if id != 0 {
-			return errors.New("expected a single suspended shell thread")
-		}
-		id = entry.ThreadID
-	}
-	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
-		return err
-	}
-	if id == 0 {
-		return errors.New("suspended shell thread not found")
-	}
-	thread, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME|windows.THREAD_QUERY_LIMITED_INFORMATION, false, id)
-	if err != nil {
-		return err
-	}
-	defer windows.CloseHandle(thread)
-	// A thread ID may be recycled between the snapshot and OpenThread.
-	owner, _, _ := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetProcessIdOfThread").Call(uintptr(thread))
-	if uint32(owner) != pid {
-		return errors.New("shell thread ownership changed")
-	}
-	count, err := windows.ResumeThread(thread)
-	if err != nil {
-		return err
-	}
-	if count != 1 {
-		return errors.New("unexpected shell suspend count")
-	}
-	return nil
 }
 
 func (tree *commandTree) kill() error {

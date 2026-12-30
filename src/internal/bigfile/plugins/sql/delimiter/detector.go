@@ -35,9 +35,11 @@ const (
 // lexer considers "normal" could therefore miss the directive that makes all
 // subsequently derived statement boundaries unsafe.
 type Detector struct {
-	lineState lineState
-	keywordAt uint8
-	bomState  uint8 // 0: undecided; 1: EF; 2: EF BB; 3: resolved
+	lineState    lineState
+	keywordAt    uint8
+	bomState     uint8 // 0: undecided; 1: EF; 2: EF BB; 3: resolved
+	position     int64
+	keywordStart int64
 }
 
 // Scan consumes contiguous input, skipping the remainder of lines already
@@ -47,6 +49,7 @@ func (d *Detector) Scan(data []byte) bool {
 	cr := bytes.IndexByte(data, '\r')
 	for i := 0; i < len(data); i++ {
 		if d.lineState == lineIgnored {
+			start := i
 			end := len(data)
 			if cr >= 0 {
 				end = cr
@@ -56,8 +59,10 @@ func (d *Detector) Scan(data []byte) bool {
 			} else if cr >= 0 {
 				i = cr
 			} else {
+				d.position += int64(len(data) - i)
 				break
 			}
+			d.position += int64(i - start)
 		}
 		if d.Step(data[i]) {
 			return true
@@ -75,6 +80,7 @@ func (d *Detector) Scan(data []byte) bool {
 // Step consumes one source byte and reports whether a directive has been
 // recognized. Callers may stop immediately after it returns true.
 func (d *Detector) Step(c byte) bool {
+	d.position++
 	if d.bomState != 3 {
 		switch d.bomState {
 		case 0:
@@ -116,6 +122,7 @@ func (d *Detector) stepLine(c byte) bool {
 			return false
 		}
 		if lower(c) == keyword[0] {
+			d.keywordStart = d.position - 1
 			d.lineState = lineKeyword
 			d.keywordAt = 1
 			return false
@@ -138,6 +145,9 @@ func (d *Detector) stepLine(c byte) bool {
 	}
 	return false
 }
+
+// Offset reports the DELIMITER keyword's absolute byte offset after a match.
+func (d *Detector) Offset() int64 { return d.keywordStart }
 
 // Finish reports a directive whose keyword ends exactly at EOF.
 func (d *Detector) Finish() bool {

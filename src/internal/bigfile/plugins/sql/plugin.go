@@ -167,7 +167,10 @@ func Plugin() plugins.Descriptor {
 				ID: "fixture-sample", Capability: plugins.CapabilityExtract,
 				Processing: plugins.ProcessingStreaming, Memory: plugins.MemorySampleProportional,
 				MaxUnitBytes: fixtureSampleLimit, Cancellable: true, AtomicOutput: true,
-				Notes: []string{"Fixture generation streams table ranges and materializes at most 8 MiB of INSERT input per table, returns at most 10,000 rows per table, and refuses when a complete requested table sample cannot be proven inside that per-table cap."},
+				Notes: []string{
+					"Fixtures include up to 10,000 INSERT or REPLACE rows per table.",
+					"The requested prefix of each sampled statement must fit in 8 MiB. The remaining input is streamed to validate the full statement.",
+				},
 			},
 			{
 				ID: "schema-diff", Capability: plugins.CapabilityAnalyze,

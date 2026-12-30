@@ -5,10 +5,21 @@ export function settleAgentPlan(plan: PlanStep[]): PlanStep[] {
   return plan.map((step) => (step.status === "in_progress" ? { ...step, status: "todo" } : step));
 }
 
-export function settlePendingAgentCards(chat: ChatMsg[], runId: string): ChatMsg[] {
+// Keep visible explanations and audit warnings after backend transcript
+// rollback. Their run identity keeps them out of ordinary Ask history.
+export function retainAgentRunHistory(chat: ChatMsg[], runId: string, context: NonNullable<ChatMsg["agentHistoryContext"]>): ChatMsg[] {
+  return chat.map((message) => message.runId === runId && message.role === "assistant"
+    ? { ...message, streaming: false, agentHistoryContext: context } : message);
+}
+
+export function settlePendingAgentCards(chat: ChatMsg[], runId: string, stopped = false, receipt?: ChatMsg["stoppedReceipt"]): ChatMsg[] {
   return chat.map((message) =>
     message.runId === runId && message.role === "tool" && message.result === undefined && !message.continuePrompt
-      ? { ...message, approval: message.approval === "pending" ? "denied" : message.approval, outcome: "canceled" }
+      ? {
+          ...message, approval: message.approval === "pending" ? "denied" : message.approval, outcome: "canceled",
+          stoppedMayHaveCompleted: stopped && message.approval !== "pending" && message.approval !== "denied",
+          stoppedReceipt: message.approval === "approved" ? receipt : undefined,
+        }
       : message.runId === runId && message.approval === "pending" ? { ...message, approval: "denied" } : message,
   );
 }

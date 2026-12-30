@@ -52,6 +52,7 @@ interface ViewerToolbarProps {
   size: number;
   mode: Mode;
   approx: boolean;
+  byteOffsets: boolean;
   navigation: ReturnType<typeof useViewerNavigation>;
   follow: boolean;
   setFollow: Dispatch<SetStateAction<boolean>>;
@@ -66,7 +67,7 @@ interface ViewerToolbarProps {
 }
 
 export default function ViewerToolbar({
-  name, metadata, binaryHint, size, mode, approx, navigation, follow, setFollow, editMode,
+  name, metadata, binaryHint, size, mode, approx, byteOffsets, navigation, follow, setFollow, editMode,
   hasStagedEdits, saving, changingEncoding, changeEncoding, switchMode, enterEdit, exitEdit,
 }: ViewerToolbarProps) {
   const { query, setQuery, regex, setRegex, caseSensitive, setCaseSensitive, clearFindContext, runFind,
@@ -81,8 +82,8 @@ export default function ViewerToolbar({
         onChange={changeEncoding} />
       <span className="bfv__size">{fmtBytes(size)}</span>
       {approx && mode === "text" && (
-        <span className="bfv__approx" title="Line numbers are estimates when the nearest exact position is outside the scan budget">
-          ≈ lines
+        <span className="bfv__approx" title="An @ marks a byte offset. Approximate line numbers use the nearest available index entries.">
+          {byteOffsets ? "Byte offsets" : "≈ lines"}
         </span>
       )}
       <span className="bfv__spacer" />
@@ -152,7 +153,7 @@ export default function ViewerToolbar({
         />
       )}
 
-      {!editMode && !binaryHint && !ambiguous && (
+      {!editMode && !binary && !ambiguous && (
         <button
           type="button"
           className={`bfv__toggle${mode === "hex" ? " on" : ""}`}

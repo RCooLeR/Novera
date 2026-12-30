@@ -82,18 +82,15 @@ func ReleaseWatches(s *Service, abs string) func() {
 		return func() {}
 	}
 	s.lifecycleMu.Lock()
-	s.mu.Lock()
 	dropped := false
-	for dir := range s.dirs {
+	for dir := range s.watchedDirs() {
 		if _, err := paths.Rel(fsKey(abs), fsKey(dir)); err != nil || s.w == nil {
 			continue
 		}
-		if err := s.w.Remove(dir); err == nil || errors.Is(err, fsnotify.ErrNonExistentWatch) {
-			delete(s.dirs, dir)
+		if err := s.removeDirectory(dir); err == nil {
 			dropped = true
 		}
 	}
-	s.mu.Unlock()
 	return func() {
 		s.lifecycleMu.Unlock()
 		if dropped {

@@ -114,6 +114,16 @@ describe("TableView query ownership", () => {
     expect(query.mock.calls[2][1].offset).toBe(0);
   });
 
+  it("reports apostrophes added to spreadsheet exports", async () => {
+    query.mockResolvedValueOnce(page("@handle"));
+    save.mockResolvedValueOnce("export.csv");
+    await render();
+    const button = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Export window")!;
+    await act(async () => button.click());
+    expect(save).toHaveBeenCalledWith("data-rows-1-1.csv", "value\n'@handle");
+    expect(setStatus).toHaveBeenCalledWith(expect.stringContaining("apostrophe to 1 cell "), "success");
+  });
+
   it("keeps filter and delimiter controls usable on failure", async () => {
     query.mockRejectedValueOnce(new Error("Row too large")).mockResolvedValueOnce(page("recovered"));
     await render();
@@ -130,7 +140,7 @@ describe("TableView query ownership", () => {
     query.mockResolvedValue(page("new"));
     await render(1);
     await act(async () => { await vi.advanceTimersByTimeAsync(100); });
-    expect(query.mock.calls.map(([, options]) => options.offset)).toEqual([0, 0]);
+    expect(query.mock.calls.map(([, options]) => options.offset)).toEqual([0, 4000]);
     expect(host.querySelector(".dbq__results")!.textContent).toBe("new");
   });
 
@@ -145,4 +155,29 @@ describe("TableView query ownership", () => {
     expect(host.querySelector(".dbq__results")!.textContent).toBe("new");
     expect(setStatus).not.toHaveBeenCalled();
   });
+});
+
+it("keeps the same-query window and mounted grid across a source refresh", async () => {
+  const window = { ...page("rows"), rows: Array.from({ length: 800 }, () => ["rows"]) };
+  query.mockResolvedValue(window);
+  await render();
+  await requestDistantWindow();
+  await act(async () => { await vi.advanceTimersByTimeAsync(90); });
+  expect(query.mock.lastCall?.[1].offset).toBe(3800);
+  const grid = host.querySelector(".dbq__results button");
+  await render(1);
+  expect(query.mock.lastCall?.[1].offset).toBe(3800);
+  expect(host.querySelector(".dbq__results button")).toBe(grid);
+});
+
+it("clamps the renewed window when the source shrinks below the previous offset", async () => {
+  const window = { ...page("rows"), rows: Array.from({ length: 800 }, () => ["rows"]) };
+  query.mockResolvedValue(window);
+  await render(); await requestDistantWindow();
+  await act(async () => { await vi.advanceTimersByTimeAsync(90); });
+  query.mockResolvedValueOnce({ ...page(""), rows: [], totalRows: 100, hasMore: false })
+    .mockResolvedValueOnce({ ...page("remaining"), totalRows: 100, hasMore: false });
+  await render(1);
+  expect(query.mock.lastCall?.[1].offset).toBe(0);
+  expect(host.textContent).toContain("remaining");
 });

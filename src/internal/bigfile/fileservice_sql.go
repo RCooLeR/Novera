@@ -210,6 +210,18 @@ func (s *FileService) SqlLint(fileID string) (SqlLintResult, error) {
 	}
 	defer f.Release()
 	var out []SqlLintFinding
+	if pair := summary.CaseVariants; pair[0] != "" {
+		out = append(out, SqlLintFinding{Severity: "warn", Title: "Table names differ only by case", Detail: fmt.Sprintf("%q and %q are exported separately. Check your server's case rules before importing.", pair[0], pair[1])})
+	}
+	if pair := summary.QualifierVariants; pair[0] != "" {
+		out = append(out, SqlLintFinding{Severity: "warn", Title: "Qualified and unqualified table names overlap", Detail: fmt.Sprintf("%q and %q are exported separately. Check the default schema before importing.", pair[0], pair[1])})
+	}
+	if summary.ExternalDDL {
+		out = append(out, SqlLintFinding{Severity: "warn", Title: "Separate schema changes omitted", Detail: "The dump contains ALTER or CREATE INDEX statements. Check keys, indexes, constraints and AUTO_INCREMENT settings in the source."})
+	}
+	if changes := summary.OtherDML.String(); changes != "" {
+		out = append(out, SqlLintFinding{Severity: "warn", Title: "Data changes omitted", Detail: "Exports skip standalone " + changes + " statements. Exported rows may differ from the final database."})
+	}
 
 	empty := make([]string, 0)
 	for _, t := range summary.Tables {

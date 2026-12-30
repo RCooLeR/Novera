@@ -95,6 +95,9 @@ func (f *File) Release() {
 			f.entry.editMu.Unlock()
 		}
 		f.entry.mu.Lock()
+		if f.editLocked {
+			f.entry.editLeases--
+		}
 		f.entry.leases--
 		if f.entry.leases < 0 {
 			panic("session: negative lease count")
@@ -156,6 +159,8 @@ type entry struct {
 	generation uint64
 	owners     int // successful opens, protected by Registry.mu
 	leases     int // short-lived operations on this generation
+	editLeases int
+	releasing  bool
 	transition bool
 	closing    bool
 
@@ -178,6 +183,7 @@ type Registry struct {
 	mu          sync.Mutex
 	files       map[string]*entry
 	seq         int64
+	renderer    uint64
 	maxOpen     int
 	maxOpening  int
 	openCount   int
@@ -223,10 +229,26 @@ func NewWithLimit(maxOpen int) *Registry {
 // Each successful Open needs both Release for this lease and a matching
 // Close when its owner is done, even if another owner has the same ID.
 func (r *Registry) Open(path string) (*File, error) {
+	return r.OpenForRenderer(path, r.RendererEpoch())
+}
+
+// RendererEpoch is captured before workspace resolution or native dialogs,
+// either of which can outlive the renderer that requested the open.
+func (r *Registry) RendererEpoch() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.renderer
+}
+
+func (r *Registry) OpenForRenderer(path string, renderer uint64) (*File, error) {
 	r.mu.Lock()
 	if r.stopping {
 		r.mu.Unlock()
 		return nil, ErrRegistryStopped
+	}
+	if renderer != r.renderer {
+		r.mu.Unlock()
+		return nil, errRendererChanged
 	}
 	if r.opening >= r.maxOpening {
 		limit := r.maxOpening
@@ -253,6 +275,10 @@ func (r *Registry) Open(path string) (*File, error) {
 			r.mu.Unlock()
 			return nil, errors.Join(ErrRegistryStopped, doc.Close())
 		}
+		if renderer != r.renderer {
+			r.mu.Unlock()
+			return nil, errors.Join(errRendererChanged, doc.Close())
+		}
 
 		var transitioning *entry
 		for _, e := range r.files {
@@ -262,7 +288,7 @@ func (r *Registry) Open(path string) (*File, error) {
 				// An unavailable drive must not stall or reject unrelated opens.
 				// The retained descriptor's identity changes only on Reopen.
 				if os.SameFile(e.identity, candidateInfo) && doc.CanShareIdentity(e.doc) {
-					if e.transition {
+					if e.transition || e.releasing {
 						if r.candidateTransitionHook != nil {
 							r.candidateTransitionHook()
 						}
@@ -300,7 +326,7 @@ func (r *Registry) Open(path string) (*File, error) {
 			// with the newly retained descriptors. The path may now name a
 			// different file, so returning Get(entry.id) here would be unsafe.
 			transitioning.mu.Lock()
-			for transitioning.transition && !transitioning.closing {
+			for (transitioning.transition || transitioning.releasing) && !transitioning.closing {
 				transitioning.cond.Wait()
 			}
 			transitioning.mu.Unlock()
@@ -344,13 +370,17 @@ func (r *Registry) finishOpening() {
 
 // Get acquires a read-only operation lease for id.
 func (r *Registry) Get(id string) (*File, bool) {
+	return r.get(id, false, false)
+}
+
+func (r *Registry) get(id string, edit, recovery bool) (*File, bool) {
 	r.mu.Lock()
 	if r.stopping {
 		r.mu.Unlock()
 		return nil, false
 	}
 	e, ok := r.files[id]
-	if !ok {
+	if !ok || e.owners == 0 && !recovery {
 		r.mu.Unlock()
 		return nil, false
 	}
@@ -359,13 +389,21 @@ func (r *Registry) Get(id string) (*File, bool) {
 	for e.transition && !e.closing {
 		e.cond.Wait()
 	}
-	if e.closing || e.doc == nil {
+	if e.closing || e.releasing || e.id != id || e.doc == nil {
 		e.mu.Unlock()
 		return nil, false
 	}
 	e.leases++
+	if edit {
+		e.editLeases++
+	}
 	f := e.snapshotLocked(false)
 	e.mu.Unlock()
+	if edit {
+		f.entry.editMu.Lock()
+		f.editLocked = true
+		f.Edit = f.entry.edit
+	}
 	return f, true
 }
 
@@ -385,13 +423,13 @@ func (r *Registry) IsCurrentGeneration(id string, generation uint64) bool {
 		return false
 	}
 	e, ok := r.files[id]
-	if !ok {
+	if !ok || e.owners == 0 {
 		r.mu.Unlock()
 		return false
 	}
 	e.mu.Lock()
 	r.mu.Unlock()
-	current := !e.transition && !e.closing && e.doc != nil && e.generation == generation
+	current := !e.transition && !e.closing && !e.releasing && e.doc != nil && e.generation == generation
 	e.mu.Unlock()
 	return current
 }
@@ -413,14 +451,13 @@ func (r *Registry) UnsavedEditPaths() []string {
 
 // GetEdit acquires an operation lease and the file's staging lock.
 func (r *Registry) GetEdit(id string) (*File, bool) {
-	f, ok := r.Get(id)
-	if !ok {
-		return nil, false
-	}
-	f.entry.editMu.Lock()
-	f.editLocked = true
-	f.Edit = f.entry.edit
-	return f, true
+	return r.get(id, true, false)
+}
+
+// GetRecovery is for inspecting or discarding staged memory only. It does
+// not imply authority to read the retained document.
+func (r *Registry) GetRecovery(id string) (*File, bool) {
+	return r.get(id, true, true)
 }
 
 // Paths returns stable path spellings for the currently registered sessions.

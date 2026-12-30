@@ -6,6 +6,7 @@ export interface EditorModelEntry {
   model: editor.ITextModel;
   viewState: editor.ICodeEditorViewState | null;
   content: string;
+  sourceVersion?: number;
   ending: ReturnType<typeof lineEnding>;
 }
 

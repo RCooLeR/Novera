@@ -35,6 +35,7 @@ func (s *Service) TestProfile(ctx context.Context, id string) (TestResult, error
 		return TestResult{OK: false, Message: cleanDBErr(err).Error()}, nil
 	}
 	defer conn.Close()
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
 	defer cancel()
 	if p.Kind == "sqlite" {
@@ -47,13 +48,36 @@ func (s *Service) TestProfile(ctx context.Context, id string) (TestResult, error
 		err = conn.PingContext(ctx)
 	}
 	if err != nil {
-		if ctx.Err() != nil {
-			return TestResult{}, ctx.Err()
+		if parent.Err() != nil {
+			return TestResult{}, parent.Err()
+		}
+		if timeoutErr := databaseOperationTimeout(parent, ctx, "Database connection", connectTimeout); timeoutErr != nil {
+			return TestResult{OK: false, Message: timeoutErr.Error()}, nil
 		}
 		return TestResult{OK: false, Message: cleanDBErr(err).Error()}, nil
 	}
 	return TestResult{OK: true, Message: "Connection OK"}, nil
 }
+
+func databaseOperationTimeout(parent, operation context.Context, label string, limit time.Duration) error {
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	if errors.Is(operation.Err(), context.DeadlineExceeded) {
+		return &databaseTimeoutError{label: label, limit: limit}
+	}
+	return nil
+}
+
+type databaseTimeoutError struct {
+	label string
+	limit time.Duration
+}
+
+func (e *databaseTimeoutError) Error() string {
+	return fmt.Sprintf("%s timed out after %s", e.label, e.limit)
+}
+func (*databaseTimeoutError) Unwrap() error { return context.DeadlineExceeded }
 
 func (s *Service) profile(id string) (Profile, bool) {
 	s.mu.Lock()

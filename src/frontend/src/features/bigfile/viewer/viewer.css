@@ -17,6 +17,11 @@
   min-width: 0;
 }
 
+/* Keep one scroll extent while the rendered slice changes in WebView2. */
+.bfv__page {
+  box-sizing: border-box;
+}
+
 .bfv .bfv__row {
   min-width: 100%;
   width: max-content;

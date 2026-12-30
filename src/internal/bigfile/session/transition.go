@@ -47,7 +47,7 @@ func (r *Registry) beginTransition(id string, encoding *encodingChange) (*Transi
 		return nil, ErrRegistryStopped
 	}
 	e, ok := r.files[id]
-	if !ok {
+	if !ok || e.owners == 0 {
 		r.mu.Unlock()
 		return nil, fmt.Errorf("%w %q", ErrUnknownFile, id)
 	}

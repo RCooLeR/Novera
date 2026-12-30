@@ -33,3 +33,7 @@ export function encodingChoices(current: string) {
     .map((entry) => ({ ...entry, reopen: false }));
   return [...reopen, ...save];
 }
+
+export function isSourceEncoding(encoding: string | undefined): encoding is string {
+  return sourceEncodings.some((choice) => choice.id === encoding);
+}

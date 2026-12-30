@@ -15,8 +15,7 @@ import (
 const openSampleSize = 1024 * 1024
 
 // A cache hit requires a full-source digest before its sparse anchors can be
-// trusted. Keep that work bounded during OpenFile; larger sources defer both
-// the digest and cache hydration until StartIndexing is requested explicitly.
+// trusted. Larger sources build live anchors during that same sequential pass.
 const synchronousIndexCacheMaxSourceSize = 16 << 20
 
 var errDocumentClosed = errors.New("document is closed")
@@ -48,13 +47,15 @@ type OpenProgress struct {
 
 // FileDocument exposes a huge file through bounded reads.
 type FileDocument struct {
-	path  string
-	file  *os.File
-	size  int64
-	mtime time.Time
-	meta  Metadata
-	idx   *lineindex.Index
-	cache *chunkCache
+	path        string
+	file        *os.File
+	size        int64
+	mtime       time.Time
+	meta        Metadata
+	idx         *lineindex.Index
+	cache       *chunkCache
+	viewPrefix  [32]byte
+	growingView bool
 
 	aliasPath    string
 	hasLinks     bool
@@ -175,7 +176,7 @@ func openFile(ctx context.Context, path string, options OpenOptions, encoding st
 		}
 	}
 	sampleHash := ""
-	idx := lineindex.New(lineindex.EveryLinesForSize(st.Size()))
+	idx := lineindex.NewForSize(st.Size())
 	if !deferIndex && meta.EncodingOverride == "" && shouldLoadIndexCacheSynchronously(st.Size()) {
 		report(OpenProgress{Stage: OpenStageIndexCacheCheck, Size: st.Size(), SampleBytes: len(sample)})
 		if err := ctx.Err(); err != nil {
@@ -216,6 +217,7 @@ func openFile(ctx context.Context, path string, options OpenOptions, encoding st
 	}
 	aliasPath, hasLinks := sourceAlias(f)
 	doc := &FileDocument{
+		viewPrefix:       viewerPrefixHash(sample),
 		aliasPath:        aliasPath,
 		hasLinks:         hasLinks,
 		path:             path,
@@ -240,48 +242,6 @@ func openFile(ctx context.Context, path string, options OpenOptions, encoding st
 
 func shouldLoadIndexCacheSynchronously(sourceSize int64) bool {
 	return sourceSize <= synchronousIndexCacheMaxSourceSize
-}
-
-func (d *FileDocument) hydrateIndexCache(ctx context.Context) bool {
-	if d == nil || d.idx == nil || d.idx.Done() {
-		return false
-	}
-	cached, ok, err := loadIndexCacheSnapshot(d.path, d.size, d.mtime, d.idx.EveryLines, func() (string, error) {
-		digest, err := d.ensureIndexSampleHash(ctx)
-		if err != nil {
-			return "", err
-		}
-		return digest, d.ValidateUnchanged()
-	})
-	if err != nil || !ok {
-		return false
-	}
-	if err := d.ValidateUnchanged(); err != nil {
-		return false
-	}
-	return d.idx.RestoreSnapshotOwned(cached) == nil
-}
-
-func (d *FileDocument) ensureIndexSampleHash(ctx context.Context) (string, error) {
-	if d == nil {
-		return "", errDocumentClosed
-	}
-	d.indexSampleHashMu.Lock()
-	defer d.indexSampleHashMu.Unlock()
-	if d.indexSampleHash != "" {
-		return d.indexSampleHash, nil
-	}
-	f, err := d.openIndexSource(ctx)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	digest, err := computeIndexSourceHashContext(ctx, f, d.size)
-	if err != nil {
-		return "", err
-	}
-	d.indexSampleHash = digest
-	return d.indexSampleHash, nil
 }
 
 // CanShareIdentity supplements os.SameFile with platform-specific checks
@@ -313,9 +273,8 @@ func (d *FileDocument) StartIndexing(ctx context.Context) (err error) {
 	if d.idx.Done() {
 		return nil
 	}
-	if d.meta.EncodingOverride == "" && !shouldLoadIndexCacheSynchronously(d.size) && d.hydrateIndexCache(ctx) {
-		return nil
-	}
+	// Validating a large saved index would read every byte before exposing
+	// progress. Scan once and publish fresh anchors as the bytes arrive.
 	return d.buildIndex(ctx)
 }
 

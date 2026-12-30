@@ -19,7 +19,7 @@ const Row = memo(function Row({ row, hit, continuation, tokenize }: {
       <span className="bfv__gutter" title={`Byte ${row.off.toLocaleString()}`}>
         {invalid && <span className="bfv__warning" title="Replacement character in text. Check the source bytes in hex view.">⚠ </span>}
         {continuation && <span title="Continuation of the previous line">↳ </span>}
-        {row.approximate && "≈"}{row.gutter}
+        {row.gutter ? <>{row.approximate && "≈"}{row.gutter}</> : `@${row.off}`}
       </span>
       <span className="bfv__text">
         {hit && row.matchFrom !== undefined && row.matchTo !== undefined ? (
@@ -39,6 +39,7 @@ const Row = memo(function Row({ row, hit, continuation, tokenize }: {
 interface ViewerRowsProps {
   name: string;
   rows: ViewerRow[];
+  nextByte: number;
   atBof: boolean;
   atEof: boolean;
   highlightOff: number | null;
@@ -50,7 +51,7 @@ interface ViewerRowsProps {
 }
 
 export default function ViewerRows({
-  name, rows, atBof, atEof, highlightOff, scrollRef, tokenize, onScroll, earlier, later,
+  name, rows, nextByte, atBof, atEof, highlightOff, scrollRef, tokenize, onScroll, earlier, later,
 }: ViewerRowsProps) {
   const [viewport, setViewport] = useState({ top: 0, height: 600 });
   const revealed = useRef<ViewerRow | null>(null);
@@ -110,17 +111,17 @@ export default function ViewerRows({
         if (e.deltaY > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight && !atEof) later();
       }}>
       {!atBof && <button type="button" className="bfv__edge" onClick={earlier}>↑ Load earlier rows</button>}
-      <div style={{ height: offset(first) }} />
-      {rows.slice(first, end).map((row, i) => {
-        const index = first + i;
-        const next = rows[index + 1]?.off ?? Infinity;
-        return (
-          <Row key={row.off} row={row} tokenize={tokenize}
-            hit={highlightOff !== null && row.off <= highlightOff && highlightOff < next}
-            continuation={!!row.continuation} />
-        );
-      })}
-      <div style={{ height: offset(rows.length - end) }} />
+      <div className="bfv__page" style={{ height: offset(rows.length), paddingTop: offset(first) }}>
+        {rows.slice(first, end).map((row, i) => {
+          const index = first + i;
+          const next = rows[index + 1]?.off ?? nextByte;
+          return (
+            <Row key={row.off} row={row} tokenize={tokenize}
+              hit={highlightOff !== null && row.off <= highlightOff && highlightOff < next}
+              continuation={!!row.continuation} />
+          );
+        })}
+      </div>
       {!atEof && rows.length > 0 && <button type="button" className="bfv__edge" onClick={later}>↓ Load later rows</button>}
       {atEof && rows.length > 0 && <div className="bfv__edge">End of file</div>}
       {rows.length === 0 && <div className="bfv__edge" role="status">{atEof ? (atBof ? "Empty file" : "End of file") : "Loading…"}</div>}

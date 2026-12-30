@@ -1,2 +1,5 @@
 .modal.staged-recovery { width: 660px; max-height: 90vh; overflow: auto; }
 .staged-recovery textarea { resize: vertical; }
+.retained-edits { flex: none; max-height: 25vh; overflow: auto; background: var(--bg-panel); border-bottom: 1px solid var(--border); }
+.retained-edits__file, .retained-edits[role="alert"] { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 14px; overflow-wrap: anywhere; }
+.retained-edits__file > span:first-child { flex: 1 1 15rem; }

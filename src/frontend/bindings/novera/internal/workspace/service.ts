@@ -236,6 +236,15 @@ export function Rename(fromRel: string, toRel: string): $CancellablePromise<void
 }
 
 /**
+ * Restore also lets the welcome screen cancel a slow network folder lookup.
+ */
+export function Restore(dir: string): $CancellablePromise<$models.Info> {
+    return $Call.ByID(1764352693, dir).then(($result: any) => {
+        return $$createType3($result);
+    });
+}
+
+/**
  * Root returns the current absolute workspace root (empty if none open). It is
  * also shared with sibling services (e.g. git) that operate on the same root.
  */

@@ -168,25 +168,12 @@ func (s *Service) commitPolicy(root gitWorkspace) (string, error) {
 			return "", err
 		}
 	}
-	hooks, err := s.optionalGitConfig(root, "--path", "core.hooksPath")
+	hooked, err := s.hasHooks(root, "pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "reference-transaction", "post-index-change")
 	if err != nil {
-		return "", fmt.Errorf("check Git hook policy: %w", err)
+		return "", err
 	}
-	if hooks == "" {
-		commonDir, err := s.gitAt(root, statusTimeout, "rev-parse", "--path-format=absolute", "--git-common-dir")
-		if err != nil {
-			return "", err
-		}
-		hooks = filepath.Join(strings.TrimSuffix(commonDir, "\n"), "hooks")
-	} else if !filepath.IsAbs(hooks) {
-		hooks = filepath.Join(root.path, hooks)
-	}
-	for _, hook := range []string{"pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "reference-transaction"} {
-		if _, err := os.Stat(filepath.Join(hooks, hook)); err == nil {
-			return "This repository uses Git commit hooks. Commit in Terminal to run them.", nil
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
+	if hooked {
+		return "This repository uses Git commit hooks. Commit in Terminal to run them.", nil
 	}
 	return "", nil
 }

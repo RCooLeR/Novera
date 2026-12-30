@@ -109,6 +109,12 @@ func (s *Service) Diff(rel, oldRel string, staged bool) (DiffContent, error) {
 		out.Message = "Binary file — diff not shown."
 		return out, nil
 	}
+	// The JSON bridge would replace distinct invalid bytes with the same
+	// replacement character and could show changed lines as identical.
+	if !utf8.ValidString(oldText) || !utf8.ValidString(newText) {
+		out.Message = nonUTF8Diff
+		return out, nil
+	}
 	if len(oldText) > maxDiffBytes || len(newText) > maxDiffBytes {
 		return DiffContent{Path: rel, Message: "File too large to diff."}, nil
 	}
@@ -116,6 +122,8 @@ func (s *Service) Diff(rel, oldRel string, staged bool) (DiffContent, error) {
 	out.NewText = newText
 	return out, nil
 }
+
+const nonUTF8Diff = "This diff contains non-UTF-8 text. Review the original bytes in Terminal."
 
 var errUnmergedIndex = errors.New("unmerged Git index")
 
@@ -229,7 +237,9 @@ func (s *Service) unifiedDiff(root gitWorkspace, rel string, singleFile bool) (s
 	if rel != "" {
 		args = append(args, "--", rel)
 	}
-	out, truncated, err := s.gitOutputAt(root, diffTimeout, maxDiffBytes, args...)
+	// Read a few bytes beyond the display cap so an invalid legacy byte at
+	// that boundary cannot be mistaken for a cut UTF-8 sequence and hidden.
+	out, truncated, err := s.gitOutputAt(root, diffTimeout, maxDiffBytes+utf8.UTFMax-1, args...)
 	if err != nil {
 		return "", err
 	}
@@ -239,10 +249,39 @@ func (s *Service) unifiedDiff(root gitWorkspace, rel string, singleFile bool) (s
 			return "", errors.New("Git returned a patch outside the requested file")
 		}
 	}
-	if truncated {
-		out = trimTruncatedUTF8(out) + "\n…(diff truncated)"
+	return boundedUTF8Diff(out, maxDiffBytes, truncated)
+}
+
+func boundedUTF8Diff(value string, limit int, truncated bool) (string, error) {
+	for offset := 0; offset < len(value); {
+		rest := value[offset:]
+		if !utf8.FullRuneInString(rest) {
+			// Only an acquisition cap can split a rune. The lookahead ensures
+			// this uncertain tail is outside every byte we will display.
+			if !truncated || offset < limit {
+				return "", errors.New(nonUTF8Diff)
+			}
+			value = value[:offset]
+			break
+		}
+		r, size := utf8.DecodeRuneInString(rest)
+		if r == utf8.RuneError && size == 1 {
+			return "", errors.New(nonUTF8Diff)
+		}
+		offset += size
 	}
-	return out, nil
+	if len(value) > limit {
+		end := limit
+		for end > 0 && !utf8.RuneStart(value[end]) {
+			end--
+		}
+		value = value[:end]
+		truncated = true
+	}
+	if truncated {
+		value += "\n…(diff truncated)"
+	}
+	return value, nil
 }
 
 func readFileLimited(path string, limit int) ([]byte, bool, error) {

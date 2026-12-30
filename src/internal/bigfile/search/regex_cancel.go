@@ -15,9 +15,22 @@ func regexpMatcher(ctx context.Context, re *regexp.Regexp, width int) func([]byt
 		return re.FindIndex
 	}
 	reader := &regexpReader{ctx: ctx}
+	// FindReaderIndex cannot use the slice matcher's prefix acceleration.
+	// Skip known misses before starting the cancellable rune stream.
+	prefix, _ := re.LiteralPrefix()
+	literal := []byte(prefix)
 	return func(data []byte) []int {
-		reader.data.Reset(data)
-		return re.FindReaderIndex(reader)
+		start := bytes.Index(data, literal)
+		if start < 0 || ctx.Err() != nil {
+			return nil
+		}
+		reader.data.Reset(data[start:])
+		loc := re.FindReaderIndex(reader)
+		if loc != nil {
+			loc[0] += start
+			loc[1] += start
+		}
+		return loc
 	}
 }
 

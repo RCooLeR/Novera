@@ -125,7 +125,7 @@ func writePreview(ctx context.Context, doc document.ReaderAtSize, sourcePath str
 	total := previewTotalBytes(preview)
 	preamble := ""
 	if opts.IncludeWarning {
-		preamble = SliceWarning
+		preamble = preview.warning
 		total += int64(len(preamble)) * int64(len(preview.Tables))
 	}
 	if opts.SeparateStatements {

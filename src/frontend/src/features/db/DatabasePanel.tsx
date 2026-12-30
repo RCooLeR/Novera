@@ -52,6 +52,8 @@ export default function DatabasePanel({ visible }: { visible: boolean }) {
   const [testing, setTesting] = useState<string | null>(null); // connection id being tested
   const [deleting, setDeleting] = useState<string | null>(null); // connection id being deleted
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   const [testResult, setTestResult] = useState<{ id: string; ok: boolean; message: string } | null>(null);
   const [columnErrors, setColumnErrors] = useState<Record<string, string>>({});
@@ -149,6 +151,7 @@ export default function DatabasePanel({ visible }: { visible: boolean }) {
     const attempt = ++saveAttempt.current;
     saveInFlight.current = true;
     setSaving(true);
+    setSaveError("");
     const toSave = draft.kind === "sqlite"
       ? { ...emptyProfile(), id: draft.id, name: draft.name, file: draft.file, removePassword: draft.removePassword }
       : { ...draft, file: "" };
@@ -164,7 +167,9 @@ export default function DatabasePanel({ visible }: { visible: boolean }) {
         setTestResult(null);
         void selectDb(saved.id);
         if (test) void runTest(saved.id);
-      }
+      } else setSaveError(`${useStore.getState().status?.message || "Could not save the connection."}${toSave.password ? " Enter the password again before retrying." : ""}`);
+    } catch (error) {
+      if (attempt === saveAttempt.current) setSaveError(`${errMessage(error)}${toSave.password ? " Enter the password again before retrying." : ""}`);
     } finally {
       if (attempt === saveAttempt.current) {
         saveInFlight.current = false;
@@ -176,6 +181,7 @@ export default function DatabasePanel({ visible }: { visible: boolean }) {
   const replaceDraft = (profile: DbProfile | null) => {
     saveAttempt.current++;
     initialDraft.current = profile;
+    setSaveError("");
     setDraft(profile);
   };
 
@@ -219,6 +225,10 @@ export default function DatabasePanel({ visible }: { visible: boolean }) {
       {loadError && (
         <div className="db__loaderror" role="alert">
           {loadError}
+          <button className="btn" disabled={refreshing || saving} onClick={() => {
+            setRefreshing(true);
+            void loadDbProfiles().finally(() => setRefreshing(false));
+          }}>{refreshing ? "Refreshing…" : "Retry"}</button>
         </div>
       )}
       <div className="db__toolbar">
@@ -229,6 +239,8 @@ export default function DatabasePanel({ visible }: { visible: boolean }) {
 
       {draft && (
         <div className="db__form">
+          {saveError && <p role="alert">{saveError}</p>}
+          {draft.kind === "sqlite" && persistedDraft?.secretRef && !draft.removePassword && <p className="db__warning">SQLite does not use a password. Select “Remove saved password on save” before saving this change.</p>}
           <label>
             Name
             <input value={draft.name} onChange={(e) => patch({ name: e.target.value })} placeholder="My database" disabled={saving} />

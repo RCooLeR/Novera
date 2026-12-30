@@ -94,3 +94,9 @@ func retryRename(rename func() error, wait func(time.Duration)) error {
 		wait((30 * time.Millisecond) << attempt)
 	}
 }
+
+// RetryFileOperation retries only transient Windows sharing/access failures.
+// The operation must recheck every relevant identity before each mutation.
+func RetryFileOperation(operation func() error) error {
+	return retryRename(operation, time.Sleep)
+}

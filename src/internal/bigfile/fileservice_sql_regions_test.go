@@ -132,10 +132,10 @@ func TestSQLServiceSplitUsesExactQualifiedRegions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read split output for %s: %v", identity, err)
 		}
-		if string(got) != sqlextract.SliceWarning+want {
+		if !strings.HasPrefix(string(got), sqlextract.SliceWarning) || !strings.Contains(string(got), "omitted data changes (UPDATE)") || !strings.HasSuffix(string(got), want) {
 			t.Fatalf("split output for %s = %q, want %q", identity, got, want)
 		}
-		if strings.Contains(string(got), "UPDATE") {
+		if strings.Contains(string(got), "UPDATE `db1`") {
 			t.Fatalf("split output for %s retained unrelated UPDATE", identity)
 		}
 	}

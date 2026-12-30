@@ -87,7 +87,7 @@ func TestBuildLineIndexRejectsReplacedGeneration(t *testing.T) {
 	}
 }
 
-func TestResolveLineReturnsBoundedFallbackForHugeLogicalLine(t *testing.T) {
+func TestResolveLineUsesByteAnchorAfterHugeLogicalLine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "huge-logical-line.txt")
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -118,15 +118,9 @@ func TestResolveLineReturnsBoundedFallbackForHugeLogicalLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !resolved.Found || resolved.Exact || !resolved.IndexComplete || !resolved.Limited {
-		t.Fatalf("resolution = %+v, want explicit bounded fallback", resolved)
-	}
-	if resolved.Offset != 0 || resolved.ResolvedLine != 1 {
-		t.Fatalf("fallback = %+v, want actual line 1 at offset zero", resolved)
-	}
-	resumed, err := service.ResolveLine(meta.FileID, 2)
-	if err != nil || !resumed.Exact || resumed.Offset != newlineOffset+1 {
-		t.Fatalf("second bounded request = %+v, %v, want exact line 2", resumed, err)
+	if !resolved.Found || !resolved.Exact || !resolved.IndexComplete || resolved.Limited ||
+		resolved.Offset != newlineOffset+1 || resolved.ResolvedLine != 2 {
+		t.Fatalf("resolution = %+v, want exact line 2 on the first bounded request", resolved)
 	}
 }
 

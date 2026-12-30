@@ -81,6 +81,10 @@ export function toolCardPresentation(toolName: string, rawArgs: string | undefin
     detail = `${argument("method") || "GET"} ${argument("url") || ""}`;
     const body = argument("body");
     if (body) detail += `\nRequest body: ${body.length.toLocaleString()} characters (shown in full below)`;
+  } else if (toolName === "db_list_connections") {
+    prompt = "Share the names and types of saved database connections with the agent?";
+  } else if (toolName === "db_list_tables") {
+    prompt = "Read this database's table names and share them with the agent?";
   } else if (toolName === "db_query") {
     prompt = "Run this database query?";
     detail = argument("sql") ?? "";

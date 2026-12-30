@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +15,8 @@ import (
 	"novera/internal/bigfile/document"
 	"novera/internal/bigfile/session"
 	"novera/internal/nativedialog"
+	"novera/internal/paths"
+	"novera/internal/workspace"
 )
 
 // searchTimeout bounds a single find call so a no-match search on a huge file
@@ -39,12 +43,16 @@ const (
 // bound to the frontend by Wails; the whole-file content never crosses the
 // bridge — only bounded, line-aligned windows do.
 type FileService struct {
-	reg *session.Registry
+	reg         *session.Registry
+	workspace   *workspace.Service
+	dialogPaths map[string]struct{} // explicit native selections, retained for this service session
 
 	serviceMu       sync.Mutex
 	serviceStopping bool
 	serviceStopDone chan struct{}
 	serviceStopErr  error
+	rendererMu      sync.Mutex
+	rendererID      string
 
 	editMu        sync.Mutex
 	preparedEdits map[string]struct{}
@@ -61,11 +69,21 @@ type FileService struct {
 
 // NewFileService constructs the service with an empty session registry.
 func NewFileService() *FileService {
-	return &FileService{
+	s := &FileService{
 		reg:           session.New(),
+		dialogPaths:   make(map[string]struct{}),
 		preparedEdits: make(map[string]struct{}),
 		sqlSummary:    make(map[string]cachedSQLSummary),
 	}
+	return s
+}
+
+// NewWorkspaceFileService restricts renderer-supplied opens to the current
+// workspace. Native dialog selections remain available across tab reopens.
+func NewWorkspaceFileService(ws *workspace.Service) *FileService {
+	s := NewFileService()
+	s.workspace = ws
+	return s
 }
 
 // FileMeta describes a freshly opened file.
@@ -88,6 +106,7 @@ type FileMeta struct {
 // Window is a bounded, line-aligned slice of the file decoded to UTF-8, plus
 // the per-line global coordinates the editor gutter needs.
 type Window struct {
+	Revision      string  `json:"revision"`
 	ContinuesLine bool    `json:"continuesLine"`
 	FileID        string  `json:"fileId"`
 	StartByte     int64   `json:"startByte"`   // global byte offset of the first line
@@ -106,6 +125,7 @@ func (s *FileService) OpenViaDialog() (FileMeta, error) {
 	if err := s.ensureServiceRunning(); err != nil {
 		return FileMeta{}, err
 	}
+	renderer := s.reg.RendererEpoch()
 	path, err := nativedialog.Selection(application.Get().Dialog.OpenFile().
 		CanChooseFiles(true).
 		SetTitle("Open file in Novera").
@@ -118,21 +138,88 @@ func (s *FileService) OpenViaDialog() (FileMeta, error) {
 	if strings.TrimSpace(path) == "" {
 		return FileMeta{}, nil // cancelled
 	}
-	return s.OpenFile(path)
+	return s.openDialogFile(path, renderer)
+}
+
+func (s *FileService) openDialogFile(path string, renderer uint64) (FileMeta, error) {
+	meta, err := s.openFile(path, renderer, nil)
+	if err == nil {
+		s.serviceMu.Lock()
+		s.dialogPaths[filepath.Clean(meta.Path)] = struct{}{}
+		s.serviceMu.Unlock()
+	}
+	return meta, err
 }
 
 // OpenFile opens path, starts background indexing, and returns its metadata.
 // Opening a file is intentionally non-mutating: adjacent recovery artifacts
 // are left untouched for an explicit, user-confirmed recovery workflow.
 func (s *FileService) OpenFile(path string) (FileMeta, error) {
+	renderer := s.reg.RendererEpoch()
+	if s.workspace == nil {
+		return s.openFile(path, renderer, nil)
+	}
+	if filepath.IsAbs(path) {
+		s.serviceMu.Lock()
+		_, approved := s.dialogPaths[filepath.Clean(path)]
+		s.serviceMu.Unlock()
+		if approved {
+			return s.openFile(path, renderer, nil)
+		}
+	}
+	root, generation := workspace.ApprovalWorkspaceIdentity(s.workspace)
+	rel := path
+	if filepath.IsAbs(path) {
+		var err error
+		rel, err = paths.Rel(root, path)
+		if err != nil {
+			return FileMeta{}, err
+		}
+	}
+	// ResolveEntry rejects linked parents. Refuse a linked final entry too,
+	// before any regular-file open can follow it onto a local or remote target.
+	abs, err := paths.ResolveEntry(root, rel)
+	if err != nil {
+		return FileMeta{}, err
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return FileMeta{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return FileMeta{}, fmt.Errorf("workspace large-file opens require a regular file without linked components; use the native open dialog for an external file")
+	}
+	validate := func() error {
+		currentRoot, currentGeneration := workspace.ApprovalWorkspaceIdentity(s.workspace)
+		if currentRoot != root || currentGeneration != generation {
+			return workspace.ErrWorkspaceChanged
+		}
+		return nil
+	}
+	return s.openFile(abs, renderer, validate)
+}
+
+func (s *FileService) openFile(path string, renderer uint64, validate func() error) (FileMeta, error) {
 	if err := s.ensureServiceRunning(); err != nil {
 		return FileMeta{}, err
 	}
-	f, err := s.reg.Open(path)
+	if validate != nil {
+		if err := validate(); err != nil {
+			return FileMeta{}, err
+		}
+	}
+	f, err := s.reg.OpenForRenderer(path, renderer)
 	if err != nil {
 		return FileMeta{}, err
 	}
 	defer f.Release()
+	if validate != nil {
+		if err := validate(); err != nil {
+			f.Release()
+			_ = s.CloseFile(f.ID)
+			return FileMeta{}, err
+		}
+	}
 	return viewerFileMeta(f), nil
 }
 
@@ -160,19 +247,19 @@ func (s *FileService) CloseFile(fileID string) error {
 	if err := s.ensureServiceRunning(); err != nil {
 		return err
 	}
-	handle, err := s.reg.BeginClose(fileID)
+	s.rendererMu.Lock()
+	release, err := s.reg.ReleaseOwner(fileID)
+	if err != nil || release == nil {
+		s.rendererMu.Unlock()
+		return err
+	}
+	handle, unblock, err := s.finishOwnerRelease(*release)
+	s.rendererMu.Unlock()
+	defer unblock()
 	if err != nil || handle == nil {
 		return err
 	}
-	unblockJobs := s.jobs().blockFile(fileID)
-	defer unblockJobs()
-	s.cancelSearchRequestsForFile(fileID)
-	s.jobs().cancelFile(fileID)
-	err = handle.Finish()
-	s.releasePreparedEdit(fileID)
-	s.invalidateSQLSummary(fileID)
-	s.csvCursors.invalidateFile(fileID)
-	return err
+	return handle.Finish()
 }
 
 // FileSize re-stats the file on disk and returns its current size. Cheap — used
@@ -376,7 +463,9 @@ func (s *FileService) GetWindow(fileID string, startByte int64, maxBytes int) (W
 		return Window{}, fmt.Errorf("unknown file id %q", fileID)
 	}
 	defer f.Release()
-	return boundedWindowForFile(f, startByte, maxBytes, true, -1)
+	return displayWindow(f, func(view *session.File) (Window, error) {
+		return boundedWindowForFile(view, startByte, maxBytes, true, -1)
+	})
 }
 
 // GetNextWindow continues forward from a previous window's NextByte.
@@ -389,7 +478,9 @@ func (s *FileService) GetNextWindow(fileID string, fromByte int64, maxBytes int)
 		return Window{}, fmt.Errorf("unknown file id %q", fileID)
 	}
 	defer f.Release()
-	return boundedWindowForFile(f, fromByte, maxBytes, false, -1)
+	return displayWindow(f, func(view *session.File) (Window, error) {
+		return boundedWindowForFile(view, fromByte, maxBytes, false, -1)
+	})
 }
 
 // GetPrevWindow returns the bounded decoded window immediately preceding
@@ -403,5 +494,7 @@ func (s *FileService) GetPrevWindow(fileID string, currentStart int64, maxBytes 
 		return Window{}, fmt.Errorf("unknown file id %q", fileID)
 	}
 	defer f.Release()
-	return previousBoundedWindowForFile(f, currentStart, maxBytes)
+	return displayWindow(f, func(view *session.File) (Window, error) {
+		return previousBoundedWindowForFile(view, currentStart, maxBytes)
+	})
 }

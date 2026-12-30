@@ -80,7 +80,15 @@ func TestAgentOmitsSensitiveContentsFromReadsAndScans(t *testing.T) {
 	}
 	const private = "TODO: withheld-marker"
 	const public = "TODO: visible-marker"
-	for _, rel := range []string{".env", ".ENV.local", "credentials.csv", "id_rsa", "private.pem", "secrets.sql", "public.txt"} {
+	if err := os.Mkdir(filepath.Join(root, ".docker"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{
+		".env", ".ENV.local", ".env~", ".env-prod", "credentials.csv", "id_rsa", "private.pem", "secrets.sql",
+		"terraform.tfstate", "terraform.tfstate.backup", "prod.tfvars", "prod.tfvars.json", ".docker/config.json",
+		"kubeconfig", "release.keystore", "key.p8", ".htpasswd", "secret.yaml", "wp-config.php", "service-account-prod.json",
+		"public.txt",
+	} {
 		payload := private
 		if rel == "public.txt" {
 			payload = public

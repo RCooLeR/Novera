@@ -6,7 +6,6 @@ package workspace
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -87,6 +86,7 @@ type FileContent struct {
 type WriteResult struct {
 	Path     string `json:"path"`
 	Revision string `json:"revision"`
+	Warning  string `json:"warning,omitempty"`
 }
 
 // SelfWriteNotifier lets the workspace announce a path it is about to write so a
@@ -106,6 +106,7 @@ type Service struct {
 	// them prevents concurrent bridge calls from interleaving validation and
 	// mutation; the renderer additionally orders them by user intent.
 	transitionMu sync.Mutex
+	rootProbes   chan struct{}      // initialized under transitionMu, outlives a cancelled lookup
 	deleteReview *deleteReview      // single-use Explorer confirmation, protected by transitionMu
 	selfWrite    SelfWriteNotifier  // optional; set once at startup
 	jobs         *jobs.Service      // optional; tracks long data-tool ops
@@ -165,30 +166,25 @@ func (s *Service) validateWorkspaceSnapshot(root string, generation uint64) erro
 
 // Open sets the active workspace to dir after validating it is a directory.
 func (s *Service) Open(dir string) (Info, error) {
+	return s.Restore(context.Background(), dir)
+}
+
+// Restore also lets the welcome screen cancel a slow network folder lookup.
+func (s *Service) Restore(ctx context.Context, dir string) (Info, error) {
+	return s.openRoot(ctx, dir, resolveRoot)
+}
+
+func (s *Service) openRoot(ctx context.Context, dir string, resolve func(string) rootLookup) (Info, error) {
 	s.transitionMu.Lock()
 	defer s.transitionMu.Unlock()
 	if dir == "" {
 		return Info{}, errors.New("no directory provided")
 	}
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return Info{}, err
+	result := s.lookupRoot(ctx, dir, resolve)
+	if result.err != nil {
+		return Info{}, result.err
 	}
-	// Canonicalise the root by resolving symlinks once, here. Everything
-	// downstream (containment checks, watch-event matching) then compares
-	// against a stable, fully-resolved root instead of a path that might point
-	// through a symlink.
-	abs, err = filepath.EvalSymlinks(abs)
-	if err != nil {
-		return Info{}, err
-	}
-	st, err := os.Lstat(abs)
-	if err != nil {
-		return Info{}, err
-	}
-	if !st.IsDir() {
-		return Info{}, fmt.Errorf("%s is not a directory", abs)
-	}
+	abs, st := result.path, result.info
 	s.mu.Lock()
 	s.draftRecovery.enterRoot(s.root, abs, st)
 	s.root = abs

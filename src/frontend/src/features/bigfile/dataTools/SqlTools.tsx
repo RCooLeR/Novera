@@ -4,7 +4,7 @@ import {
   BIG_TOOLS_IDENTIFIER_INPUT_LIMIT,
   BIG_TOOLS_SQL_ROW_LIMIT,
   bigToolsSqlTableCapabilities,
-  boundedBigToolsInteger,
+  sqlRowCount,
   boundedBigToolsText,
   normalizeBigToolsSqlLint,
   pageMatchingStrings,
@@ -33,8 +33,10 @@ export default function SqlTools({
   const [tableFilter, setTableFilter] = useState("");
   const [tablePage, setTablePage] = useState(0);
   const [reshapeMode, setReshapeMode] = useState("single");
-  const [batchSize, setBatchSize] = useState(500);
-  const [fixtureRows, setFixtureRows] = useState(50);
+  const [batchInput, setBatchInput] = useState("500");
+  const [fixtureInput, setFixtureInput] = useState("50");
+  const batchSize = reshapeMode === "multi" ? sqlRowCount(batchInput) : 1;
+  const fixtureRows = sqlRowCount(fixtureInput);
   const [findStr, setFindStr] = useState("");
   const [replStr, setReplStr] = useState("");
   const [reCase, setReCase] = useState(false);
@@ -62,7 +64,7 @@ export default function SqlTools({
           className="btn"
           aria-label={analysisReady ? "Re-analyze SQL dump" : "Analyze SQL dump"}
           disabled={unavailable}
-          onClick={() => void analyzeSql()}
+          onClick={() => { setLint(null); void analyzeSql(); }}
         >
           {analysisLoading
             ? "Analyzing..."
@@ -81,7 +83,8 @@ export default function SqlTools({
       </div>
       <div className="bigtools__hint" role="note">
         Table exports include only analyzed CREATE, INSERT, and REPLACE statements.
-        Unmarked dumps use MySQL backslash escapes.
+        Keep the MySQL or MariaDB header when using backslash escapes.
+        Ambiguous quotes in unmarked dumps can stop the scan.
         Review keys, character sets, time zones and SQL modes before importing.
         Session settings, ALTER, DROP, triggers and routines are excluded.
       </div>
@@ -276,21 +279,14 @@ export default function SqlTools({
               type="number"
               min={1}
               max={BIG_TOOLS_SQL_ROW_LIMIT}
-              value={batchSize}
-              onChange={(e) =>
-                setBatchSize(
-                  boundedBigToolsInteger(
-                    e.target.value,
-                    1,
-                    BIG_TOOLS_SQL_ROW_LIMIT,
-                    100,
-                  ),
-                )
-              }
+              value={batchInput}
+              aria-invalid={batchSize === null}
+              onChange={(e) => setBatchInput(e.target.value)}
               style={{ width: 80 }}
             />
           )}
-          <button className="btn" aria-label="Run SQL INSERT reshape" disabled={unavailable} onClick={() => void run("Reshape", () => BigFile.SqlReshapeInsertsViaDialog(fileId, reshapeMode, batchSize))}>
+          <button className="btn" aria-label="Run SQL INSERT reshape" disabled={unavailable || batchSize === null}
+            onClick={() => batchSize !== null && void run("Reshape", () => BigFile.SqlReshapeInsertsViaDialog(fileId, reshapeMode, batchSize))}>
             Reshape
           </button>
         </div>
@@ -303,33 +299,32 @@ export default function SqlTools({
 
       <div className="bigtools__tool">
         <b>Sample fixture</b>
-        <p className="bigtools__hint">Fixtures copy real rows and schema definitions. Review sensitive data before sharing.</p>
+        <p className="bigtools__hint">
+          Copies the first INSERT or REPLACE … VALUES rows per table. The requested rows must fit
+          in the first 8 MiB of each sampled statement. Unsupported syntax stops the export.
+        </p>
+        <p className="bigtools__hint">
+          Fixtures contain real data and may omit parent rows. REPLACE can overwrite existing rows
+          on import. Review sensitive data before sharing.
+        </p>
         <div className="bigtools__row">
           <input
             aria-label="Fixture rows per table"
             type="number"
             min={1}
             max={BIG_TOOLS_SQL_ROW_LIMIT}
-            value={fixtureRows}
-            onChange={(e) =>
-              setFixtureRows(
-                boundedBigToolsInteger(
-                  e.target.value,
-                  1,
-                  BIG_TOOLS_SQL_ROW_LIMIT,
-                  100,
-                ),
-              )
-            }
+            value={fixtureInput}
+            aria-invalid={fixtureRows === null}
+            onChange={(e) => setFixtureInput(e.target.value)}
             style={{ width: 80 }}
           />{" "}
           rows / table
           <button
             className="btn"
             aria-label="Create SQL sample fixture"
-            disabled={analysisDependentUnavailable}
+            disabled={analysisDependentUnavailable || fixtureRows === null}
             onClick={() =>
-              void run(
+              fixtureRows !== null && void run(
                 "Fixture",
                 () => BigFile.SqlSampleFixtureViaDialog(fileId, fixtureRows),
                 true,

@@ -6,6 +6,29 @@ import (
 	"testing"
 )
 
+func BenchmarkBuildViewerIndex16MiB(b *testing.B) {
+	for _, fixture := range []struct {
+		name  string
+		width int
+	}{{"Dense", 1}, {"Log", 80}, {"Long", 1 << 20}} {
+		b.Run(fixture.name, func(b *testing.B) {
+			line := append(bytes.Repeat([]byte("x"), fixture.width-1), '\n')
+			body := bytes.Repeat(line, (16<<20)/fixture.width)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			for b.Loop() {
+				idx := NewForSize(int64(len(body)))
+				if err := idx.Build(b.Context(), bytes.NewReader(body)); err != nil {
+					b.Fatal(err)
+				}
+				if got := idx.Progress(); !got.Done || got.Lines != int64(len(body)/fixture.width) {
+					b.Fatalf("index progress: %+v", got)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkBuildShortLines16MiB(b *testing.B) {
 	line := bytes.Repeat([]byte("x"), 79)
 	line = append(line, '\n')

@@ -52,11 +52,11 @@ export default function DbQueryView({ connId }: { connId: string }) {
     try {
       const csv = toCsv(result.columns, ordered.rows, ordered.nulls);
       if (copy) {
-        await writeClipboardText(csv);
-        setStatus(`Copied ${result.rowCount} result rows as CSV.`, "success");
+        await writeClipboardText(csv.text);
+        setStatus(`${csv.notice}Copied ${result.rowCount} result rows as CSV.`, "success");
       } else {
-        const path = await Shell.SaveTextFile(result.truncated ? "query-results-partial.csv" : "query-results.csv", csv);
-        if (path) setStatus(`Exported ${result.rowCount} rows to ${path}`, "success");
+        const path = await Shell.SaveTextFile(result.truncated ? "query-results-partial.csv" : "query-results.csv", csv.text);
+        if (path) setStatus(`${csv.notice}Exported ${result.rowCount} rows to ${path}`, "success");
       }
     } catch (e) {
       setStatus(errMessage(e), "error");

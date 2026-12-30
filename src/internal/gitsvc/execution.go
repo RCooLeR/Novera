@@ -54,13 +54,7 @@ func (s *Service) gitOutput(timeout time.Duration, stdoutLimit int, args ...stri
 func (s *Service) gitOutputAt(root gitWorkspace, timeout time.Duration, stdoutLimit int, args ...string) (string, bool, error) {
 	// Background and Agent reads share these overrides. Callers supply the
 	// verb first so diff options always precede revisions and pathspecs.
-	read := []string{
-		"--no-pager",
-		"--literal-pathspecs",
-		"-c", "core.fsmonitor=false",
-		"-c", "safe.bareRepository=explicit",
-		"-c", "core.quotepath=false",
-	}
+	read := []string{"--literal-pathspecs"}
 	if len(args) > 0 && (args[0] == "diff" || args[0] == "show") {
 		read = append(read, args[0], "--no-ext-diff", "--no-textconv", "--submodule=short")
 		args = args[1:]
@@ -75,6 +69,13 @@ func (s *Service) executeGitAt(root gitWorkspace, timeout time.Duration, stdoutL
 	if err := rejectNetworkGit(args); err != nil {
 		return "", false, err
 	}
+	verb := firstSubcommand(args)
+	mutation := isGitMutation(verb)
+	options, err := s.gitOptions(root, verb)
+	if err != nil {
+		return "", false, err
+	}
+	args = append(options, args...)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	command := s.command
@@ -86,35 +87,30 @@ func (s *Service) executeGitAt(root gitWorkspace, timeout time.Duration, stdoutL
 	cmd.Env = nonInteractiveEnv(os.Environ())
 	cmd.WaitDelay = gitWaitDelay
 	hideWindow(cmd)
-	verb := firstSubcommand(args)
-	mutation := isGitMutation(verb)
-	start := cmd.Start
-	if mutation {
-		attach, release, ownershipErr := prepareGitProcessTree(cmd)
-		if ownershipErr != nil {
-			return "", false, fmt.Errorf("prepare Git process tree: %w", ownershipErr)
+	attach, release, err := prepareGitProcessTree(cmd)
+	if err != nil {
+		return "", false, fmt.Errorf("prepare Git process tree: %w", err)
+	}
+	defer release()
+	start := func() error {
+		if err := cmd.Start(); err != nil {
+			return err
 		}
-		defer release()
-		start = func() error {
-			if err := cmd.Start(); err != nil {
-				return err
-			}
-			if err := attach(); err != nil {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-				return fmt.Errorf("own Git process tree: %w", err)
-			}
-			if ctx.Err() != nil {
-				_ = cmd.Cancel()
-			}
-			return nil
+		if err := attach(); err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return fmt.Errorf("own Git process tree: %w", err)
 		}
+		if ctx.Err() != nil {
+			_ = cmd.Cancel()
+		}
+		return nil
 	}
 	stdout := newCappedBuffer(stdoutLimit)
 	stderr := newCappedBuffer(maxGitStderr)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	err := workspace.StartTrustedProcess(s.ws, root.path, root.generation, start)
+	err = workspace.StartTrustedProcess(s.ws, root.path, root.generation, start)
 	if err == nil {
 		err = cmd.Wait()
 	}
@@ -132,6 +128,9 @@ func (s *Service) executeGitAt(root gitWorkspace, timeout time.Duration, stdoutL
 			msg = err.Error()
 		} else if stderr.truncated {
 			msg += "\n...(git error output truncated)"
+		}
+		if strings.Contains(msg, "filter") && strings.Contains(msg, "failed") {
+			msg += "\nUse Terminal to run this repository's Git filters."
 		}
 		return "", stdout.truncated, fmt.Errorf("%s: %w", msg, err)
 	}

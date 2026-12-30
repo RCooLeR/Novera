@@ -11,8 +11,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"slices"
-	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -76,7 +74,7 @@ func run() error {
 	jobsvc := jobs.New()
 	artsvc := artifacts.New(ws)
 	shell := &Shell{}
-	files := bigfile.NewFileService()
+	files := bigfile.NewWorkspaceFileService(ws)
 	term := terminal.New(ws)
 	// Wire the watcher so the workspace's own atomic saves aren't reported back
 	// to the UI as external changes.
@@ -229,9 +227,11 @@ func run() error {
 		// A reloaded renderer may have no tabs for edits still held by Go.
 		// A clean renderer response alone must never discard those sessions.
 		if !hasUnsavedResources {
-			staged := bigfile.UnsavedEditPaths(files)
-			if len(staged) > 0 && shell.nativeClose.holdForStagedReview(nonce) {
-				showStagedReview(app, win, shell, files, nonce, staged)
+			edits := reviewRetainedEdits(ws, files)
+			if edits.pending() && shell.nativeClose.holdForEditReview(nonce) {
+				showEditReview(app, win, shell, nonce, edits, func() bool {
+					return edits.matches(reviewRetainedEdits(ws, files))
+				})
 				return
 			}
 		}
@@ -264,20 +264,16 @@ func run() error {
 	return app.Run()
 }
 
-func showStagedReview(app *application.App, win *application.WebviewWindow, shell *Shell, files *bigfile.FileService, nonce string, staged []string) {
+func showEditReview(app *application.App, win *application.WebviewWindow, shell *Shell, nonce string, edits retainedEdits, unchanged func() bool) {
 	gate := &shell.nativeClose
-	timer := time.AfterFunc(2*time.Minute, func() { gate.finishRecovery(nonce, false) })
 	dialog := app.Dialog.Question().AttachToWindow(win).
-		SetTitle("Unsaved large-file edits").
-		SetMessage(stagedReviewMessage(staged))
+		SetTitle("Unsaved changes").
+		SetMessage(edits.message())
 	dialog.AddButton("No").SetAsDefault().SetAsCancel().OnClick(func() {
-		timer.Stop()
 		gate.finishRecovery(nonce, false)
 	})
 	dialog.AddButton("Yes").OnClick(func() {
-		timer.Stop()
-		unchanged := slices.Equal(staged, bigfile.UnsavedEditPaths(files))
-		if gate.finishRecovery(nonce, unchanged) {
+		if gate.finishRecovery(nonce, unchanged()) {
 			app.Quit()
 		}
 	})
@@ -301,17 +297,15 @@ func registerWorkspaceTrust(app *application.App, win *application.WebviewWindow
 		if finish == nil {
 			return
 		}
-		// A dismissed system dialog may not invoke a button callback.
-		timer := time.AfterFunc(2*time.Minute, func() { finish(false) })
+		// The cancel button handles dismissal. Keep the review valid while
+		// the native question is visible and recheck the workspace on Yes.
 		dialog := app.Dialog.Question().AttachToWindow(win).
 			SetTitle("Trust this folder?").
-			SetMessage(fmt.Sprintf("Trust this folder until you close or reopen it?\n\n%s\n\nGit and the terminal can run programs. Agent can read project files and send content to your model provider. Only continue if you trust the source of this folder.", request.Root))
+			SetMessage(fmt.Sprintf("Trust this folder until you close or reopen it?\n\n%s\n\nGit and the terminal can run programs. Agent can read project files and send content to your model provider. Only continue if you trust the source of this folder.", trustPathLabel(request.Root)))
 		dialog.AddButton("No").SetAsDefault().SetAsCancel().OnClick(func() {
-			timer.Stop()
 			finish(false)
 		})
 		dialog.AddButton("Yes").OnClick(func() {
-			timer.Stop()
 			finish(true)
 		})
 		dialog.Show()

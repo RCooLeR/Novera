@@ -64,13 +64,14 @@ func (s *Service) saveLocked(list []Artifact, expected registryState) error {
 	if writer == nil {
 		writer = atomicWriteRegistry
 	}
-	lastGoodBytes := expected.raw
-	if !expected.exists {
-		lastGoodBytes = b
-	}
-	lastGoodPath := expected.path + registryLastGoodSuffix
-	if err := writer(lastGoodPath, lastGoodBytes); err != nil {
-		return fmt.Errorf("preserve last-known-good artifact registry %q: %w", lastGoodPath, err)
+	// A first registry has no previous version to preserve. Publishing a backup
+	// before that first primary could leave a recovery-only state after failure,
+	// which correctly looks corrupt on the next load and blocks every retry.
+	if expected.exists {
+		lastGoodPath := expected.path + registryLastGoodSuffix
+		if err := writer(lastGoodPath, expected.raw); err != nil {
+			return fmt.Errorf("preserve last-known-good artifact registry %q: %w", lastGoodPath, err)
+		}
 	}
 	// A fault or external writer may have changed the primary while the backup
 	// was being published. Recheck immediately before the primary replacement.

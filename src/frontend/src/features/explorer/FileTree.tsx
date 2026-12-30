@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, File, Folder, FolderOpen, Loader2 } from "lucide-react";
 import { useStore } from "../../state/store";
+import { ownPathValue } from "../../lib/workspace/pathRecord";
 import type { Entry } from "../../api/services";
 
 // The tree is flattened to the list of currently-visible (expanded) nodes, then
@@ -23,8 +24,8 @@ function flatten(
   const walk = (entries: Entry[], depth: number) => {
     for (const e of entries) {
       out.push({ entry: e, depth });
-      if (e.isDir && expanded[e.path]) {
-        const kids = childrenByPath[e.path];
+      if (e.isDir && ownPathValue(expanded, e.path)) {
+        const kids = ownPathValue(childrenByPath, e.path);
         if (kids) walk(kids, depth + 1);
       }
     }
@@ -47,24 +48,31 @@ export default function FileTree() {
   const openFile = useStore((s) => s.openFile);
   const openFileMenu = useStore((s) => s.openFileMenu);
 
-  const root = childrenByPath[""];
-  const rootLoading = loadingPath[""] ?? false;
+  const root = ownPathValue(childrenByPath, "");
+  const rootLoading = ownPathValue(loadingPath, "") ?? false;
 
   const flat = useMemo(() => flatten(childrenByPath, expanded, root ?? []), [childrenByPath, expanded, root]);
   const total = flat.length;
   const selIndex = useMemo(() => flat.findIndex((n) => n.entry.path === selectedPath), [flat, selectedPath]);
 
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [scroller, setScroller] = useState<HTMLElement | null>(null);
+  const attachTree = useCallback((element: HTMLDivElement | null) => {
+    wrapRef.current = element;
+    setScroller(element?.parentElement ?? null);
+  }, []);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(600);
 
   // Track the parent scroll container (the sidebar body) rather than adding a
   // nested scroller.
-  useEffect(() => {
-    const scroller = wrapRef.current?.parentElement;
+  useLayoutEffect(() => {
     if (!scroller) return;
     const onScroll = () => setScrollTop(scroller.scrollTop);
-    const measure = () => setViewportH(scroller.clientHeight);
+    const measure = () => {
+      setViewportH(scroller.clientHeight);
+      onScroll();
+    };
     scroller.addEventListener("scroll", onScroll, { passive: true });
     measure();
     const ro = new ResizeObserver(measure);
@@ -73,17 +81,24 @@ export default function FileTree() {
       scroller.removeEventListener("scroll", onScroll);
       ro.disconnect();
     };
-  }, []);
+  }, [scroller]);
+
+  // Content can shrink without a scroll event, including late folder listings.
+  useLayoutEffect(() => {
+    if (!scroller) return;
+    scroller.scrollTop = Math.min(scroller.scrollTop, Math.max(0, total * ROW_H - scroller.clientHeight));
+    setScrollTop(scroller.scrollTop);
+  }, [scroller, total]);
 
   // Keep the keyboard-selected row in view.
-  useEffect(() => {
-    const scroller = wrapRef.current?.parentElement;
+  useLayoutEffect(() => {
     if (!scroller || selIndex < 0) return;
     const top = selIndex * ROW_H;
     const bottom = top + ROW_H;
     if (top < scroller.scrollTop) scroller.scrollTop = top;
     else if (bottom > scroller.scrollTop + scroller.clientHeight) scroller.scrollTop = bottom - scroller.clientHeight;
-  }, [selIndex]);
+    setScrollTop(scroller.scrollTop);
+  }, [scroller, selIndex]);
 
   if (rootLoading && !root) return <div className="tree__empty">Loading…</div>;
   if (!root || root.length === 0) return <div className="tree__empty">This folder is empty</div>;
@@ -135,13 +150,13 @@ export default function FileTree() {
       case "ArrowRight":
         e.preventDefault();
         if (node?.entry.isDir) {
-          if (!expanded[node.entry.path]) void toggleDir(node.entry.path);
+          if (!ownPathValue(expanded, node.entry.path)) void toggleDir(node.entry.path);
           else select(cur + 1);
         }
         break;
       case "ArrowLeft":
         e.preventDefault();
-        if (node?.entry.isDir && expanded[node.entry.path]) {
+        if (node?.entry.isDir && ownPathValue(expanded, node.entry.path)) {
           void toggleDir(node.entry.path);
         } else if (node) {
           const pi = flat.findIndex((x) => x.entry.path === parentOf(node.entry.path));
@@ -159,7 +174,7 @@ export default function FileTree() {
   return (
     <div
       className="tree"
-      ref={wrapRef}
+      ref={attachTree}
       tabIndex={0}
       role="tree"
       aria-label="Workspace files"
@@ -171,8 +186,8 @@ export default function FileTree() {
         {visible.map((n, visibleIndex) => {
           const { entry, depth } = n;
           const absoluteIndex = start + visibleIndex;
-          const isExpanded = expanded[entry.path] ?? false;
-          const loading = loadingPath[entry.path] ?? false;
+          const isExpanded = ownPathValue(expanded, entry.path) ?? false;
+          const loading = ownPathValue(loadingPath, entry.path) ?? false;
           const selected = selectedPath === entry.path;
           return (
             <div

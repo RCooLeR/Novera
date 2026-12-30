@@ -44,6 +44,12 @@ func normalizeSQLConvertOptions(opts SQLConvertOptions) (SQLConvertOptions, erro
 	if opts.MaxBatchBytes > MaxSQLInsertBatchBytes {
 		return opts, fmt.Errorf("SQL insert batch byte limit %d exceeds application maximum %d", opts.MaxBatchBytes, MaxSQLInsertBatchBytes)
 	}
+	if opts.TargetBatchBytes < 0 || opts.TargetBatchBytes > MaxSQLInsertBatchBytes {
+		return opts, errors.New("SQL insert batch target is outside the application byte limits")
+	}
+	if opts.TargetBatchBytes == 0 {
+		opts.TargetBatchBytes = min(DefaultSQLInsertBatchTargetBytes, opts.MaxBatchBytes)
+	}
 	if opts.InsertMode == "" {
 		opts.InsertMode = SQLInsertModeInsert
 	}

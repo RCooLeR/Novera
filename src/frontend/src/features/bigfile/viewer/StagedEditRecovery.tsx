@@ -8,7 +8,7 @@ import "./stagedEditRecovery.css";
 type Page = Awaited<ReturnType<typeof BigFile.GetStagedEditRecovery>>;
 type Position = Pick<Page, "revision" | "index" | "offset">;
 
-export default function StagedEditRecovery({ fileId }: { fileId: string }) {
+export default function StagedEditRecovery({ fileId, revision = "" }: { fileId: string; revision?: string }) {
   const [openFor, setOpenFor] = useState<string | null>(null);
   return (
     <>
@@ -16,16 +16,16 @@ export default function StagedEditRecovery({ fileId }: { fileId: string }) {
         Recover staged edits…
       </button>
       {openFor === fileId && createPortal(
-        <RecoveryDialog fileId={fileId} close={() => setOpenFor(null)} />,
+        <RecoveryDialog fileId={fileId} revision={revision} close={() => setOpenFor(null)} />,
         document.body,
       )}
     </>
   );
 }
 
-function RecoveryDialog({ fileId, close }: { fileId: string; close: () => void }) {
+function RecoveryDialog({ fileId, revision, close }: { fileId: string; revision: string; close: () => void }) {
   const dialogRef = useDialogFocus(true, close);
-  const [position, setPosition] = useState<Position>({ revision: "", index: 0, offset: 0 });
+  const [position, setPosition] = useState<Position>({ revision, index: 0, offset: 0 });
   const [previous, setPrevious] = useState<Position[]>([]);
   const [page, setPage] = useState<Page | null>(null);
   const [error, setError] = useState("");

@@ -47,15 +47,51 @@ type ManifestPreview struct {
 	HeaderIncluded   bool
 	DetectedCharsets []string `json:",omitempty"`
 	Note             string   `json:",omitempty"`
+	warning          string
 }
 
 // SliceWarning travels with the file even if its manifest is discarded.
 const SliceWarning = "-- Partial SQL export. Check the source dump before importing.\n" +
 	"-- Session settings (SET NAMES, TIME_ZONE, SQL_MODE, FOREIGN_KEY_CHECKS) are omitted.\n" +
 	"-- Wrong settings can change text, timestamps, zero IDs and constraint checks.\n" +
+	"-- Omitted UPDATE, DELETE and TRUNCATE statements can change which rows remain.\n" +
+	"-- DROP TABLE, CREATE DATABASE, USE, views, routines, sequences, types and setval are omitted.\n" +
 	"-- Later ALTER TABLE keys, indexes, AUTO_INCREMENT settings and triggers are omitted.\n"
 
-const headerlessSliceNote = "Each slice contains only the discovered table's exact CREATE/INSERT/REPLACE regions. Session preamble, ALTER/DROP, triggers, other DML, and footer SQL are omitted. The slice is not a standalone dump unless every required SET NAMES, session setting, and surrounding statement is added explicitly."
+const headerlessSliceNote = "Each slice includes only the discovered table's exact CREATE/INSERT/REPLACE regions. Session settings, ALTER, separate indexes, DROP, CREATE DATABASE, USE, UPDATE, DELETE, TRUNCATE, views, triggers, routines, sequences, types, setval and footer SQL are omitted. Check the source dump before importing."
+
+// DetectedLosses can be included in an SQL comment. Never interpolate
+// untrusted identifiers here, even if a renderer would display them safely.
+func DetectedLosses(summary analyze.Summary) string {
+	var notes []string
+	if summary.CaseVariants[0] != "" {
+		notes = append(notes, "Names differing only by case were kept separate.")
+	}
+	if summary.QualifierVariants[0] != "" {
+		notes = append(notes, "Qualified and unqualified table names were kept separate.")
+	}
+	if summary.ExternalDDL {
+		notes = append(notes, "The dump contains ALTER or CREATE INDEX statements omitted from this export.")
+	}
+	if changes := summary.OtherDML.String(); changes != "" {
+		notes = append(notes, "The dump contains omitted data changes ("+changes+").")
+	}
+	return strings.Join(notes, " ")
+}
+
+func SlicePreamble(summary analyze.Summary) string {
+	if note := DetectedLosses(summary); note != "" {
+		return SliceWarning + "-- " + note + "\n"
+	}
+	return SliceWarning
+}
+
+func ResultNote(note string, summary analyze.Summary) string {
+	if warning := DetectedLosses(summary); warning != "" {
+		return note + " · " + warning
+	}
+	return note
+}
 
 const (
 	maxExtractExtensionBytes = 16
@@ -91,7 +127,8 @@ func SplitByTablePreview(summary analyze.Summary, sourceSize int64, opts PlanOpt
 		Tables:           ranges,
 		HeaderIncluded:   false,
 		DetectedCharsets: detectedCharsets(summary),
-		Note:             headerlessSliceNote,
+		Note:             ResultNote(headerlessSliceNote, summary),
+		warning:          SlicePreamble(summary),
 	}, nil
 }
 
@@ -106,7 +143,8 @@ func ExtractTablePreview(summary analyze.Summary, sourceSize int64, tableName st
 		Tables:           []TableRange{rangePlan},
 		HeaderIncluded:   false,
 		DetectedCharsets: detectedCharsets(summary),
-		Note:             headerlessSliceNote,
+		Note:             ResultNote(headerlessSliceNote, summary),
+		warning:          SlicePreamble(summary),
 	}, nil
 }
 
@@ -117,7 +155,7 @@ func PlanExtractTable(summary analyze.Summary, sourceSize int64, tableName strin
 	if len(tableName) > MaxTableSelectionBytes {
 		return TableRange{}, ErrTableNameTooLong
 	}
-	if strings.TrimSpace(tableName) == "" {
+	if tableName == "" {
 		return TableRange{}, errors.New("table name is required")
 	}
 	ranges, err := PlanTableRanges(summary, sourceSize, opts)

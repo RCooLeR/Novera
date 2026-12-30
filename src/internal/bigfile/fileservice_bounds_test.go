@@ -59,13 +59,13 @@ func TestBoundedReadArithmeticRejectsOverflow(t *testing.T) {
 
 func TestStageEditRejectsUnboundedAndOverflowingRanges(t *testing.T) {
 	svc, meta := openBoundTestFile(t, "stage.txt", []byte("small"))
-	if _, err := svc.StageEdit(meta.FileID, maxInt64Value, 1, "x"); err == nil {
+	if _, err := svc.StageEdit(meta.FileID, maxInt64Value, 1, "x", editRevisionForTest(svc, meta.FileID)); err == nil {
 		t.Fatal("overflowing edit range was accepted")
 	}
-	if _, err := svc.StageEdit(meta.FileID, 0, int64(maxEditWindowBytes)+1, "x"); err == nil {
+	if _, err := svc.StageEdit(meta.FileID, 0, int64(maxEditWindowBytes)+1, "x", editRevisionForTest(svc, meta.FileID)); err == nil {
 		t.Fatal("oversized original range was accepted")
 	}
-	if _, err := svc.StageEdit(meta.FileID, 0, 0, string(make([]byte, maxEditWindowBytes+1))); err == nil {
+	if _, err := svc.StageEdit(meta.FileID, 0, 0, string(make([]byte, maxEditWindowBytes+1)), editRevisionForTest(svc, meta.FileID)); err == nil {
 		t.Fatal("oversized replacement was accepted")
 	}
 }

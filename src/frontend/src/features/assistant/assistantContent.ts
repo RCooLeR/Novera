@@ -17,8 +17,31 @@ function splitCode(content: string, pattern: RegExp) {
   return parts;
 }
 
-export const assistantFencedCode = (content: string) =>
-  splitCode(content, /```(?:[\w+#.-]+[ \t]*)?\n([\s\S]*?)```/g);
+export function assistantFencedCode(content: string) {
+  const parts: { text: string; code: boolean }[] = [];
+  const lines = content.split(/(?<=\n)/);
+  let prose = "";
+  let code = "";
+  let fence = 0;
+  for (const line of lines) {
+    if (!fence) {
+      const opening = /^ {0,3}(`{3,})[^`\n]*\n?$/.exec(line);
+      if (opening) {
+        if (prose) parts.push({ text: prose, code: false });
+        prose = "";
+        fence = opening[1].length;
+      } else prose += line;
+    } else if ((/^ {0,3}(`{3,})[ \t]*\n?$/.exec(line)?.[1].length ?? 0) >= fence) {
+      parts.push({ text: code, code: true });
+      code = "";
+      fence = 0;
+      if (line.endsWith("\n")) prose = "\n";
+    } else code += line;
+  }
+  if (fence) parts.push({ text: code, code: true });
+  else if (prose) parts.push({ text: prose, code: false });
+  return parts;
+}
 
 export const assistantInlineCode = (content: string) =>
   splitCode(content, /(?<!`)`([^`\n]+)`(?!`)/g);

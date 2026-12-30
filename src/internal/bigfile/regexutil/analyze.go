@@ -34,26 +34,32 @@ var (
 
 // Analyze validates a regex pattern against Novera's bounded-regex rules.
 func Analyze(pattern []byte, caseInsensitive bool, maxMatchWindow int) (Analysis, error) {
+	analysis, err := analyzeWidth(pattern, caseInsensitive, maxMatchWindow)
+	if err != nil {
+		return Analysis{}, err
+	}
+	if _, err := Compile(pattern, caseInsensitive); err != nil {
+		return Analysis{}, err
+	}
+	return analysis, nil
+}
+
+// Check width on the syntax tree before regexp.Compile expands counted repeats.
+func analyzeWidth(pattern []byte, caseInsensitive bool, maxMatchWindow int) (Analysis, error) {
 	if err := validatePatternSize(pattern); err != nil {
 		return Analysis{}, err
 	}
 	expr := string(pattern)
-
-	if strings.Contains(expr, "(?<=") || strings.Contains(expr, "(?<!") {
-		return Analysis{}, errors.New("lookbehind is not supported by Go regular expressions")
-	}
-	if strings.Contains(expr, `\k<`) || strings.Contains(expr, `\g<`) {
-		return Analysis{}, errors.New("backreferences are not supported by Go regular expressions")
-	}
-	if hasNumericBackreference(expr) {
-		return Analysis{}, errors.New("backreferences such as \\1 are not supported by Go regular expressions")
-	}
-
-	if _, err := Compile(pattern, caseInsensitive); err != nil {
-		return Analysis{}, err
-	}
 	maxBytes, unbounded, boundary, err := maximumMatchBytes(expr, caseInsensitive)
 	if err != nil {
+		// Escaped punctuation and octal escapes may look like unsupported
+		// extensions. Only refine the diagnostic when the parser rejects them.
+		if strings.Contains(expr, "(?<=") || strings.Contains(expr, "(?<!") {
+			return Analysis{}, errors.New("lookbehind is not supported by Go regular expressions")
+		}
+		if strings.Contains(expr, `\k<`) || strings.Contains(expr, `\g<`) || hasNumericBackreference(expr) {
+			return Analysis{}, errors.New("backreferences are not supported by Go regular expressions")
+		}
 		return Analysis{}, err
 	}
 	if maxMatchWindow > 0 {
@@ -86,18 +92,22 @@ func Analyze(pattern []byte, caseInsensitive bool, maxMatchWindow int) (Analysis
 // provably contained by maxMatchWindow. Exact chunked operations must use this
 // entry point; unsupported patterns fail before source reads or output creation.
 func CompileBounded(pattern []byte, caseInsensitive bool, maxMatchWindow int) (*regexp.Regexp, Analysis, error) {
-	if maxMatchWindow <= 0 {
-		return nil, Analysis{}, errors.New("regex match window must be positive")
-	}
-	if maxMatchWindow > MaxExactMatchWindowBytes {
-		return nil, Analysis{}, fmt.Errorf("%w: match window %d exceeds %d bytes", ErrRegexResourceLimit, maxMatchWindow, MaxExactMatchWindowBytes)
-	}
-	analysis, err := Analyze(pattern, caseInsensitive, maxMatchWindow)
+	analysis, err := boundedWidth(pattern, caseInsensitive, maxMatchWindow)
 	if err != nil {
 		return nil, Analysis{}, err
 	}
 	re, err := Compile(pattern, caseInsensitive)
 	return re, analysis, err
+}
+
+func boundedWidth(pattern []byte, caseInsensitive bool, maxMatchWindow int) (Analysis, error) {
+	if maxMatchWindow <= 0 {
+		return Analysis{}, errors.New("regex match window must be positive")
+	}
+	if maxMatchWindow > MaxExactMatchWindowBytes {
+		return Analysis{}, fmt.Errorf("%w: match window %d exceeds %d bytes", ErrRegexResourceLimit, maxMatchWindow, MaxExactMatchWindowBytes)
+	}
+	return analyzeWidth(pattern, caseInsensitive, maxMatchWindow)
 }
 
 // ValidateCompiledBounded applies the same exactness proof to an already
@@ -122,9 +132,12 @@ func CompiledMatchWindow(re *regexp.Regexp, maxMatchWindow int) (int, error) {
 	if len(expression) > MaxPatternBytes {
 		return 0, fmt.Errorf("%w: pattern has %d bytes, maximum is %d", ErrRegexResourceLimit, len(expression), MaxPatternBytes)
 	}
-	_, analysis, err := CompileBounded([]byte(expression), folded, maxMatchWindow)
+	analysis, err := boundedWidth([]byte(expression), folded, maxMatchWindow)
 	if err != nil {
 		return 0, err
+	}
+	if regexMatchesEmptyText(re) {
+		return 0, errors.New("regex must not match empty text")
 	}
 	return max(1, int(analysis.MaxMatchBytes)), nil
 }

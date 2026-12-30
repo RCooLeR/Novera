@@ -31,6 +31,11 @@ func (d *FileDocument) AlignTextOffsetBackward(offset int64) (int64, error) {
 
 	switch d.meta.Encoding {
 	case "UTF-16LE", "UTF-16BE":
+		// A dangling byte renders as U+FFFD. Its end is a valid viewport
+		// boundary even though it is not aligned to a complete code unit.
+		if offset == d.size {
+			return offset, nil
+		}
 		if offset < 2 && d.size >= 2 {
 			return 0, nil
 		}
@@ -164,7 +169,10 @@ func (d *FileDocument) AlignedWindowStart(requested int64, maxLookback int64) (s
 	if err != nil {
 		return 0, false, err
 	}
-	return start, true, nil
+	// A jump can land on the LF of a long line. Its start must also be a
+	// valid exclusive end for the previous page.
+	start, err = d.AlignViewportBreak(start, false)
+	return start, true, err
 }
 
 // StartsInsideLine reports whether offset is not BOF or immediately after a

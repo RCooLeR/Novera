@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -48,6 +49,103 @@ func TestSQLiteRejectsRelativeProfilePathBeforeSaving(t *testing.T) {
 	}
 	if _, err := os.Stat(svc.path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rejecting a relative path changed the saved profiles: %v", err)
+	}
+}
+
+func TestSQLiteVirtualTablesRemainQueryableAndReadOnly(t *testing.T) {
+	path := seedSQLite(t)
+	seed, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seed.Exec(`CREATE VIRTUAL TABLE search USING fts5(body); INSERT INTO search VALUES ('synthetic text'); CREATE VIRTUAL TABLE bounds USING rtree(id, lo, hi); INSERT INTO bounds VALUES (7, 1, 9);`); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{profiles: []Profile{{ID: "local", Kind: "sqlite", File: path}}}
+	for _, tc := range []struct{ query, want string }{
+		{`SELECT body FROM search`, "synthetic text"},
+		{`SELECT body FROM search WHERE search MATCH 'synthetic'`, "synthetic text"},
+		{`SELECT id FROM bounds WHERE lo <= 2 AND hi >= 2`, "7"},
+	} {
+		result, err := svc.Query(t.Context(), "local", tc.query, 10)
+		if err != nil || len(result.Rows) != 1 || result.Rows[0][0] != tc.want {
+			t.Fatalf("virtual query %q = %+v, %v", tc.query, result, err)
+		}
+	}
+	for _, query := range []string{`INSERT INTO bounds VALUES (8, 1, 2)`, `DELETE FROM search`, `PRAGMA data_version=1`, `ATTACH ':memory:' AS other`} {
+		if _, err := svc.Query(t.Context(), "local", query, 10); err == nil {
+			t.Fatalf("mutation was accepted: %s", query)
+		}
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("virtual table browsing changed database bytes")
+	}
+}
+
+func TestSQLiteIncompleteWALSetIsRefusedWithoutCreatingSidecars(t *testing.T) {
+	path := seedSQLite(t)
+	seed, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seed.Exec(`PRAGMA journal_mode=WAL; INSERT INTO users VALUES (3, 'Synthetic');`); err != nil {
+		_ = seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("seed retained sidecar %s: %v", suffix, err)
+		}
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{profiles: []Profile{{ID: "local", Kind: "sqlite", File: path}}}
+	result, err := svc.TestProfile(t.Context(), "local")
+	if err != nil || result.OK || !strings.Contains(result.Message, "sidecar") {
+		t.Fatalf("WAL test result = %+v, %v", result, err)
+	}
+	if _, err := svc.Query(t.Context(), "local", "SELECT * FROM users", 10); err == nil || !strings.Contains(err.Error(), "sidecar") {
+		t.Fatalf("incomplete WAL query = %v", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("browsing created sidecar %s: %v", suffix, err)
+		}
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("refused WAL inspection changed database bytes")
+	}
+}
+
+func TestSQLiteCompleteLiveWALSetRemainsReadable(t *testing.T) {
+	path := seedSQLite(t)
+	seed, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seed.Close()
+	if _, err := seed.Exec(`PRAGMA journal_mode=WAL; INSERT INTO users VALUES (3, 'Synthetic');`); err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{profiles: []Profile{{ID: "local", Kind: "sqlite", File: path}}}
+	result, err := svc.Query(t.Context(), "local", "SELECT name FROM users WHERE id=3", 10)
+	if err != nil || len(result.Rows) != 1 || result.Rows[0][0] != "Synthetic" {
+		t.Fatalf("live WAL query = %+v, %v", result, err)
 	}
 }
 

@@ -175,7 +175,7 @@ type sqlSegment struct {
 // splitSQLSegments marks strings and comments as protected data. Backtick
 // identifiers deliberately remain code because MySQL dump clauses and database
 // qualifiers use them.
-func splitSQLSegments(line string, state *dumpLexState) ([]sqlSegment, string) {
+func splitSQLSegments(line string, state *dumpLexState) ([]sqlSegment, string, error) {
 	segments := make([]sqlSegment, 0, 8)
 	var codeOnly strings.Builder
 	appendSegment := func(text string, code bool) {
@@ -186,7 +186,7 @@ func splitSQLSegments(line string, state *dumpLexState) ([]sqlSegment, string) {
 		if code {
 			codeOnly.WriteString(text)
 		} else {
-			for range text {
+			for range len(text) {
 				codeOnly.WriteByte(' ')
 			}
 		}
@@ -238,6 +238,19 @@ func splitSQLSegments(line string, state *dumpLexState) ([]sqlSegment, string) {
 
 		start := i
 		for i < len(line) {
+			if line[i] == '`' {
+				end := strings.IndexByte(line[i+1:], '`')
+				if end < 0 {
+					return nil, "", errors.New("dump cleanup requires single-line backtick identifiers")
+				}
+				// Doubled backticks close and immediately reopen a quoted span.
+				i += end + 2
+				continue
+			}
+			if line[i] == ';' {
+				appendSegment(line[start:i+1], true)
+				return segments, codeOnly.String(), nil
+			}
 			if strings.HasPrefix(line[i:], "/*") || strings.HasPrefix(line[i:], "--") || line[i] == '#' || line[i] == '\'' || line[i] == '"' {
 				break
 			}
@@ -248,11 +261,13 @@ func splitSQLSegments(line string, state *dumpLexState) ([]sqlSegment, string) {
 			break
 		}
 		switch {
+		case strings.HasPrefix(line[i:], "/*!"), strings.HasPrefix(line[i:], "/*M!"), strings.HasPrefix(line[i:], "/*m!"):
+			return nil, "", errors.New("unsupported executable SQL comment; only standalone session and table key directives can be cleaned")
 		case strings.HasPrefix(line[i:], "/*"):
 			state.inBlockComment = true
 		case strings.HasPrefix(line[i:], "--"), line[i] == '#':
 			appendSegment(line[i:], false)
-			return segments, codeOnly.String()
+			return segments, codeOnly.String(), nil
 		case line[i] == '\'' || line[i] == '"':
 			state.quote = line[i]
 			state.escaped = false
@@ -261,19 +276,41 @@ func splitSQLSegments(line string, state *dumpLexState) ([]sqlSegment, string) {
 			continue
 		}
 	}
-	return segments, codeOnly.String()
+	return segments, codeOnly.String(), nil
 }
 
 func transformSQLLine(line string, state *dumpLexState, t DumpTransform, reUse, reQual, reRemaining *regexp.Regexp, count *int) (string, error) {
-	segments, codeOnly := splitSQLSegments(line, state)
+	if state.quote == 0 && !state.inBlockComment && !state.tableDDL && cleanupDirective(line) {
+		if reRemaining != nil && reRemaining.MatchString(line) {
+			return "", errors.New("cannot rename a database inside an executable SQL comment")
+		}
+		return line, nil
+	}
+	var out strings.Builder
+	out.Grow(len(line))
+	for line != "" {
+		segments, code, err := splitSQLSegments(line, state)
+		if err != nil {
+			return "", err
+		}
+		if err := transformSQLSegments(&out, segments, code, state, t, reUse, reQual, reRemaining, count); err != nil {
+			return "", err
+		}
+		line = line[len(code):]
+	}
+	return out.String(), nil
+}
+
+func transformSQLSegments(out *strings.Builder, segments []sqlSegment, codeOnly string, state *dumpLexState, t DumpTransform, reUse, reQual, reRemaining *regexp.Regexp, count *int) error {
 	trimmedCode := strings.TrimSpace(codeOnly)
+	if unsupportedCleanup.MatchString(trimmedCode) {
+		return errors.New("dump cleanup requires plain MySQL statements with default string escapes")
+	}
 	if !state.tableDDL && reTableDDL.MatchString(trimmedCode) {
 		state.tableDDL = true
 	}
 	createStatement := reCreateStmt.MatchString(trimmedCode)
 
-	var out strings.Builder
-	out.Grow(len(line))
 	for _, segment := range segments {
 		text := segment.text
 		if segment.code {
@@ -297,19 +334,33 @@ func transformSQLLine(line string, state *dumpLexState, t DumpTransform, reUse, 
 			}
 		}
 		if segment.code && t.RemoveDefiner && reRemainingDefiner.MatchString(text) {
-			return "", errors.New("unsupported DEFINER syntax. Use a single CREATE line with a bare or backtick-quoted account")
+			return errors.New("unsupported DEFINER syntax. Use a single CREATE line with a bare or backtick-quoted account")
 		}
 		if segment.code && reRemaining != nil && reRemaining.MatchString(text) {
-			return "", errors.New("unresolved source database name. Use backtick-quoted names and keep database clauses on one line")
+			return errors.New("unresolved source database name. Use backtick-quoted names and keep database clauses on one line")
 		}
 		out.WriteString(text)
 	}
-	if strings.Contains(codeOnly, ";") {
+	if strings.HasSuffix(codeOnly, ";") {
 		state.tableDDL = false
 		state.tableDefinition = false
 		state.depth = 0
 	}
-	return out.String(), nil
+	return nil
+}
+
+var (
+	unsupportedCleanup = regexp.MustCompile("(?i)^(?:COPY|DELIMITER)\\b")
+	cleanupSession     = regexp.MustCompile("(?i)^/\\*![0-9]{5,6}\\s+SET\\s+[^;]+\\*/\\s*;$")
+	cleanupKeys        = regexp.MustCompile("(?i)^/\\*![0-9]{5,6}\\s+ALTER\\s+TABLE\\s+(?:[a-z0-9_$]+|\x60(?:[^\x60]|\x60\x60)+\x60)\\s+(?:ENABLE|DISABLE)\\s+KEYS\\s*\\*/\\s*;$")
+)
+
+func cleanupDirective(line string) bool {
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "/*!") || len(line) > 4096 || strings.Count(line, "*/") != 1 || strings.Count(line, "/*") != 1 {
+		return false
+	}
+	return cleanupSession.MatchString(line) || cleanupKeys.MatchString(line)
 }
 
 // Rewrite only table options after the CREATE definition's closing parenthesis.
@@ -391,8 +442,11 @@ func TransformDumpContext(ctx context.Context, r io.Reader, w io.Writer, t DumpT
 			if !utf8.ValidString(line) || strings.ContainsRune(line, 0) || strings.Contains(strings.TrimSuffix(line, "\r\n"), "\r") {
 				return DumpTransformSummary{}, errors.New("dump cleanup requires UTF-8 text and LF or CRLF endings")
 			}
-			if strings.Contains(line, "/*!") || strings.Contains(strings.ToUpper(line), "/*M!") {
-				return DumpTransformSummary{}, errors.New("dump cleanup cannot safely rewrite executable comments; export plain SQL first")
+			if in == int64(len(line)) && strings.HasPrefix(line, "\ufeff") {
+				if _, err := bw.WriteString("\ufeff"); err != nil {
+					return DumpTransformSummary{}, err
+				}
+				line = strings.TrimPrefix(line, "\ufeff")
 			}
 			if lex.quote == 0 && !lex.inBlockComment {
 				trimmed := strings.ToUpper(strings.TrimSpace(line))

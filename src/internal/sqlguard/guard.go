@@ -58,11 +58,29 @@ func dashComment(runes []rune, index int, kind string) bool {
 	return kind != "mysql" || index+2 == len(runes) || runes[index+2] <= ' ' || runes[index+2] == 127
 }
 
+// Both passes must stop at the same delimiter as the database. Only
+// PostgreSQL treats an inner slash-star as the start of another comment.
+func blockCommentEnd(runes []rune, start int, kind string) int {
+	depth := 1
+	for i := start + 2; i+1 < len(runes); i++ {
+		if runes[i] == '*' && runes[i+1] == '/' {
+			depth--
+			i++
+			if depth == 0 {
+				return i
+			}
+		} else if kind == "postgres" && runes[i] == '/' && runes[i+1] == '*' {
+			depth++
+			i++
+		}
+	}
+	return len(runes)
+}
+
 func stripComments(query, kind string) string {
 	runes := []rune(query)
 	var builder strings.Builder
 	lineComment := false
-	blockCommentDepth := 0
 	inSingleQuote := false
 	inDoubleQuote := false
 	inBacktickQuote := false
@@ -75,21 +93,6 @@ func stripComments(query, kind string) string {
 			if current == '\n' {
 				lineComment = false
 				builder.WriteRune(current)
-			}
-			continue
-		}
-		if blockCommentDepth > 0 {
-			if current == '/' && index+1 < len(runes) && runes[index+1] == '*' {
-				blockCommentDepth++
-				index++
-				continue
-			}
-			if current == '*' && index+1 < len(runes) && runes[index+1] == '/' {
-				blockCommentDepth--
-				index++
-				if blockCommentDepth == 0 {
-					builder.WriteRune(' ')
-				}
 			}
 			continue
 		}
@@ -169,8 +172,8 @@ func stripComments(query, kind string) string {
 			builder.WriteRune(current)
 		case '/':
 			if index+1 < len(runes) && runes[index+1] == '*' {
-				blockCommentDepth = 1
-				index++
+				index = blockCommentEnd(runes, index, kind)
+				builder.WriteRune(' ')
 				continue
 			}
 			builder.WriteRune(current)
@@ -227,7 +230,6 @@ func analyze(query, kind string) analysis {
 	lastTokenIndex := -1
 	afterTokenOnlySpace := false
 	lineComment := false
-	blockCommentDepth := 0
 	inSingleQuote := false
 	inDoubleQuote := false
 	inBacktickQuote := false
@@ -261,18 +263,6 @@ func analyze(query, kind string) analysis {
 		if lineComment {
 			if current == '\n' {
 				lineComment = false
-			}
-			continue
-		}
-		if blockCommentDepth > 0 {
-			if current == '/' && index+1 < len(runes) && runes[index+1] == '*' {
-				blockCommentDepth++
-				index++
-				continue
-			}
-			if current == '*' && index+1 < len(runes) && runes[index+1] == '/' {
-				blockCommentDepth--
-				index++
 			}
 			continue
 		}
@@ -361,8 +351,7 @@ func analyze(query, kind string) analysis {
 		case '/':
 			if index+1 < len(runes) && runes[index+1] == '*' {
 				flushToken()
-				blockCommentDepth = 1
-				index++
+				index = blockCommentEnd(runes, index, kind)
 				continue
 			}
 			flushToken()

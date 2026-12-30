@@ -42,6 +42,7 @@ type VisibleLineOptions struct {
 
 // Metadata describes detected file properties.
 type Metadata struct {
+	automaticViewerFallback      bool
 	Path                         string
 	Size                         int64
 	Encoding                     string

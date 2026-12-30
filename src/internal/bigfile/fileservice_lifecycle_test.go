@@ -193,7 +193,7 @@ func TestClosingToolsPreservesViewerAndStagedEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 	prepareEditSessionForTest(t, service, viewer.FileID)
-	if _, err := service.StageEdit(viewer.FileID, 7, 1, "2"); err != nil {
+	if _, err := service.StageEdit(viewer.FileID, 7, 1, "2", editRevisionForTest(service, viewer.FileID)); err != nil {
 		t.Fatal(err)
 	}
 	tools, err := service.OpenFile(path)
@@ -209,10 +209,10 @@ func TestClosingToolsPreservesViewerAndStagedEdits(t *testing.T) {
 	if window, err := service.GetEditWindow(viewer.FileID, 0, 0); err != nil || window.Text != "SELECT 2;\n" {
 		t.Fatalf("staged window after tools close = %q, %v", window.Text, err)
 	}
-	if _, err := service.StageEdit(viewer.FileID, 7, 1, "3"); err != nil {
+	if _, err := service.StageEdit(viewer.FileID, 7, 1, "3", editRevisionForTest(service, viewer.FileID)); err != nil {
 		t.Fatalf("viewer lost its edit reservation: %v", err)
 	}
-	if _, err := service.DiscardEdits(viewer.FileID); err != nil {
+	if _, err := service.DiscardEdits(viewer.FileID, editRevisionForTest(service, viewer.FileID)); err != nil {
 		t.Fatalf("confirmed discard failed: %v", err)
 	}
 	if err := service.CloseFile(viewer.FileID); err != nil {
@@ -447,7 +447,7 @@ func TestFirstEditFingerprintIsJobOwnedAndCancellable(t *testing.T) {
 	if state.EditCount != 0 {
 		t.Fatalf("canceled preparation installed edits: %+v", state)
 	}
-	if _, err := service.StageEdit(meta.FileID, 0, 5, "ALPHA"); !errors.Is(err, ErrEditPreparationRequired) {
+	if _, err := service.StageEdit(meta.FileID, 0, 5, "ALPHA", editRevisionForTest(service, meta.FileID)); !errors.Is(err, ErrEditPreparationRequired) {
 		t.Fatalf("StageEdit after canceled prepare = %v, want ErrEditPreparationRequired", err)
 	}
 }
@@ -465,7 +465,7 @@ func TestSaveCopyUsesPreparedGenerationAndRejectsRestoredMetadataRewrite(t *test
 		t.Fatal(err)
 	}
 	prepareEditSessionForTest(t, service, meta.FileID)
-	if _, err := service.StageEdit(meta.FileID, 6, 5, "delta"); err != nil {
+	if _, err := service.StageEdit(meta.FileID, 6, 5, "delta", editRevisionForTest(service, meta.FileID)); err != nil {
 		t.Fatal(err)
 	}
 	stateBefore, err := service.GetStagingState(meta.FileID)
@@ -486,7 +486,7 @@ func TestSaveCopyUsesPreparedGenerationAndRejectsRestoredMetadataRewrite(t *test
 	if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rejected SaveCopy destination state = %v, want absent", err)
 	}
-	if _, err := service.StageEdit(meta.FileID, 0, 5, "omega"); !errors.Is(err, manualedit.ErrSessionSourceChanged) {
+	if _, err := service.StageEdit(meta.FileID, 0, 5, "omega", editRevisionForTest(service, meta.FileID)); !errors.Is(err, manualedit.ErrSessionSourceChanged) {
 		t.Fatalf("later StageEdit error = %v, want prepared-generation rejection", err)
 	}
 	stateAfter, err := service.GetStagingState(meta.FileID)
@@ -507,19 +507,19 @@ func TestStageEditRequiresExplicitPreparationAndCleanReleaseIsNonDestructive(t *
 	}
 	t.Cleanup(func() { _ = service.CloseFile(meta.FileID) })
 
-	if _, err := service.StageEdit(meta.FileID, 0, 5, "ALPHA"); !errors.Is(err, ErrEditPreparationRequired) {
+	if _, err := service.StageEdit(meta.FileID, 0, 5, "ALPHA", editRevisionForTest(service, meta.FileID)); !errors.Is(err, ErrEditPreparationRequired) {
 		t.Fatalf("unprepared StageEdit error = %v, want ErrEditPreparationRequired", err)
 	}
 	prepareEditSessionForTest(t, service, meta.FileID)
 	if state, err := service.ReleaseCleanEditSession(meta.FileID); err != nil || state.EditCount != 0 {
 		t.Fatalf("clean release = %+v, %v", state, err)
 	}
-	if _, err := service.StageEdit(meta.FileID, 0, 5, "ALPHA"); !errors.Is(err, ErrEditPreparationRequired) {
+	if _, err := service.StageEdit(meta.FileID, 0, 5, "ALPHA", editRevisionForTest(service, meta.FileID)); !errors.Is(err, ErrEditPreparationRequired) {
 		t.Fatalf("StageEdit after clean release error = %v", err)
 	}
 
 	prepareEditSessionForTest(t, service, meta.FileID)
-	if _, err := service.StageEdit(meta.FileID, 0, 5, "ALPHA"); err != nil {
+	if _, err := service.StageEdit(meta.FileID, 0, 5, "ALPHA", editRevisionForTest(service, meta.FileID)); err != nil {
 		t.Fatal(err)
 	}
 	before, err := service.GetStagingState(meta.FileID)
@@ -546,25 +546,32 @@ func TestDiscardEditsSerializesWithInFlightStageEdit(t *testing.T) {
 
 	for iteration := 0; iteration < 64; iteration++ {
 		prepareEditSessionForTest(t, service, meta.FileID)
+		revision := editRevisionForTest(service, meta.FileID)
 		start := make(chan struct{})
 		stageDone := make(chan error, 1)
 		discardDone := make(chan error, 1)
 		go func() {
 			<-start
-			_, err := service.StageEdit(meta.FileID, 0, 5, "ALPHA")
+			_, err := service.StageEdit(meta.FileID, 0, 5, "ALPHA", revision)
 			stageDone <- err
 		}()
 		go func() {
 			<-start
-			_, err := service.DiscardEdits(meta.FileID)
+			_, err := service.DiscardEdits(meta.FileID, revision)
 			discardDone <- err
 		}()
 		close(start)
 
-		if err := <-stageDone; err != nil && !errors.Is(err, ErrEditPreparationRequired) {
-			t.Fatalf("iteration %d StageEdit: %v", iteration, err)
+		stageErr, discardErr := <-stageDone, <-discardDone
+		if stageErr == nil {
+			if !errors.Is(discardErr, ErrStagedVersionChanged) {
+				t.Fatalf("iteration %d stale discard: %v", iteration, discardErr)
+			}
+			_, discardErr = service.DiscardEdits(meta.FileID, editRevisionForTest(service, meta.FileID))
+		} else if !errors.Is(stageErr, ErrEditPreparationRequired) {
+			t.Fatalf("iteration %d StageEdit: %v", iteration, stageErr)
 		}
-		if err := <-discardDone; err != nil {
+		if err := discardErr; err != nil {
 			t.Fatalf("iteration %d DiscardEdits: %v", iteration, err)
 		}
 		state, err := service.GetStagingState(meta.FileID)
@@ -628,7 +635,7 @@ func TestStageEditStrictRequestAndAuthenticatedRangeValidation(t *testing.T) {
 		{"invalid UTF-8", 0, 0, string([]byte{0xff}), ErrFileNotEditable},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if _, err := service.StageEdit(meta.FileID, test.start, test.length, test.text); !errors.Is(err, test.wantErr) {
+			if _, err := service.StageEdit(meta.FileID, test.start, test.length, test.text, editRevisionForTest(service, meta.FileID)); !errors.Is(err, test.wantErr) {
 				t.Fatalf("StageEdit error = %v, want %v", err, test.wantErr)
 			}
 		})
@@ -646,7 +653,7 @@ func TestStageEditStrictRequestAndAuthenticatedRangeValidation(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = service.CloseFile(lateMeta.FileID) })
 	prepareEditSessionForTest(t, service, lateMeta.FileID)
-	if _, err := service.StageEdit(lateMeta.FileID, 1<<20+2, 1, "x"); !errors.Is(err, ErrFileNotEditable) {
+	if _, err := service.StageEdit(lateMeta.FileID, 1<<20+2, 1, "x", editRevisionForTest(service, lateMeta.FileID)); !errors.Is(err, ErrFileNotEditable) {
 		t.Fatalf("authenticated CR range error = %v, want ErrFileNotEditable", err)
 	}
 }
@@ -659,7 +666,7 @@ func TestSaveCopyDialogApprovalRejectsChangedOrRepreparedSession(t *testing.T) {
 		{
 			name: "revision changed",
 			mutate: func(t *testing.T, service *FileService, fileID string) {
-				if _, err := service.StageEdit(fileID, 0, 5, "OMEGA"); err != nil {
+				if _, err := service.StageEdit(fileID, 0, 5, "OMEGA", editRevisionForTest(service, fileID)); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -667,11 +674,11 @@ func TestSaveCopyDialogApprovalRejectsChangedOrRepreparedSession(t *testing.T) {
 		{
 			name: "discarded and reprepared",
 			mutate: func(t *testing.T, service *FileService, fileID string) {
-				if _, err := service.DiscardEdits(fileID); err != nil {
+				if _, err := service.DiscardEdits(fileID, editRevisionForTest(service, fileID)); err != nil {
 					t.Fatal(err)
 				}
 				prepareEditSessionForTest(t, service, fileID)
-				if _, err := service.StageEdit(fileID, 0, 5, "ALPHA"); err != nil {
+				if _, err := service.StageEdit(fileID, 0, 5, "ALPHA", editRevisionForTest(service, fileID)); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -687,7 +694,7 @@ func TestSaveCopyDialogApprovalRejectsChangedOrRepreparedSession(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = service.CloseFile(meta.FileID) })
 			prepareEditSessionForTest(t, service, meta.FileID)
-			if _, err := service.StageEdit(meta.FileID, 0, 5, "ALPHA"); err != nil {
+			if _, err := service.StageEdit(meta.FileID, 0, 5, "ALPHA", editRevisionForTest(service, meta.FileID)); err != nil {
 				t.Fatal(err)
 			}
 
@@ -742,7 +749,7 @@ func TestDiffWindowMapsLengthChangingEditsToOriginalCoordinates(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = service.CloseFile(meta.FileID) })
 			prepareEditSessionForTest(t, service, meta.FileID)
-			if _, err := service.StageEdit(meta.FileID, 6, int64(len("bravo\n")), test.replacement); err != nil {
+			if _, err := service.StageEdit(meta.FileID, 6, int64(len("bravo\n")), test.replacement, editRevisionForTest(service, meta.FileID)); err != nil {
 				t.Fatal(err)
 			}
 			window, err := service.GetDiffWindow(meta.FileID, 0, 1024)

@@ -85,8 +85,12 @@ func TestSQLServiceExactRegionsExcludeUnrelatedDML(t *testing.T) {
 	sqlSaveDialog = func(string, string) (string, error) { return outputPath, nil }
 	t.Cleanup(func() { sqlSaveDialog = previousDialog })
 
-	if _, err := service.SqlExtractTableViaDialog(meta.FileID, "records"); err != nil {
+	result, err := service.SqlExtractTableViaDialog(meta.FileID, "records")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(result.Note, "ALTER") || !strings.Contains(result.Note, "UPDATE, DELETE") {
+		t.Fatalf("known losses missing from %q", result.Note)
 	}
 	got, err := os.ReadFile(outputPath)
 	if err != nil {
@@ -95,13 +99,16 @@ func TestSQLServiceExactRegionsExcludeUnrelatedDML(t *testing.T) {
 	want := "CREATE TABLE `records` (`id` int);\n" +
 		"INSERT INTO `records` VALUES (1);\n" +
 		"REPLACE INTO `records` VALUES (2);"
-	_, statements, ok := strings.Cut(string(got), "and triggers are omitted.\n")
-	if !ok || !strings.Contains(string(got), "TIME_ZONE") || statements != want {
+	header, ok := strings.CutSuffix(string(got), want)
+	if !strings.Contains(header, "UPDATE, DELETE") || !strings.Contains(header, "dump contains ALTER") {
+		t.Fatalf("missing dump warnings: %s", header)
+	}
+	if !ok || !strings.Contains(header, "TIME_ZONE") {
 		t.Fatalf("exact-region table output = %q, want %q", got, want)
 	}
-	for _, excluded := range []string{"SET NAMES", "UPDATE", "DELETE", "ALTER TABLE"} {
-		if strings.Contains(statements, excluded) {
-			t.Fatalf("exact-region output retained unrelated %s statement", excluded)
+	for line := range strings.Lines(header) {
+		if !strings.HasPrefix(line, "-- ") {
+			t.Fatalf("unexpected statement before exact output: %q", line)
 		}
 	}
 }

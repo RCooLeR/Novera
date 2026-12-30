@@ -25,8 +25,8 @@ export function approvalIntentPages(raw: string, pageChars = APPROVAL_INTENT_PAG
 // Show directional controls, zero-width characters and non-printing bytes
 // explicitly, but retain line breaks and tabs in editable text and patches.
 export function visibleApprovalText(value: string): string {
-  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) => {
-    if (character === "\n" || character === "\t") return character;
+  return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\p{Zs}\u2800]/gu, (character) => {
+    if (character === " " || character === "\n" || character === "\t") return character;
     return "⟦U+" + character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0") + "⟧";
   });
 }
@@ -69,7 +69,10 @@ function actionFields(tool: string, args: Record<string, unknown>): ApprovalFiel
       break;
     case "db_query":
       add("connectionId", "Connection");
-      add("limit", "Row limit");
+      add("sql", "SQL");
+      break;
+    case "db_list_tables":
+      add("connectionId", "Connection");
       break;
     case "create_artifact":
       add("title", "Title");
@@ -95,6 +98,14 @@ export function approvalReview(msg: ChatMsg) {
         fields.push({ label: "File · " + resource.state, value: resource.path });
         if (typeof resource.linkTarget === "string") fields.push({ label: "Link target", value: resource.linkTarget });
       }
+    }
+    if (intent.database !== undefined) {
+      const database = intent.database;
+      if (!record(database) || typeof database.name !== "string" || typeof database.kind !== "string" ||
+        (database.rowLimit !== undefined && (typeof database.rowLimit !== "number" ||
+          !Number.isSafeInteger(database.rowLimit) || database.rowLimit < 1))) return null;
+      fields.push({ label: "Database", value: database.name }, { label: "Database type", value: database.kind });
+      if (database.rowLimit !== undefined) fields.push({ label: "Row limit", value: String(database.rowLimit) });
     }
     if (typeof intent.rollback === "string") fields.push({ label: "Undo", value: intent.rollback });
     fields.push(...actionFields(msg.tool, intent.args));

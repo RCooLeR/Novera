@@ -3,7 +3,9 @@
 package artifacts
 
 import (
+	"os"
 	"path/filepath"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -15,11 +17,8 @@ func canonicalRegistryRoot(path string) (string, error) {
 	return filepath.Clean(path), nil
 }
 
-// registryPathLinkStatus checks Windows reparse metadata directly. Calling
-// filepath.EvalSymlinks on an ordinary private metadata directory can fail with
-// ERROR_ACCESS_DENIED under race-instrumented processes, while file attributes
-// are both sufficient for this boundary and work without opening a directory
-// handle.
+// Read reparse metadata without following the entry. Only Cloud Files tags are
+// accepted as ordinary sync metadata; links and unknown tags stay fail-closed.
 func registryPathLinkStatus(path string) (resolved string, linked bool, err error) {
 	ptr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
@@ -29,5 +28,36 @@ func registryPathLinkStatus(path string) (resolved string, linked bool, err erro
 	if err != nil {
 		return "", false, err
 	}
-	return path, attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
+	if attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+		return path, false, nil
+	}
+	var data windows.Win32finddata
+	handle, err := windows.FindFirstFile(ptr, &data)
+	if err != nil {
+		return "", false, err
+	}
+	defer windows.FindClose(handle)
+	return path, !cloudRegistryTag(data.Reserved0), nil
+}
+
+func registryRegularMode(mode os.FileMode) bool {
+	return (mode &^ os.ModeIrregular).IsRegular()
+}
+
+func registryOpenedRegular(file *os.File, info os.FileInfo) bool {
+	if !registryRegularMode(info.Mode()) {
+		return false
+	}
+	var tag struct {
+		attributes uint32
+		reparseTag uint32
+	}
+	if err := windows.GetFileInformationByHandleEx(windows.Handle(file.Fd()), windows.FileAttributeTagInfo,
+		(*byte)(unsafe.Pointer(&tag)), uint32(unsafe.Sizeof(tag))); err != nil {
+		return false
+	}
+	if tag.attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return cloudRegistryFileMode(info.Mode(), tag.reparseTag)
+	}
+	return info.Mode().IsRegular()
 }

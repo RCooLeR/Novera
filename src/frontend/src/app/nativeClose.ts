@@ -57,9 +57,7 @@ export async function handleNativeCloseRequest(
     return "error";
   }
 
-  if (hasUnsavedResources) {
-    dependencies.setStatus("Save or explicitly discard all unsaved changes before closing Novera.", "error");
-    return "blocked";
-  }
-  return "authorized";
+  // The host opens quit review on app:close-blocked. An extra error here
+  // can outlive the dialog or overwrite a newer save result.
+  return hasUnsavedResources ? "blocked" : "authorized";
 }

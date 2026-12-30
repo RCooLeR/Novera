@@ -29,20 +29,25 @@ type Progress struct {
 
 // Snapshot is a serializable representation of an index.
 type Snapshot struct {
-	EveryLines int64
-	Entries    []Entry
-	Lines      int64
-	Bytes      int64
-	Done       bool
+	// Supplemental anchors travel with in-process retry snapshots only.
+	// Serialized caches retain the strict, validated line-stride format.
+	byteEntries []Entry
+	EveryLines  int64
+	Entries     []Entry
+	Lines       int64
+	Bytes       int64
+	Done        bool
 }
 
 // Index is a sparse line index.
 // Store every Nth line to support approximate and later exact navigation.
 type Index struct {
 	EveryLines int64
+	byteStride int64
 
 	mu              sync.RWMutex
 	entries         []Entry
+	byteEntries     []Entry
 	priorityEntries []Entry
 	lines           int64
 	bytes           int64
@@ -75,8 +80,8 @@ func ValidateSnapshot(s Snapshot, sourceBytes int64) error {
 	if s.Lines > s.Bytes {
 		return errors.New("line index has more line breaks than source bytes")
 	}
-	if len(s.Entries) > MaxIndexEntries {
-		return fmt.Errorf("%w: %d > %d", ErrIndexEntryLimit, len(s.Entries), MaxIndexEntries)
+	if count := len(s.Entries) + len(s.byteEntries); count > MaxIndexEntries {
+		return fmt.Errorf("%w: %d > %d", ErrIndexEntryLimit, count, MaxIndexEntries)
 	}
 	if len(s.Entries) == 0 {
 		if s.Bytes == 0 && s.Lines == 0 {
@@ -122,11 +127,12 @@ func (idx *Index) RestoreSnapshot(s Snapshot) error {
 	}
 	entries := append([]Entry(nil), s.Entries...)
 	return idx.restoreSnapshotOwned(Snapshot{
-		EveryLines: s.EveryLines,
-		Entries:    entries,
-		Lines:      s.Lines,
-		Bytes:      s.Bytes,
-		Done:       s.Done,
+		byteEntries: append([]Entry(nil), s.byteEntries...),
+		EveryLines:  s.EveryLines,
+		Entries:     entries,
+		Lines:       s.Lines,
+		Bytes:       s.Bytes,
+		Done:        s.Done,
 	})
 }
 
@@ -149,6 +155,7 @@ func (idx *Index) RestoreSnapshotOwned(s Snapshot) error {
 func (idx *Index) restoreSnapshotOwned(s Snapshot) error {
 	idx.mu.Lock()
 	idx.entries = s.Entries
+	idx.byteEntries = s.byteEntries
 	idx.priorityEntries = nil
 	idx.lines = s.Lines
 	idx.bytes = s.Bytes
@@ -173,11 +180,12 @@ func (idx *Index) Snapshot() Snapshot {
 	entries := make([]Entry, len(idx.entries))
 	copy(entries, idx.entries)
 	return Snapshot{
-		EveryLines: idx.EveryLines,
-		Entries:    entries,
-		Lines:      idx.lines,
-		Bytes:      idx.bytes,
-		Done:       idx.done,
+		byteEntries: append([]Entry(nil), idx.byteEntries...),
+		EveryLines:  idx.EveryLines,
+		Entries:     entries,
+		Lines:       idx.lines,
+		Bytes:       idx.bytes,
+		Done:        idx.done,
 	}
 }
 
@@ -213,10 +221,30 @@ func (idx *Index) BuildWithEncoding(ctx context.Context, r io.Reader, encodingNa
 	var line int64
 	scanner := newlines.New(encodingName)
 
-	if !idx.tryAddExact(Entry{Line: 1, Offset: 0}) {
+	if !idx.addAnchor(Entry{Line: 1, Offset: 0}, true) {
 		return ErrIndexEntryLimit
 	}
 	var scanErr error
+	var lastAnchor int64
+	// Count down to the next regular anchor to avoid dividing on every
+	// short line. A byte anchor does not move the persisted line stride.
+	remaining := idx.EveryLines
+	recordBreak := func(br newlines.Break) bool {
+		line++
+		remaining--
+		regular := remaining == 0
+		if regular {
+			remaining = idx.EveryLines
+		} else if idx.byteStride == 0 || br.End-lastAnchor < idx.byteStride {
+			return true
+		}
+		if !idx.addAnchor(Entry{Line: line + 1, Offset: br.End}, regular) {
+			scanErr = ErrIndexEntryLimit
+			return false
+		}
+		lastAnchor = br.End
+		return true
+	}
 
 	for {
 		select {
@@ -228,16 +256,7 @@ func (idx *Index) BuildWithEncoding(ctx context.Context, r io.Reader, encodingNa
 		n, err := r.Read(buf)
 		if n > 0 {
 			part := buf[:n]
-			if !scanner.Scan(part, offset, func(br newlines.Break) bool {
-				line++
-				if line%idx.EveryLines == 0 {
-					if !idx.tryAddExact(Entry{Line: line + 1, Offset: br.End}) {
-						scanErr = ErrIndexEntryLimit
-						return false
-					}
-				}
-				return true
-			}) && scanErr == nil {
+			if !scanner.Scan(part, offset, recordBreak) && scanErr == nil {
 				return errors.New("line-index scan stopped unexpectedly")
 			}
 			if scanErr != nil {
@@ -248,16 +267,7 @@ func (idx *Index) BuildWithEncoding(ctx context.Context, r io.Reader, encodingNa
 		}
 
 		if errors.Is(err, io.EOF) {
-			if !scanner.Finish(func(br newlines.Break) bool {
-				line++
-				if line%idx.EveryLines == 0 {
-					if !idx.tryAddExact(Entry{Line: line + 1, Offset: br.End}) {
-						scanErr = ErrIndexEntryLimit
-						return false
-					}
-				}
-				return true
-			}) {
+			if !scanner.Finish(recordBreak) {
 				if scanErr != nil {
 					return scanErr
 				}
@@ -374,6 +384,9 @@ func (idx *Index) ApproxLineToOffset(line int64) (Entry, bool) {
 	defer idx.mu.RUnlock()
 
 	best, ok := floorEntryByLine(idx.entries, line)
+	if extra, found := floorEntryByLine(idx.byteEntries, line); found && (!ok || extra.Line > best.Line) {
+		best, ok = extra, true
+	}
 	priorityBest, priorityOK := floorEntryByLine(idx.priorityEntries, line)
 	switch {
 	case !ok && !priorityOK:
@@ -396,7 +409,7 @@ func (idx *Index) ApproxOffsetToLine(offset int64) (Entry, bool) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	best, ok := floorEntryByOffset(idx.entries, offset)
+	best, ok := idx.floorOffsetLocked(offset)
 	priorityBest, priorityOK := floorEntryByOffset(idx.priorityEntries, offset)
 	switch {
 	case !ok && !priorityOK:
@@ -407,6 +420,20 @@ func (idx *Index) ApproxOffsetToLine(offset int64) (Entry, bool) {
 		best = priorityBest
 	}
 
+	// A file-wide mean can put a long line past the next known line or
+	// even past EOF. Interpolate between the closest exact anchors.
+	var next Entry
+	for _, entries := range [][]Entry{idx.entries, idx.byteEntries} {
+		i := sort.Search(len(entries), func(i int) bool { return entries[i].Offset > offset })
+		if i < len(entries) && (next.Line == 0 || entries[i].Offset < next.Offset) {
+			next = entries[i]
+		}
+	}
+	if next.Line > best.Line && offset >= best.Offset {
+		fraction := float64(offset-best.Offset) / float64(next.Offset-best.Offset)
+		line := best.Line + int64(fraction*float64(next.Line-best.Line))
+		return Entry{Line: min(line, next.Line-1), Offset: offset}, true
+	}
 	estimated := best.Line
 	if idx.bytes > 0 && idx.lines > 0 && offset > best.Offset {
 		avgBytesPerLine := float64(idx.bytes) / float64(idx.lines+1)
@@ -414,10 +441,10 @@ func (idx *Index) ApproxOffsetToLine(offset int64) (Entry, bool) {
 			estimated += int64(float64(offset-best.Offset) / avgBytesPerLine)
 		}
 	}
-	if estimated < best.Line {
-		estimated = best.Line
+	if idx.done {
+		estimated = min(estimated, idx.lines+1)
 	}
-	return Entry{Line: estimated, Offset: offset}, true
+	return Entry{Line: max(estimated, best.Line), Offset: offset}, true
 }
 
 // FloorOffsetEntry returns the nearest exact sparse anchor at or before offset.
@@ -425,17 +452,29 @@ func (idx *Index) FloorOffsetEntry(offset int64) (Entry, bool) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	return floorEntryByOffset(idx.entries, offset)
+	return idx.floorOffsetLocked(offset)
 }
 
-func (idx *Index) tryAddExact(e Entry) bool {
+func (idx *Index) floorOffsetLocked(offset int64) (Entry, bool) {
+	best, ok := floorEntryByOffset(idx.entries, offset)
+	if extra, found := floorEntryByOffset(idx.byteEntries, offset); found && extra.Offset <= offset && (!ok || extra.Offset > best.Offset) {
+		return extra, true
+	}
+	return best, ok
+}
+
+func (idx *Index) addAnchor(e Entry, regular bool) bool {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	if len(idx.entries) >= MaxIndexEntries {
+	if len(idx.entries)+len(idx.byteEntries) >= MaxIndexEntries {
 		return false
 	}
-	insertEntry(&idx.entries, e)
+	if regular {
+		insertEntry(&idx.entries, e)
+	} else {
+		insertEntry(&idx.byteEntries, e)
+	}
 	return true
 }
 

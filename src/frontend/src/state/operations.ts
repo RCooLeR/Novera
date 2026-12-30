@@ -47,6 +47,9 @@ export function enqueueWatchOperation<T>(operation: () => Promise<T>): Promise<T
 // write to the old path.
 let fileOperationQueue: Promise<void> = Promise.resolve();
 export let workspaceFileStateGeneration = 0;
+export let workspacePathStateGeneration = 0;
+let pathMutationHistoryFloor = 0;
+const pathMutationHistory: { generation: number; oldRel: string; newRel?: string }[] = [];
 let fileMutationHistoryFloor = 0;
 const fileMutationHistory: { generation: number; oldRel: string; newRel?: string }[] = [];
 const activeFileMutationPaths = new Map<string, { workspaceInstanceId: number; rel: string; refs: number }>();
@@ -78,6 +81,19 @@ export function enqueueFileOperation<T>(operation: () => Promise<T>): Promise<T>
 }
 
 export function recordFileStateMutation(oldRel: string, newRel?: string): number {
+  const pathGeneration = ++workspacePathStateGeneration;
+  pathMutationHistory.push({ generation: pathGeneration, oldRel, newRel });
+  if (pathMutationHistory.length > 256) pathMutationHistoryFloor = pathMutationHistory.shift()!.generation;
+  return recordFileContentMutation(oldRel, newRel);
+}
+
+export function pathStructureChangedSince(generation: number, path: string): boolean {
+  if (generation < pathMutationHistoryFloor) return true;
+  return pathMutationHistory.some((mutation) => mutation.generation > generation &&
+    (pathAtOrBelow(path, mutation.oldRel) || (!!mutation.newRel && pathAtOrBelow(path, mutation.newRel))));
+}
+
+export function recordFileContentMutation(oldRel: string, newRel?: string): number {
   const generation = ++workspaceFileStateGeneration;
   fileMutationHistory.push({ generation, oldRel, newRel });
   if (fileMutationHistory.length > 256) {

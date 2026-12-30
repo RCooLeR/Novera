@@ -26,6 +26,7 @@ export {
     JobSnapshot,
     LineResolution,
     MatchWindow,
+    RetainedEdit,
     SaveResult,
     SearchAllHit,
     SearchAllResult,

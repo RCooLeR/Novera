@@ -10,7 +10,7 @@ import (
 
 func TestAnalyzeValuesKeepHazardsAndMetadata(t *testing.T) {
 	const row = "(1,'INSERT INTO hidden; ''quotes'' \\' escape',-3.5),\r\n"
-	prefix := "INSERT INTO logs VALUES\n" + strings.Repeat(row, 24) + "(0,'MySQL dump',2)"
+	prefix := "-- MySQL dump 10.13\nINSERT INTO logs VALUES\n" + strings.Repeat(row, 24) + "(0,'MySQL dump',2)"
 	for _, tc := range []struct {
 		tail string
 		err  error

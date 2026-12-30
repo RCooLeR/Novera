@@ -22,6 +22,13 @@ func EncodeFileText(content, encoding string) ([]byte, error) {
 	return encodeText(content, encoding)
 }
 
+// EncodeFileTextPreserving retains an existing UTF-16 file's BOM choice. The
+// caller must supply the original bytes from its revision-checked snapshot.
+// A nil original selects the default representation for a new file.
+func EncodeFileTextPreserving(content, encoding string, original []byte) ([]byte, error) {
+	return encodeTextPreserving(content, encoding, original)
+}
+
 // ApplyFileMutation checks the reviewed generation and content while excluding
 // workspace transitions and editor saves. External writers can still race the
 // revision check, as with WriteFile. Moves and creates never replace an entry.

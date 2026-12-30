@@ -25,6 +25,7 @@ var reviewedBridgeMethods = map[string][]string{
 		"CreateArtifact", "DeleteArtifact", "GetArtifact", "ListArtifacts", "SetArchived",
 	},
 	"frontend/bindings/novera/internal/bigfile/fileservice.ts": {
+		"AttachRenderer",
 		"BeginSearchRequest", "BuildLineIndex", "CancelJob", "CancelSearch", "ClearIndexCache", "CloseFile", "CsvAddColumnViaDialog", "CsvDedupeViaDialog",
 		"CsvExportJSONLViaDialog", "CsvExportSQLiteViaDialog", "CsvExportXLSXViaDialog",
 		"CsvFilterViaDialog", "CsvInspect", "CsvMarkdownPreview", "CsvPreview", "CsvProfile",
@@ -33,8 +34,8 @@ var reviewedBridgeMethods = map[string][]string{
 		"DiscardEdits", "FileSize", "FileState", "FindNextRequest", "FindPrevRequest",
 		"GetCsvGrid", "GetDiffWindow", "GetEditWindow", "GetHexWindow", "GetJobSnapshot", "GetMatchWindow",
 		"GetNextWindow", "GetPrevWindow", "GetStagedEditRecovery", "GetStagedEdits", "GetStagingState", "GetTailWindow",
-		"GetWindow", "HarvestMatchesViaDialog", "OpenFile", "OpenViaDialog", "PrepareEditSession",
-		"RefreshFile", "ReleaseCleanEditSession", "ResolveLine", "SaveCopyViaDialog", "SavePatch", "SearchAllRequest",
+		"GetWindow", "HarvestMatchesViaDialog", "MapOriginalOffset", "OpenFile", "OpenViaDialog", "PrepareEditSession",
+		"RefreshFile", "ReleaseCleanEditSession", "ResolveLine", "RetainedEdits", "SaveCopyViaDialog", "SavePatch", "SearchAllRequest",
 		"SetViewerEncoding",
 		"SqlAnalyze", "SqlApplyPresetViaDialog", "SqlExtractDataViaDialog", "SqlExtractSchemaViaDialog",
 		"SqlExtractTableViaDialog", "SqlLint", "SqlListPresets", "SqlReplaceViaDialog",
@@ -72,7 +73,7 @@ var reviewedBridgeMethods = map[string][]string{
 		"AddCsvColumn", "AnalyzeSQLDump", "Close", "CloseTable", "ConvertCsvToSql", "CreateDir", "CreateFile",
 		"Current", "Delete", "Diagnostics", "DumpTableToCsv", "ExtractDumpTable", "InferTableSchema",
 		"ListAllFiles", "ListDir", "Open", "PrepareDelete", "PreviewCsvToSql", "ProjectCsv", "QueryTable", "ReadFile",
-		"ReadFileRange", "ReadFileWithEncoding", "Rename", "Root", "Search", "SplitDump", "TableInfo", "TransformDump", "WriteFile",
+		"ReadFileRange", "ReadFileWithEncoding", "Rename", "Restore", "Root", "Search", "SplitDump", "TableInfo", "TransformDump", "WriteFile",
 	},
 	"frontend/bindings/novera/secretservice.ts": {
 		"DeleteKey", "HasKey", "ListKeys", "SetKey",

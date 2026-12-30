@@ -20,6 +20,10 @@ const maskDescriptions: Record<string, string> = {
   email: "Keep the first character and the email domain. Mask other nonempty values completely.",
 };
 const REDACT_MODES = Object.keys(maskDescriptions);
+const profileValuePreview = (value: string) => {
+  const clipped = boundedBigToolsText(value, 160);
+  return clipped.length < value.length ? `${clipped}…` : value;
+};
 
 interface CsvToolsProps extends DataToolActions {
   readOnly?: boolean;
@@ -74,7 +78,7 @@ export default function CsvTools({
     <div className="bigtools__grid">
       {readOnly && <p className="bigtools__hint" role="note">Inspection only. Save a copy as UTF-8 and reopen it to export or harvest matches.</p>}
       <div className="bigtools__tool">
-        <p className="bigtools__hint">CSV output uses UTF-8 without a BOM. CRLF becomes LF even in quoted values. Spreadsheet formulas are preserved. Check the delimiter and header before exporting.</p>
+        <p className="bigtools__hint">CSV output uses UTF-8 without a BOM and normalizes embedded CRLF to LF. JSONL and MySQL preserve embedded CRLF. Spreadsheet formulas are preserved. Check the delimiter and header before exporting.</p>
         <b>Filter rows</b>
         {!hasHeader && (
           <label className="bigtools__check">
@@ -116,6 +120,7 @@ export default function CsvTools({
 
       <div className="bigtools__tool bigtools__half">
         <b>Dedupe rows</b>
+        <p className="bigtools__hint">Up to 1,000,000 distinct keys or 256 MiB of key data, whichever comes first.</p>
         {dedupeKey >= 0 && <p className="bigtools__hint">Rows with blank keys are kept.</p>}
         <div className="bigtools__row">
           <select aria-label="Dedupe column" value={dedupeKey} onChange={(e) => setDedupeKey(+e.target.value)}>
@@ -277,7 +282,7 @@ export default function CsvTools({
 
       <div className="bigtools__tool">
         <b>CSV → MySQL</b>
-        <p className="bigtools__hint">New columns use LONGTEXT. Long headings are shortened to 64 characters and duplicates receive numeric suffixes. Preview the names before exporting. Use MySQL with backslash escapes enabled and an empty target table.</p>
+        <p className="bigtools__hint">New columns use LONGTEXT. Long headings are shortened to 64 characters and duplicates receive numeric suffixes. Preview the names before exporting. Text values preserve embedded CRLF and work with either backslash-escape SQL mode. Import into an empty target table.</p>
         <div className="bigtools__row">
           <input
             aria-label="SQL table name"
@@ -399,13 +404,14 @@ export default function CsvTools({
                         {c.distinct.toLocaleString()}
                         {c.distinctCapped ? "+" : ""}
                       </td>
-                      <td>{c.min}</td>
-                      <td>{c.max}</td>
+                      <td>{profileValuePreview(c.min)}</td>
+                      <td>{profileValuePreview(c.max)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             )}
+            <div className="bigtools__hint">Min/max previews show up to 160 characters. Source values are unchanged.</div>
             {profile.columns.length > BIG_TOOLS_COLUMN_DOM_LIMIT && (
               <div className="bigtools__hint">
                 Profile renders the first {BIG_TOOLS_COLUMN_DOM_LIMIT} columns;{" "}

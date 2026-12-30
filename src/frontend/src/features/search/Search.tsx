@@ -31,6 +31,7 @@ export default function Search() {
   const searchResults = useStore((s) => s.searchResults);
   const searching = useStore((s) => s.searching);
   const searchError = useStore((s) => s.searchError);
+  const searchContentStale = useStore((s) => s.searchContentStale);
   const searchStale = useStore((s) => s.searchStale);
   const searchCaseSensitive = useStore((s) => s.searchCaseSensitive);
   const toggleSearchCase = useStore((s) => s.toggleSearchCase);
@@ -103,6 +104,9 @@ export default function Search() {
 
       {searching && <div className="search__summary" role="status">Searching…</div>}
       {searchError && <div className="search__summary" role="alert">Search failed. {searchError}</div>}
+      {searchContentStale && searchResults && !searching && <div className="search__summary" role="status">
+        File contents changed during the search. These results may be out of date.
+      </div>}
       {searchStale && <div className="search__summary" role="status">
         Workspace files changed during the search. <button type="button" className="btn btn--link" onClick={() => void runSearch(searchQuery)}>Search again</button>
       </div>}

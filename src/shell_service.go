@@ -160,9 +160,9 @@ func (g *nativeCloseGate) offerRecovery(nonce string) {
 	g.showRecovery(nonce)
 }
 
-// Stop the response timer before the native staged-edit dialog takes over.
+// Stop the response timer before the native edit review takes over.
 // Late renderer responses and repeated close clicks cannot decide this prompt.
-func (g *nativeCloseGate) holdForStagedReview(nonce string) bool {
+func (g *nativeCloseGate) holdForEditReview(nonce string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if nonce == "" || nonce != g.pendingNonce || !g.clock().Before(g.pendingUntil) {
@@ -279,20 +279,43 @@ func (s *Shell) SelectFolder() (string, error) {
 // SaveTextFile opens a native Save dialog seeded with suggestedName and writes
 // content to the chosen path. Returns the path, or "" if the user cancelled.
 func (s *Shell) SaveTextFile(suggestedName, content string) (string, error) {
-	path, err := nativedialog.Selection(application.Get().Dialog.SaveFile().
-		SetFilename(suggestedName).
-		CanCreateDirectories(true).
-		PromptForSingleSelection())
-	if err != nil {
-		return "", err
+	return saveNewTextExport(suggestedName, []byte(content), func(name, directory, message string) (string, error) {
+		dialog := application.Get().Dialog.SaveFile()
+		// Windows save dialogs display Title but ignore Message.
+		dialog.SetOptions(&application.SaveFileDialogOptions{
+			Filename: name, Directory: directory, Title: message, Message: message, CanCreateDirectories: true,
+		})
+		return dialog.PromptForSingleSelection()
+	})
+}
+
+var errExportDestinationExists = errors.New("export destination exists, choose a new file name")
+
+func saveNewTextExport(suggestedName string, content []byte, choose func(string, string, string) (string, error)) (string, error) {
+	name, directory := suggestedName, ""
+	message := "Export a new file (existing files are not replaced)"
+	for attempt := 1; ; attempt++ {
+		path, err := nativedialog.Selection(choose(name, directory, message))
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(path) == "" {
+			return "", nil
+		}
+		if err := writeTextAtomic(path, content); err != nil {
+			if !errors.Is(err, errExportDestinationExists) {
+				return "", err
+			}
+			// A new explicit dialog decision is required after each collision.
+			// Keep Cancel available and never turn overwrite confirmation into a write.
+			ext := filepath.Ext(path)
+			name = fmt.Sprintf("%s-%d%s", strings.TrimSuffix(filepath.Base(path), ext), attempt+1, ext)
+			directory = filepath.Dir(path)
+			message = "File was not replaced. Choose a new export name or Cancel."
+			continue
+		}
+		return path, nil
 	}
-	if strings.TrimSpace(path) == "" {
-		return "", nil
-	}
-	if err := writeTextAtomic(path, []byte(content)); err != nil {
-		return "", err
-	}
-	return path, nil
 }
 
 // Table and database exports are snapshots. Never overwrite an existing
@@ -300,7 +323,7 @@ func (s *Shell) SaveTextFile(suggestedName, content string) (string, error) {
 func writeTextAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if _, err := os.Lstat(path); err == nil {
-		return errors.New("export destination exists, choose a new file name")
+		return errExportDestinationExists
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -327,6 +350,9 @@ func writeTextAtomic(path string, data []byte) error {
 	}
 	closed = true
 	if err := publishNewExport(tmp, path); err != nil {
+		if os.IsExist(err) {
+			return errExportDestinationExists
+		}
 		return err
 	}
 	return syncExportDirectory(dir, path)

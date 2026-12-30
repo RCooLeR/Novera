@@ -26,6 +26,69 @@ func runTestMutation(s *Service, name string, args map[string]any) error {
 	return err
 }
 
+func TestReviewedWritesPreserveLineEndings(t *testing.T) {
+	ws, root := openApprovalWorkspace(t)
+	s := &Service{ws: ws, rollback: newRollbackJournal()}
+	for _, tc := range []struct{ tool, before, text, want string }{
+		{"append_file", "a\r\n", "b\nc\r\n", "a\r\nb\r\nc\r\n"},
+		{"write_file", "a\r\n", "b\nc\n", "b\r\nc\r\n"},
+		{"write_file", "a\n", "b\r\n", "b\n"},
+		{"append_file", "a\r\nb\n", "c\n", "a\r\nb\nc\n"},
+		{"write_file", "no lines", "c\r\n", "c\r\n"},
+	} {
+		path := filepath.Join(root, "lines.txt")
+		if err := os.WriteFile(path, []byte(tc.before), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runTestMutation(s, tc.tool, map[string]any{"path": "lines.txt", "content": tc.text}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != tc.want {
+			t.Errorf("%s wrote %q, want %q, error %v", tc.tool, got, tc.want, err)
+		}
+	}
+}
+
+func TestReviewedPatchRefusesIgnoredMarkersAndNoOps(t *testing.T) {
+	ws, root := openApprovalWorkspace(t)
+	defer ws.Close()
+	s := &Service{ws: ws, rollback: newRollbackJournal()}
+	for _, tc := range []struct{ original, patch string }{
+		{"a", "@@\n-a\n\\ No newline at end of file\n+a\n"},
+		{"a\n", "@@\n-a\n+b\n\\ No newline at end of file\n"},
+		{"a\n", "@@\n-a\n+a\n"},
+		{"a\n", "@@\n-a\n+b\n@@\n-b\n+a\n"},
+	} {
+		path := filepath.Join(root, "a.txt")
+		if err := os.WriteFile(path, []byte(tc.original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := runTestMutation(s, "apply_patch", map[string]any{"path": "a.txt", "patch": tc.patch}); err == nil {
+			t.Fatalf("accepted patch %q", tc.patch)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != tc.original || len(s.rollback.list(ws)) != 0 {
+			t.Fatalf("failed patch changed file or history: %q, %v", got, err)
+		}
+	}
+}
+
+func TestAgentAppendKeepsBOMLessUTF16(t *testing.T) {
+	ws, root := openApprovalWorkspace(t)
+	s := &Service{ws: ws, rollback: newRollbackJournal()}
+	original := "a\x00b\x00c\x00d\x00\r\x00\n\x00"
+	path := filepath.Join(root, "notes.txt")
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTestMutation(s, "append_file", map[string]any{"path": "notes.txt", "content": "x\n"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != original+"x\x00\r\x00\n\x00" {
+		t.Fatalf("append changed the encoding or line endings: %q, %v", got, err)
+	}
+}
+
 func TestRollbackJournal(t *testing.T) {
 	root := t.TempDir()
 	ws := workspace.New()
@@ -206,6 +269,16 @@ func TestCopyFileToolRejectsOversizedSourceBeforeAllocationOrMutation(t *testing
 	}
 	trustTestWorkspace(t, ws)
 	s := &Service{ws: ws, rollback: newRollbackJournal()}
+	for _, tool := range []string{"write_file", "append_file", "apply_edit", "apply_patch", "delete_file", "copy_file", "move_file"} {
+		raw := "{\"path\":\"large.bin\",\"from\":\"small.txt\",\"to\":\"large.bin\"}"
+		_, err := s.buildApprovalIntent("run", "call", tool, raw, time.Now().Add(time.Minute))
+		if !errors.Is(err, workspace.ErrRawTooLarge) || !strings.Contains(err.Error(), "8 MiB") {
+			t.Errorf("%s oversized approval error = %v", tool, err)
+		}
+	}
+	if _, err := s.buildApprovalIntent("run", "call", "split_dump", "{\"path\":\"large.bin\",\"outDir\":\"out\"}", time.Now().Add(time.Minute)); err != nil {
+		t.Fatalf("oversized edit check affected streaming tools: %v", err)
+	}
 	if err := runTestMutation(s, "copy_file", map[string]any{"from": "large.bin", "to": "copy.bin"}); !errors.Is(err, workspace.ErrRawTooLarge) {
 		t.Fatalf("copy_file error = %v, want ErrRawTooLarge", err)
 	}

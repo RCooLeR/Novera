@@ -55,9 +55,7 @@ export function baseName(p: string): string {
 }
 
 function remapRecordKeys<T>(record: Record<string, T>, oldRel: string, newRel: string): Record<string, T> {
-  const next: Record<string, T> = {};
-  for (const [path, value] of Object.entries(record)) next[remapPath(path, oldRel, newRel)] = value;
-  return next;
+  return Object.fromEntries(Object.entries(record).map(([path, value]) => [remapPath(path, oldRel, newRel), value]));
 }
 
 function removeRecordPathKeys<T>(record: Record<string, T>, rel: string): Record<string, T> {
@@ -119,7 +117,7 @@ function remapPendingFileOp(op: PendingFileOp | null, oldRel: string, newRel: st
 }
 
 export function isEditableDirtyTab(tab: Tab): boolean {
-  return tab.kind === "file" && !tab.binary && !tab.tooLarge && (Boolean(tab.recovery) || tab.content !== tab.savedContent);
+  return tab.kind === "file" && !tab.binary && !tab.tooLarge && (Boolean(tab.recovery) || Boolean(tab.missingOnDisk) || tab.content !== tab.savedContent);
 }
 
 export function isUnsavedResourceTab(tab: Tab): boolean {

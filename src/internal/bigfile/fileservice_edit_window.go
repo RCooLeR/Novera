@@ -39,7 +39,7 @@ func (s *FileService) GetEditWindow(fileID string, startByte int64, maxBytes int
 
 	var size int64
 	var readRange func(a, b int64) ([]byte, error)
-	if f.Edit != nil && f.Edit.HasEdits() {
+	if f.Edit != nil {
 		sess := f.Edit
 		size = sess.Size()
 		readRange = func(a, b int64) ([]byte, error) {
@@ -103,6 +103,7 @@ func (s *FileService) GetEditWindow(fileID string, startByte int64, maxBytes int
 	}
 
 	return Window{
+		Revision:    f.Edit.RevisionToken(),
 		FileID:      f.ID,
 		StartByte:   aligned,
 		NextByte:    end,

@@ -380,3 +380,38 @@ func TestConcurrentArtifactCreatesRemainSerializable(t *testing.T) {
 		t.Fatalf("artifact count = %d, want %d", len(list), count)
 	}
 }
+
+func TestFirstPrimaryPublishFailureDoesNotBlockRetry(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "report.txt"), []byte("report"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(fakeWS{root: root})
+	injected := errors.New("first primary publish blocked")
+	var writes []string
+	s.writeRegistry = func(path string, data []byte) error {
+		writes = append(writes, path)
+		if strings.HasSuffix(path, registryLastGoodSuffix) {
+			return atomicWriteRegistry(path, data)
+		}
+		return injected
+	}
+	if _, err := s.CreateArtifact(Artifact{Path: "report.txt"}); !errors.Is(err, injected) {
+		t.Fatalf("first CreateArtifact error = %v", err)
+	}
+	primary := artifactRegistryPath(root)
+	if len(writes) != 1 || !sameRegistryPath(writes[0], primary) {
+		t.Fatalf("first publish writes = %v, want primary only", writes)
+	}
+	if _, err := os.Stat(primary + registryLastGoodSuffix); !os.IsNotExist(err) {
+		t.Fatalf("failed first publish left a recovery-only file: %v", err)
+	}
+	s.writeRegistry = nil
+	if _, err := s.CreateArtifact(Artifact{Path: "report.txt"}); err != nil {
+		t.Fatalf("retry CreateArtifact: %v", err)
+	}
+	artifacts, err := s.ListArtifacts()
+	if err != nil || len(artifacts) != 1 {
+		t.Fatalf("ListArtifacts = %v, %v", artifacts, err)
+	}
+}

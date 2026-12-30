@@ -54,14 +54,14 @@ func (s *FileService) SqlExtractTableViaDialog(fileID string, tableName string) 
 		if err != nil {
 			return 0, err
 		}
-		return exportRangesValidatedReader(ctx, current.Doc, verifiedSource, current.Path, dst, sqlextract.ByteRanges(currentRange), progress, func(validateCtx context.Context) error {
+		return exportRangesValidatedReader(ctx, current.Doc, verifiedSource, current.Path, dst, sqlextract.ByteRanges(currentRange), sqlextract.SlicePreamble(currentSummary), progress, func(validateCtx context.Context) error {
 			return expected.validateContext(validateCtx, current.Doc, func(n, _ int64) { progress(0, "bytes written · rechecking source "+fmtByteCount(n)) })
 		})
 	})
 	result := TransformResult{
 		OutputPath:     dst,
 		RecordsWritten: int64(len(sqlextract.ByteRanges(planned))),
-		Note:           fmt.Sprintf("%s — analyzed regions only — %s", tableName, fmtByteCount(written)),
+		Note:           sqlextract.ResultNote(fmt.Sprintf("%s — analyzed regions only — %s", tableName, fmtByteCount(written)), summary),
 	}
 	if err != nil {
 		return transformResultAfterPublication(result, err)
@@ -71,7 +71,7 @@ func (s *FileService) SqlExtractTableViaDialog(fileID string, tableName string) 
 
 // SqlSplitByTableViaDialog writes one .sql file per table into a chosen folder.
 func (s *FileService) SqlSplitByTableViaDialog(fileID string) (TransformResult, error) {
-	preflight, _, err := s.sqlSummaryFor(fileID)
+	preflight, summary, err := s.sqlSummaryFor(fileID)
 	if err != nil {
 		return TransformResult{}, err
 	}
@@ -123,7 +123,7 @@ func (s *FileService) SqlSplitByTableViaDialog(fileID string) (TransformResult, 
 	result := TransformResult{
 		OutputPath:     dir,
 		RecordsWritten: int64(len(sum.Outputs)),
-		Note:           fmt.Sprintf("%d tables · analyzed regions only · %s total", len(sum.Outputs), fmtByteCount(sum.BytesWritten)),
+		Note:           sqlextract.ResultNote(fmt.Sprintf("%d tables · analyzed regions only · %s total", len(sum.Outputs), fmtByteCount(sum.BytesWritten)), summary),
 	}
 	if err == nil {
 		return result, nil
@@ -179,11 +179,11 @@ func (s *FileService) SqlExtractSchemaViaDialog(fileID, tableName string) (Trans
 		if err != nil {
 			return 0, err
 		}
-		return exportRangesValidatedReader(ctx, current.Doc, verifiedSource, current.Path, dst, regions, progress, func(validateCtx context.Context) error {
+		return exportRangesValidatedReader(ctx, current.Doc, verifiedSource, current.Path, dst, regions, sqlextract.SlicePreamble(currentSummary), progress, func(validateCtx context.Context) error {
 			return expected.validateContext(validateCtx, current.Doc, func(n, _ int64) { progress(0, "bytes written · rechecking source "+fmtByteCount(n)) })
 		})
 	})
-	result := TransformResult{OutputPath: dst, RecordsWritten: int64(len(plannedRegions)), Note: "CREATE regions only — " + fmtByteCount(written)}
+	result := TransformResult{OutputPath: dst, RecordsWritten: int64(len(plannedRegions)), Note: sqlextract.ResultNote("CREATE regions only — "+fmtByteCount(written), summary)}
 	if err != nil {
 		return transformResultAfterPublication(result, err)
 	}
@@ -228,11 +228,11 @@ func (s *FileService) SqlExtractDataViaDialog(fileID, tableName string) (Transfo
 		if err != nil {
 			return 0, err
 		}
-		return exportRangesValidatedReader(ctx, current.Doc, verifiedSource, current.Path, dst, regions, progress, func(validateCtx context.Context) error {
+		return exportRangesValidatedReader(ctx, current.Doc, verifiedSource, current.Path, dst, regions, sqlextract.SlicePreamble(currentSummary), progress, func(validateCtx context.Context) error {
 			return expected.validateContext(validateCtx, current.Doc, func(n, _ int64) { progress(0, "bytes written · rechecking source "+fmtByteCount(n)) })
 		})
 	})
-	result := TransformResult{OutputPath: dst, RecordsWritten: int64(len(plannedRegions)), Note: "INSERT/REPLACE regions only — " + fmtByteCount(written)}
+	result := TransformResult{OutputPath: dst, RecordsWritten: int64(len(plannedRegions)), Note: sqlextract.ResultNote("INSERT/REPLACE regions only — "+fmtByteCount(written), summary)}
 	if err != nil {
 		return transformResultAfterPublication(result, err)
 	}
@@ -297,7 +297,7 @@ func planSchemaExtraction(summary sqlanalyze.Summary, sourceSize int64, tableNam
 	}
 	regions := make([][2]int64, 0, len(ranges))
 	defaultName := "schema.sql"
-	if strings.TrimSpace(tableName) == "" {
+	if tableName == "" {
 		schemaCount := 0
 		for _, tableRange := range ranges {
 			owned := schemaRegions(tableRange)
@@ -341,7 +341,7 @@ func validateSQLTableSelection(tableName string, allowEmpty bool) error {
 	if len(tableName) > sqlextract.MaxTableSelectionBytes {
 		return sqlextract.ErrTableNameTooLong
 	}
-	if !allowEmpty && strings.TrimSpace(tableName) == "" {
+	if !allowEmpty && tableName == "" {
 		return errors.New("table name is required")
 	}
 	return nil
@@ -372,16 +372,16 @@ func exportRanges(ctx context.Context, doc *document.FileDocument, sourcePath, d
 // after the caller confirms that the retained source still matches the exact
 // source snapshot used to build the range plan.
 func exportRangesValidated(ctx context.Context, doc *document.FileDocument, sourcePath, dst string, ranges [][2]int64, progress func(int64, string), validate func(context.Context) error) (int64, error) {
-	return exportRangesValidatedReader(ctx, doc, doc, sourcePath, dst, ranges, progress, validate)
+	return exportRangesValidatedReader(ctx, doc, doc, sourcePath, dst, ranges, sqlextract.SliceWarning, progress, validate)
 }
 
-func exportRangesValidatedReader(ctx context.Context, doc *document.FileDocument, source io.ReaderAt, sourcePath, dst string, ranges [][2]int64, progress func(int64, string), validate func(context.Context) error) (int64, error) {
+func exportRangesValidatedReader(ctx context.Context, doc *document.FileDocument, source io.ReaderAt, sourcePath, dst string, ranges [][2]int64, preamble string, progress func(int64, string), validate func(context.Context) error) (int64, error) {
 	if source == nil {
 		return 0, errors.New("SQL export source is required")
 	}
 	return writeDataOutput(ctx, doc, sourcePath, dst, func(out io.Writer) error {
 		bw := bufio.NewWriterSize(out, 1<<20)
-		if _, err := bw.WriteString(sqlextract.SliceWarning); err != nil {
+		if _, err := bw.WriteString(preamble); err != nil {
 			return err
 		}
 		var written int64

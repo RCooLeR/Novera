@@ -89,6 +89,15 @@ func TestSQLSummaryGenerationRejectsStaleOffsets(t *testing.T) {
 }
 
 func TestSampleInsertRows(t *testing.T) {
+	t.Run("isolated SQLite INSERT region", func(t *testing.T) {
+		const header = "PRAGMA foreign_keys=OFF;\n"
+		const first = "INSERT INTO t VALUES (1,'C:\\');"
+		const dump = header + first + "\nINSERT INTO t VALUES (2,'a); -- b');"
+		got, _, err := sampleInsertRows(t.Context(), strings.NewReader(dump), int64(len(header)), int64(len(dump)), 1)
+		if err != nil || string(got) != first {
+			t.Fatalf("sample = %q, %v", got, err)
+		}
+	})
 	cases := []struct {
 		name    string
 		data    string

@@ -204,7 +204,7 @@ func TestDispatchAuditJSONLExcludesArgumentsResultsAndErrors(t *testing.T) {
 		toolset: map[string]tool{
 			toolName: {
 				description: "audit redaction regression tool",
-				parameters:  map[string]any{"type": "object"},
+				parameters:  strSchema(map[string]any{"command": prop("Synthetic input for redaction")}, "command"),
 				run: func(map[string]any) (string, error) {
 					return resultSecret, errors.New(errorSecret)
 				},

@@ -217,6 +217,7 @@ func inspectDelimiter(ctx context.Context, data []byte, delimiter rune, maxRows 
 
 	lengths := make(map[int]int)
 	totalColumns := 0
+	firstWidth, decimalRows := 0, 0
 	candidate := DelimiterCandidate{
 		Delimiter: delimiter,
 		Name:      delimiterName(delimiter),
@@ -235,10 +236,16 @@ func inspectDelimiter(ctx context.Context, data []byte, delimiter rune, maxRows 
 		}
 		candidate.RecordsParsed++
 		fields := len(record)
+		if candidate.RecordsParsed == 1 {
+			firstWidth = fields
+		}
 		if fields > 1 {
 			candidate.RowsWithFields++
 			lengths[fields]++
 			totalColumns += fields
+			if (delimiter == ';' || delimiter == '\t') && decimalCommaRow(record) {
+				decimalRows++
+			}
 		}
 	}
 	if candidate.RowsWithFields == 0 {
@@ -253,10 +260,32 @@ func inspectDelimiter(ctx context.Context, data []byte, delimiter rune, maxRows 
 	fieldStrength := math.Min(candidate.AverageColumns, 64) / 64
 	rowStrength := math.Min(float64(candidate.RowsWithFields), 25) / 25
 	candidate.Score = consistency*70 + fieldStrength*20 + rowStrength*10
+	// A long sample must not drown out a header with no separator. In
+	// headerless numeric exports, splitting decimal commas can invent an
+	// extra column on every row and otherwise win the width tie-breaker.
+	if firstWidth == 1 && candidate.RowsWithFields >= 2 {
+		candidate.Score *= 0.7
+	}
+	if decimalRows >= 2 && decimalRows == candidate.RecordsParsed && consistentRows == decimalRows {
+		candidate.Score = min(100, candidate.Score+10)
+	}
 	if candidate.ParseError != "" {
 		candidate.Score *= 0.75
 	}
 	return candidate, nil
+}
+
+func decimalCommaRow(record []string) bool {
+	for _, field := range record {
+		left, right, ok := strings.Cut(strings.TrimSpace(field), ",")
+		if !ok || left == "" || right == "" || strings.ContainsAny(field, ".") {
+			return false
+		}
+		if _, valid := parseDecimal(left + "." + right); !valid {
+			return false
+		}
+	}
+	return true
 }
 
 func modalFieldCount(lengths map[int]int) (int, int) {

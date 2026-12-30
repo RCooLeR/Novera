@@ -7,6 +7,7 @@ import (
 	"io"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -29,6 +30,30 @@ func TestWideRegexpReaderCancellation(t *testing.T) {
 	cancel()
 	if got := find(data); got != nil {
 		t.Fatalf("cancelled matcher returned %v", got)
+	}
+}
+
+func TestWideLiteralPrefixWithCancellableReader(t *testing.T) {
+	data := append(bytes.Repeat([]byte("x"), 510), []byte("ERR-not-a-hit ERR-123 timeout")...)
+	src := memReaderAt{data: data}
+	re := regexp.MustCompile("ERR-[0-9]{3}.{0,40}timeout")
+	for _, backward := range []bool{false, true} {
+		results, err := CollectRegexp(t.Context(), src, []byte(re.String()), RegexOptions{ChunkSize: 512, MaxMatchWindow: 512, MaxHits: 1, Backward: backward}, 0)
+		if err != nil || len(results) != 1 || results[0].Offset != 524 || results[0].Length != 15 {
+			t.Fatalf("backward=%t hits: %+v, %v", backward, results, err)
+		}
+	}
+}
+
+func TestFoldedWholeWordAtChunkEdges(t *testing.T) {
+	src := memReaderAt{data: []byte("Ωé éΩ é\u0301 É éΩ")}
+	for _, backward := range []bool{false, true} {
+		for chunk := 4; chunk < 18; chunk++ {
+			results, err := CollectRegexp(t.Context(), src, []byte("é"), RegexOptions{WholeWord: true, CaseInsensitive: true, MaxHits: 2, ChunkSize: chunk, Backward: backward}, 0)
+			if err != nil || len(results) != 1 || results[0].Offset != int64(bytes.Index(src.data, []byte("É"))) {
+				t.Fatalf("chunk=%d backward=%t hits: %+v, %v", chunk, backward, results, err)
+			}
+		}
 	}
 }
 
@@ -296,6 +321,23 @@ func TestFindRegexpBackwardReadsOneWindowPerChunk(t *testing.T) {
 	}
 	if r.reads != 3 {
 		t.Fatalf("ReadAt calls = %d, want one window read per chunk (3)", r.reads)
+	}
+}
+
+func TestInteractiveWideRegexReportsProgressBeforeTheFirstMiB(t *testing.T) {
+	r := memReaderAt{data: []byte(strings.Repeat(".", firstFindChunk-1) + "XYZ" + strings.Repeat(".", firstFindChunk-1))}
+	for _, backward := range []bool{false, true} {
+		var progress []Progress
+		hits, err := CollectRegexp(t.Context(), r, []byte("XYZ.{0,200}"), RegexOptions{
+			MaxHits: 1, Backward: backward,
+			Progress: func(p Progress) { progress = append(progress, p) },
+		}, 0)
+		if err != nil || len(hits) != 1 || hits[0].Offset != firstFindChunk-1 || hits[0].Length != 203 {
+			t.Fatalf("backward=%t: hits %v, err %v", backward, hits, err)
+		}
+		if backward && (len(progress) == 0 || progress[0].BytesProcessed != firstFindChunk || progress[0].OverlapBytes != 803) {
+			t.Fatalf("backward progress %+v", progress)
+		}
 	}
 }
 

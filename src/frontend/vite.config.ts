@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { thirdPartyNotices } from "./scripts/third-party-notices-plugin.mjs";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import wails from "@wailsio/runtime/plugins/vite";
@@ -11,6 +12,7 @@ export default defineConfig(({ command, mode }) => {
   return {
     optimizeDeps: { rolldownOptions: { plugins: [resolveMonacoSanitizer()] } },
     plugins: [
+      thirdPartyNotices(),
       resolveMonacoSanitizer(),
       checkMonacoSanitizer(),
       {

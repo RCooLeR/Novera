@@ -95,6 +95,23 @@ func TestExportJSONLRejectsDuplicateDerivedKeysBeforeOutput(t *testing.T) {
 	}
 }
 
+func TestExportJSONLReservesOriginalHeaderNames(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		want   string
+	}{
+		{"z,a,z,z_2", `{"z":"1","a":"2","z_3":"3","z_2":"4"}`},
+		{"a,,col2,col2_2", `{"a":"1","col2_3":"2","col2":"3","col2_2":"4"}`},
+		{"a,a,a_2,A", `{"a":"1","a_3":"2","a_2":"3","A":"4"}`},
+	} {
+		var output strings.Builder
+		_, err := ExportJSONL(t.Context(), strings.NewReader(tc.header+"\n1,2,3,4\n"), &output, JSONLOptions{HasHeader: true, UniqueKeys: true})
+		if err != nil || strings.TrimSpace(output.String()) != tc.want {
+			t.Fatalf("header %q: output=%q error=%v", tc.header, output.String(), err)
+		}
+	}
+}
+
 func TestExportJSONLRejectsMalformedAndRaggedRowsWithoutPublishing(t *testing.T) {
 	for _, input := range []string{
 		"a,b\n1\n",

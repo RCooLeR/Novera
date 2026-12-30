@@ -59,13 +59,16 @@ func isCSVHardLimitError(err error) bool {
 }
 
 type csvReaderConfig struct {
-	Delimiter        rune
-	MaxRecordBytes   int64
-	FieldsPerRecord  int
-	LazyQuotes       bool
-	TrimLeadingSpace bool
-	ReuseRecord      bool
-	StrictLines      bool // reject bare CR separators and preserve single-column blanks
+	Delimiter          rune
+	MaxRecordBytes     int64
+	FieldsPerRecord    int
+	LazyQuotes         bool
+	TrimLeadingSpace   bool
+	ReuseRecord        bool
+	StrictLines        bool // reject bare CR separators and preserve single-column blanks
+	RejectBareCR       bool // reject CR-only separators without changing blank-row handling
+	RejectQuoteSuffix  bool // reject text after a closing quote even with LazyQuotes
+	PreserveQuotedCRLF bool // retain CRLF inside quoted cells through encoding/csv
 }
 
 type boundedCSVReader struct {
@@ -74,11 +77,16 @@ type boundedCSVReader struct {
 	columns int
 }
 
+// InputOffset always refers to source bytes, including when the adapter adds
+// an internal CR to compensate for encoding/csv's quoted-CRLF normalization.
+// The logical source never supplies bytes from the next record in advance.
+func (r *boundedCSVReader) InputOffset() int64 { return r.source.absoluteBytes }
+
 // A byte limit between CR and LF after a closing quote can make encoding/csv
 // report a syntax error on the truncated record. Keep the underlying limit
 // and its original record number and byte offset visible to callers.
 func (r *boundedCSVReader) readError(err error) error {
-	if err != nil && isCSVHardLimitError(r.source.pendingErr) {
+	if err != nil && (isCSVHardLimitError(r.source.pendingErr) || errors.Is(r.source.pendingErr, stdcsv.ErrQuote)) {
 		return r.source.pendingErr
 	}
 	return err
@@ -97,7 +105,7 @@ func (r *boundedCSVReader) Read() ([]string, error) {
 		}
 		if len(line) > 0 && line[len(line)-1] == '\n' {
 			if r.columns > 1 {
-				return nil, fmt.Errorf("CSV record %d is blank, expected %d fields", r.source.record, r.columns)
+				return nil, r.readTrailingBlankLines()
 			}
 			if int64(len(line)) > r.source.limit {
 				return nil, &RecordLimitError{Record: r.source.record, StartOffset: r.source.recordStart, LimitBytes: r.source.limit, ObservedBytes: int64(len(line))}
@@ -124,6 +132,35 @@ func (r *boundedCSVReader) Read() ([]string, error) {
 	return row, r.readError(err)
 }
 
+// A blank multi-column record is ambiguous in the middle of a table. Only
+// line endings followed by EOF are ignored; never discard a later data row.
+func (r *boundedCSVReader) readTrailingBlankLines() error {
+	record := r.source.record
+	for {
+		if err := r.source.ctx.Err(); err != nil {
+			return err
+		}
+		line, err := r.source.source.Peek(1)
+		if len(line) == 0 {
+			return err
+		}
+		if line[0] == '\r' {
+			line, _ = r.source.source.Peek(2)
+		}
+		if line[len(line)-1] != '\n' {
+			return fmt.Errorf("CSV record %d is blank before another record, expected %d fields", record, r.columns)
+		}
+		if int64(len(line)) > r.source.limit {
+			return &RecordLimitError{Record: r.source.record, StartOffset: r.source.recordStart, LimitBytes: r.source.limit, ObservedBytes: int64(len(line))}
+		}
+		if _, err := r.source.source.Discard(len(line)); err != nil {
+			return err
+		}
+		r.source.absoluteBytes += int64(len(line))
+		r.source.resetRecord()
+	}
+}
+
 func (r *boundedCSVReader) ReadAll() ([][]string, error) {
 	rows, err := r.Reader.ReadAll()
 	return rows, r.readError(err)
@@ -145,6 +182,9 @@ func newBoundedCSVReader(ctx context.Context, source io.Reader, config csvReader
 	}
 	bounded := newLogicalRecordReader(ctx, source, config.Delimiter, limit, config.LazyQuotes, config.TrimLeadingSpace)
 	bounded.strictLines = config.StrictLines
+	bounded.rejectBareCR = config.StrictLines || config.RejectBareCR
+	bounded.rejectQuoteSuffix = config.RejectQuoteSuffix
+	bounded.preserveQuotedCRLF = config.PreserveQuotedCRLF
 	reader := stdcsv.NewReader(bounded)
 	reader.Comma = config.Delimiter
 	reader.FieldsPerRecord = config.FieldsPerRecord
@@ -171,14 +211,17 @@ func normalizeLogicalRecordLimit(requested int64) (int64, error) {
 // yielding at most one logical record per Read call. It never retains a record;
 // encoding/csv may buffer up to the validated cap, then receives a typed error.
 type logicalRecordReader struct {
-	ctx              context.Context
-	source           *bufio.Reader
-	delimiter        rune
-	limit            int64
-	lazyQuotes       bool
-	trimLeadingSpace bool
-	strictLines      bool
-	bareCR           bool
+	ctx                context.Context
+	source             *bufio.Reader
+	delimiter          rune
+	limit              int64
+	lazyQuotes         bool
+	trimLeadingSpace   bool
+	strictLines        bool
+	rejectBareCR       bool
+	rejectQuoteSuffix  bool
+	preserveQuotedCRLF bool
+	bareCR             bool
 
 	record        int64
 	recordStart   int64
@@ -273,13 +316,27 @@ func (r *logicalRecordReader) Read(p []byte) (int, error) {
 			return 0, r.pendingErr
 		}
 		r.recordBytes = observed
-		if r.strictLines && rn == '\r' && (!r.inQuotes || r.afterQuote) {
+		// encoding/csv removes the CR from every physical CRLF, even inside
+		// a quoted field. Supply an extra CR only in that case so its decoded
+		// value remains exact. Limits/offsets above still count original bytes.
+		if r.preserveQuotedCRLF && rn == '\r' && r.inQuotes && !r.afterQuote {
+			if next, _ := r.source.Peek(1); len(next) != 0 && next[0] == '\n' {
+				raw[1], rawBytes = '\r', 2
+			}
+		}
+		if r.rejectBareCR && rn == '\r' && (!r.inQuotes || r.afterQuote) {
 			next, _ := r.source.Peek(1)
 			if len(next) == 0 || next[0] != '\n' {
 				r.bareCR = true
 			}
 		}
 		boundary, nextField := r.consumeRune(rn)
+		if r.pendingErr != nil {
+			if n > 0 {
+				return n, nil
+			}
+			return 0, r.pendingErr
+		}
 		if nextField {
 			r.fieldCount++
 			if r.fieldCount > MaxCSVFieldsPerRecord {
@@ -334,9 +391,23 @@ func (r *logicalRecordReader) readBufferedLine(p []byte) (int, error) {
 		return 0, nil
 	}
 	line := data[:end+1]
+	if r.preserveQuotedCRLF && bytes.IndexByte(line, '\r') >= 0 {
+		// Keep ordinary CRLF records on the buffered path. A physical newline
+		// inside a quoted field needs the compensating CR from the rune path.
+		if end == 0 || line[end-1] != '\r' || bytes.IndexByte(line[:end-1], '\r') >= 0 {
+			return 0, nil
+		}
+		inside := r.inQuotes && !r.afterQuote
+		if bytes.Count(line[:end-1], []byte{'"'})%2 != 0 {
+			inside = !inside
+		}
+		if inside {
+			return 0, nil
+		}
+	}
 	// Only a final CR can be part of the line ending. Let the rune path
 	// distinguish a quoted CR from a classic-Mac record separator.
-	if r.strictLines && end > 0 && bytes.IndexByte(line[:end-1], '\r') >= 0 {
+	if r.rejectBareCR && end > 0 && bytes.IndexByte(line[:end-1], '\r') >= 0 {
 		return 0, nil
 	}
 	boundary := false
@@ -344,6 +415,9 @@ func (r *logicalRecordReader) readBufferedLine(p []byte) (int, error) {
 		if c == byte(r.delimiter) || c == '"' || c == '\n' || r.afterQuote || (r.fieldStart && !r.inQuotes) {
 			var field bool
 			boundary, field = r.consumeRune(rune(c))
+			if r.pendingErr != nil {
+				return 0, r.pendingErr
+			}
 			if field {
 				r.fieldCount++
 			}
@@ -417,6 +491,10 @@ func (r *logicalRecordReader) consumeRune(current rune) (recordBoundary, fieldBo
 				r.afterQuoteCR = true
 				return false, false
 			default:
+				if r.rejectQuoteSuffix {
+					r.pendingErr = fmt.Errorf("CSV record %d has text after a closing quote: %w", r.record, stdcsv.ErrQuote)
+					return false, false
+				}
 				r.afterQuote = false
 				if !r.lazyQuotes {
 					r.inQuotes = false

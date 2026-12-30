@@ -5,6 +5,7 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +30,43 @@ func TestWindowsShellUsesSystemCmdWithRawCommandLine(t *testing.T) {
 	attr := cmd.SysProcAttr
 	if attr == nil || !attr.HideWindow || attr.CmdLine != windowsCommandLine(command) {
 		t.Fatalf("unexpected shell attributes: %+v", attr)
+	}
+}
+
+func TestWindowsShellRejectsUnsupportedWorkingDirectories(t *testing.T) {
+	for _, root := range []string{
+		`\\server\share\project`, `//server/share/project`, `\\wsl.localhost\Ubuntu\home`,
+		`\\?\UNC\server\share\project`, `\\.\UNC\server\share\project`, `D:relative`, `\rooted`,
+	} {
+		if cmd, err := newShellCommand(root, "cd"); err == nil || cmd != nil {
+			t.Errorf("prepared shell for %q", root)
+		}
+	}
+	if err := checkCommandDirectory(`D:\Project Files\example`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWindowsShellResolvesBareToolFromPath(t *testing.T) {
+	s := commandTestService(t)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	t.Setenv("PATHEXT", ".CMD")
+	for dir, label := range map[string]string{bin: "from-path", s.ws.Root(): "from-workspace"} {
+		if err := os.WriteFile(filepath.Join(dir, "novera-tool.cmd"), []byte("@echo "+label+"\r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const variable = "NoDefaultCurrentDirectoryInExePath"
+	before, present := os.LookupEnv(variable)
+	for command, want := range map[string]string{"novera-tool": "from-path", `.\novera-tool.cmd`: "from-workspace"} {
+		output, err := s.runCommand(t.Context(), command, 10*time.Second)
+		if err != nil || strings.TrimSpace(output) != want {
+			t.Fatalf("%q output = %q, error = %v, want %q", command, output, err, want)
+		}
+	}
+	if after, ok := os.LookupEnv(variable); ok != present || after != before {
+		t.Fatal("shell changed the parent environment")
 	}
 }
 

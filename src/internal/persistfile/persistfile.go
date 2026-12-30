@@ -43,6 +43,16 @@ func IsPublished(err error) bool {
 // Read returns at most maxBytes from path and rejects a file that exceeds the
 // acquisition limit before callers decode or amplify it into object graphs.
 func Read(path string, maxBytes int64) ([]byte, error) {
+	var data []byte
+	err := RetryFileOperation(func() error {
+		var err error
+		data, err = readOnce(path, maxBytes)
+		return err
+	})
+	return data, err
+}
+
+func readOnce(path string, maxBytes int64) ([]byte, error) {
 	if maxBytes < 0 {
 		return nil, errors.New("persistfile: negative read limit")
 	}

@@ -4,7 +4,8 @@ import { formatEditorForSave } from "../../features/editor/editorBridge";
 import { unknownEncoding } from "../../lib/workspace/encodingChoices";
 import { validateFileName } from "../../lib/workspace/validate";
 import { languageForPath } from "../../lib/workspace/lang";
-import { lineEnding } from "../../lib/workspace/lineEndings";
+import { rememberBufferLineEnding } from "../../features/editor/bufferLineEnding";
+import { lineEnding, type LineEnding } from "../../lib/workspace/lineEndings";
 import type { TabSaveResult, Tab, State } from "../storeTypes";
 import { nextSaveRequestToken, nextTabInstanceId, hasActiveFileMutation, enqueueTabSave, recordFileStateMutation } from "../operations";
 import { baseName, dirOf, getSaveTarget, isUnsavedResourceTab } from "../reconcile";
@@ -13,10 +14,11 @@ type SaveCopyMode = "as" | "copy";
 interface PendingSaveCopy { mode: SaveCopyMode; workspaceInstanceId: number; tab: Tab }
 
 export interface SaveSlice {
-  updateContent: (path: string, content: string) => void;
+  updateContent: (path: string, content: string, ending?: LineEnding | null) => void;
   saveActive: () => Promise<void>;
   saveAll: () => Promise<boolean>;
-  saveTab: (path: string) => Promise<TabSaveResult>;
+  saveTab: (path: string, recreateMissing?: boolean) => Promise<TabSaveResult>;
+  recreateMissingTab: (path: string) => Promise<TabSaveResult>;
   overwriteStaleTab: (path: string) => Promise<TabSaveResult>;
   convertEncoding: (path: string, encoding: string) => Promise<TabSaveResult>;
   pendingSaveCopy: PendingSaveCopy | null;
@@ -43,8 +45,13 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
   pendingSaveCopy: null,
   saveCopyBusy: false,
 
-  updateContent: (path: string, content: string) =>
-    set((st) => st.workspaceTransitioning ? {} : ({ tabs: st.tabs.map((t) => (t.path === path ? { ...t, content } : t)) })),
+  updateContent: (path, content, ending) =>
+    set((st) => st.workspaceTransitioning ? {} : ({ tabs: st.tabs.map((tab) => {
+      if (tab.path !== path) return tab;
+      const next = { ...tab, content };
+      if (ending !== undefined) rememberBufferLineEnding(next, ending);
+      return next;
+    }) })),
 
   saveActive: async () => {
     const state = get();
@@ -58,11 +65,15 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
     if (requested.workspaceTransitioning) return false;
     const drafts = requested.tabs.filter(isUnsavedResourceTab);
     let saved = 0;
+    const warnings: string[] = [];
     for (const draft of drafts) {
       const current = getSaveTarget(get(), requested.workspaceInstanceId, draft.path, draft.instanceId);
       if (!isTextTab(current) || current.recovery || current.content !== draft.content || current.revision !== draft.revision || current.staleOnDisk) continue;
       const outcome = await get().saveTab(draft.path);
-      if (outcome.ok) saved++;
+      if (outcome.ok) {
+        saved++;
+        if (outcome.warning) warnings.push(outcome.warning);
+      }
     }
     const current = get();
     if (current.workspaceInstanceId !== requested.workspaceInstanceId || current.workspaceTransitioning) return false;
@@ -71,7 +82,8 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
       get().setStatus(`Saved ${saved} ${saved === 1 ? "file" : "files"}. Review ${remaining.map((tab) => tab.recovery ? tab.name : tab.path).join(", ")}.`, "error");
       return false;
     }
-    get().setStatus(saved === 0 ? "Everything is saved." : `Saved ${saved} ${saved === 1 ? "file" : "files"}.`, "success");
+    const summary = saved === 0 ? "Everything is saved." : `Saved ${saved} ${saved === 1 ? "file" : "files"}.`;
+    get().setStatus(warnings.length ? `${summary} ${warnings.join(" ")}` : summary, warnings.length ? "info" : "success");
     return true;
   },
 
@@ -82,9 +94,7 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
     set({ pendingSaveCopy: { mode, workspaceInstanceId: state.workspaceInstanceId, tab } });
   },
 
-  cancelSaveCopy: () => {
-    if (!get().saveCopyBusy) set({ pendingSaveCopy: null });
-  },
+  cancelSaveCopy: () => set({ pendingSaveCopy: null }),
 
   saveCopyTo: async (destination) => {
     const { pendingSaveCopy: request, saveCopyBusy } = get();
@@ -123,13 +133,17 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
       set({ allFiles: [], allFilesError: null, searchResults: null, diagnostics: null });
       void get().loadChildren(dirOf(destination));
       void get().loadGitStatus();
-      get().setStatus(attach ? `Saved as ${destination}` : `Saved a copy to ${destination}`, "success");
+      const warning = result.warning;
+      const label = attach ? `Saved as ${destination}` : `Saved a copy to ${destination}`;
+      get().setStatus(warning ? `${label}. ${warning}` : label, warning ? "info" : "success");
       return null;
     } catch (e) {
       const message = errMessage(e);
       return message.toLowerCase().includes(STALE_MARKER) ? "The destination already exists. Choose another name." : message;
     } finally {
-      set((st) => st.pendingSaveCopy === request ? { saveCopyBusy: false } : {});
+      // A hidden dialog still owns this write. A second save cannot start
+      // until the first finishes, even if the user leaves the dialog.
+      set({ saveCopyBusy: false });
     }
   },
 
@@ -206,6 +220,7 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
                       revision: res.revision,
                       staleOnDisk: false,
                       staleRevision: undefined,
+                      missingOnDisk: false,
                     };
                   })()
                 : t,
@@ -217,11 +232,10 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
           if (getSaveTarget(get(), workspaceInstanceId, path, tabInstanceId)) get().setStatus(message, "error");
           return { ok: false, outcome: "superseded", submittedContent, message };
         }
-        get().setStatus(
-          newerEditsRemain ? `Saved ${tab.name} as ${encoding}; newer edits remain unsaved` : `Saved ${tab.name} as ${encoding}`,
-          "success",
-        );
-        return { ok: true, outcome: "saved", submittedContent };
+        const warning = res.warning;
+        const label = newerEditsRemain ? `Saved ${tab.name} as ${encoding}; newer edits remain unsaved` : `Saved ${tab.name} as ${encoding}`;
+        get().setStatus(warning ? `${label}. ${warning}` : label, warning ? "info" : "success");
+        return { ok: true, outcome: "saved", submittedContent, warning };
       } catch (e) {
         const message = errMessage(e);
         if (!getSaveTarget(get(), workspaceInstanceId, path, tabInstanceId)) {
@@ -236,7 +250,9 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
     });
   },
 
-  saveTab: (path: string) => {
+  recreateMissingTab: (path) => get().saveTab(path, true),
+
+  saveTab: (path: string, recreateMissing = false) => {
     if (get().tabs.find((tab) => tab.path === path)?.recovery) {
       const message = "Use Save As to write this recovered draft to a new file.";
       get().setStatus(message, "info");
@@ -267,6 +283,13 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
       if (tab.kind !== "file" || tab.binary || tab.tooLarge) {
         return { ok: false, outcome: "unavailable", message: "File cannot be saved" };
       }
+      if (recreateMissing ? !tab.missingOnDisk || !tab.staleOnDisk : tab.staleOnDisk) {
+        const message = tab.missingOnDisk
+          ? "The file was removed. Choose Recreate file to restore this editor version without replacing an existing file."
+          : "The disk version changed. Compare, reload or overwrite the observed version before saving.";
+        get().setStatus(message, "error");
+        return { ok: false, outcome: "unavailable", message };
+      }
       const editorSettings = get().settings?.editor;
       const ending = editorSettings?.formatOnSave ? lineEnding(tab.content) : null;
       if (!tab.staleOnDisk && editorSettings?.formatOnSave && ending !== "Mixed EOL" && ending !== "CR") {
@@ -290,7 +313,7 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
           tab = { ...tab, content: formatted };
         }
       }
-      if (tab.content === tab.savedContent) {
+      if (!recreateMissing && tab.content === tab.savedContent) {
         return { ok: true, outcome: "unchanged", submittedContent: tab.savedContent };
       }
 
@@ -308,7 +331,7 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
       try {
         // Round-trip the file's detected encoding so saving a UTF-16/Latin-1 file
         // doesn't silently rewrite it as UTF-8 (empty = UTF-8 for new files).
-        const res = await Workspace.WriteFile(path, submittedContent, submittedRevision, tab.encoding ?? "");
+        const res = await Workspace.WriteFile(path, submittedContent, recreateMissing ? "" : submittedRevision, tab.encoding ?? "");
         if (!getSaveTarget(get(), workspaceInstanceId, path, tabInstanceId)) {
           return { ok: false, outcome: "superseded", submittedContent, message: "Save target was replaced" };
         }
@@ -331,6 +354,7 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
                       revision: res.revision,
                       staleOnDisk: false,
                       staleRevision: undefined,
+                      missingOnDisk: false,
                     };
                   })()
                 : t,
@@ -342,9 +366,15 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
           if (getSaveTarget(get(), workspaceInstanceId, path, tabInstanceId)) get().setStatus(message, "error");
           return { ok: false, outcome: "superseded", submittedContent, message };
         }
-        get().setStatus(newerEditsRemain ? `Saved ${tab.name}; newer edits remain unsaved` : `Saved ${tab.name}`, "success");
+        const warning = res.warning;
+        const label = newerEditsRemain ? `Saved ${tab.name}; newer edits remain unsaved` : `Saved ${tab.name}`;
+        get().setStatus(warning ? `${label}. ${warning}` : label, warning ? "info" : "success");
+        if (recreateMissing) {
+          recordFileStateMutation(path);
+          void get().loadChildren(dirOf(path));
+        }
         void get().loadGitStatus();
-        return { ok: true, outcome: "saved", submittedContent };
+        return { ok: true, outcome: "saved", submittedContent, warning };
       } catch (e) {
         const msg = errMessage(e);
         if (!getSaveTarget(get(), workspaceInstanceId, path, tabInstanceId)) {
@@ -446,6 +476,7 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
                 revision: result.revision,
                 staleOnDisk: false,
                 staleRevision: undefined,
+                missingOnDisk: false,
               };
             }),
           };
@@ -455,14 +486,13 @@ export const createSaveSlice: StateCreator<State, [], [], SaveSlice> = (set, get
           get().setStatus(message, "error");
           return { ok: false, outcome: "superseded", submittedContent, message };
         }
-        get().setStatus(
-          newerEditsRemain
-            ? `Overwrote the observed disk version of ${tab.name}; newer editor changes remain unsaved`
-            : `Overwrote the observed disk version of ${tab.name}`,
-          "success",
-        );
+        const warning = result.warning;
+        const label = newerEditsRemain
+          ? `Overwrote the observed disk version of ${tab.name}; newer editor changes remain unsaved`
+          : `Overwrote the observed disk version of ${tab.name}`;
+        get().setStatus(warning ? `${label}. ${warning}` : label, warning ? "info" : "success");
         void get().loadGitStatus();
-        return { ok: true, outcome: "saved", submittedContent };
+        return { ok: true, outcome: "saved", submittedContent, warning };
       } catch (error) {
         const message = errMessage(error);
         if (!getSaveTarget(get(), workspaceInstanceId, path, tabInstanceId)) {

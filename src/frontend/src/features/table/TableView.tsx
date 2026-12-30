@@ -31,6 +31,7 @@ export default function TableView({ rel, sourceVersion = 0 }: { rel: string; sou
   const [jump, setJump] = useState("");
   const previousPages = useRef<number[]>([]);
   const requestedStart = useRef(0);
+  const previousQuery = useRef<string | null>(null);
 
   const [windowStart, setWindowStart] = useState(0);
   const [windowRows, setWindowRows] = useState<string[][]>([]);
@@ -75,9 +76,15 @@ export default function TableView({ rel, sourceVersion = 0 }: { rel: string; sou
     const release = (id?: string) => {
       if (id) void Workspace.CloseTable(rel, id).catch((e) => setStatus(errMessage(e), "error"));
     };
-    previousPages.current = [];
-    requestedStart.current = 0;
-    setPaged(false);
+    const identity = JSON.stringify([rel, debFilter, sortCol, sortDir, delimiter, retry]);
+    const preservePosition = previousQuery.current === identity;
+    previousQuery.current = identity;
+    const start = preservePosition ? requestedStart.current : 0;
+    if (!preservePosition) {
+      previousPages.current = [];
+      requestedStart.current = 0;
+      setPaged(false);
+    }
     setCapped(false);
     setColumnsTruncated(false);
     setCountError("");
@@ -87,11 +94,15 @@ export default function TableView({ rel, sourceVersion = 0 }: { rel: string; sou
     clearTimeout(fetchTimer.current);
     setError("");
     setMessage("");
-    setColumns([]);
-    setWindowRows([]);
-    setWindowStart(0);
-    setTotalRows(-1);
-    setHasMore(false);
+    // Keep the mounted scroller and its viewport for a source-only refresh.
+    // Export remains disabled until the renewed window has finished loading.
+    if (!preservePosition) {
+      setColumns([]);
+      setWindowRows([]);
+      setWindowStart(0);
+      setTotalRows(-1);
+      setHasMore(false);
+    }
     const loader = new LatestWindowLoader({
       query: async (offset) => {
         pendingPage = query(offset);
@@ -104,6 +115,12 @@ export default function TableView({ rel, sourceVersion = 0 }: { rel: string; sou
         return page;
       },
       loaded: (p, offset) => {
+        if (offset > 0 && !p.rows.length && p.totalRows >= 0 && offset >= p.totalRows) {
+          setTotalRows(p.totalRows);
+          requestedStart.current = Math.max(0, p.totalRows - 1);
+          windowLoader.current?.request(Math.max(0, p.totalRows - WINDOW));
+          return;
+        }
         if (p.hasMore && p.rows.length < WINDOW) {
           // A byte-limited page may be smaller than one screen. Keep one
           // bounded page and navigate by actual returned lengths, never by
@@ -135,7 +152,7 @@ export default function TableView({ rel, sourceVersion = 0 }: { rel: string; sou
       loading: setLoading,
     });
     windowLoader.current = loader;
-    loader.request(0);
+    loader.request(preservePosition && paged ? start : Math.max(0, start - MARGIN));
     if (!filteringOrSorting) {
       pendingCount = Workspace.TableInfo(rel, delimiter);
       pendingCount
@@ -186,16 +203,18 @@ export default function TableView({ rel, sourceVersion = 0 }: { rel: string; sou
   };
   const copyCsv = async () => {
     try {
-      await writeClipboardText(toCsv(columns, windowRows));
-      setStatus(`Copied ${scope} as CSV.`, "success");
+      const csv = toCsv(columns, windowRows);
+      await writeClipboardText(csv.text);
+      setStatus(`${csv.notice}Copied ${scope} as CSV.`, "success");
     } catch (error) {
       setStatus(errMessage(error), "error");
     }
   };
   const exportCsv = async () => {
     try {
-      const path = await Shell.SaveTextFile(`${baseName}-rows-${first}-${last}.csv`, toCsv(columns, windowRows));
-      if (path) setStatus(`Exported ${scope} to ${path}`, "success");
+      const csv = toCsv(columns, windowRows);
+      const path = await Shell.SaveTextFile(`${baseName}-rows-${first}-${last}.csv`, csv.text);
+      if (path) setStatus(`${csv.notice}Exported ${scope} to ${path}`, "success");
     } catch (e) {
       setStatus(errMessage(e), "error");
     }

@@ -38,3 +38,8 @@ it("selects the actual action target in the presence of unrelated arguments", ()
   expect(toolCardPresentation("run_command", raw).summary).toBe("test");
   expect(toolCardPresentation("db_query", raw).summary).toBe("main");
 });
+
+it("explains database discovery approvals", () => {
+  expect(toolCardPresentation("db_list_connections", "{}").prompt).toContain("saved database connections");
+  expect(toolCardPresentation("db_list_tables", '{"connectionId":"db"}').prompt).toContain("table names");
+});

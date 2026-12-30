@@ -60,6 +60,13 @@ func (s *Service) tableResultFor(ctx context.Context, root string, generation ui
 		if filter != "" && !rowMatches(rec, ncols, filter) {
 			continue
 		}
+		// An exact fit is still complete. Only another matching record can
+		// establish that the retained set is a prefix.
+		if len(rows) >= tableResultCap {
+			capped = true
+			capReason = "row-count budget"
+			break
+		}
 		row := normalizeRow(rec, ncols)
 		rowBytes, err := tableRowBytes(row)
 		if err != nil {
@@ -72,28 +79,39 @@ func (s *Service) tableResultFor(ctx context.Context, root string, generation ui
 		}
 		rows = append(rows, row)
 		retainedBytes += rowBytes
-		if len(rows) >= tableResultCap {
-			capped = true
-			capReason = "row-count budget"
-			break
-		}
 	}
-	if q.SortCol >= 0 && q.SortCol < ncols {
-		dir := q.SortDir
-		if dir == 0 {
-			dir = 1
-		}
-		col := q.SortCol
-		sort.SliceStable(rows, func(i, j int) bool { return compareCells(rows[i][col], rows[j][col])*dir < 0 })
+	res := &tableResult{
+		key: key, sheet: it.sheet, delim: it.delim, columns: cols, rows: rows,
+		capped: capped, capReason: capReason, columnsTruncated: columnsTruncated,
+	}
+	if err := res.sort(q); err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	res := &tableResult{key: key, sheet: it.sheet, delim: it.delim, columns: cols, rows: rows, capped: capped, capReason: capReason, columnsTruncated: columnsTruncated}
 	if err := s.installTableResult(root, generation, res); err != nil {
 		return nil, err
 	}
 	return res, nil
+}
+
+func (res *tableResult) sort(q TableQuery) error {
+	col := q.SortCol
+	if col < 0 || col >= len(res.columns) {
+		return nil
+	}
+	if res.capped {
+		return fmt.Errorf("cannot sort all matching rows within the %s. Narrow the filter or clear sorting", res.capReason)
+	}
+	dir := q.SortDir
+	if dir == 0 {
+		dir = 1
+	}
+	sort.SliceStable(res.rows, func(i, j int) bool {
+		return compareCells(res.rows[i][col], res.rows[j][col])*dir < 0
+	})
+	return nil
 }
 
 func (s *Service) installTableResult(root string, generation uint64, res *tableResult) error {

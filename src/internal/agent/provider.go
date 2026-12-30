@@ -71,6 +71,9 @@ func (s *Service) complete(ctx context.Context, runID, base, model, key string, 
 	if len(parsed.Choices) == 0 {
 		return completion{}, errors.New("provider returned no choices")
 	}
+	if err := providerhttp.CheckFinishReason(parsed.Choices[0].FinishReason); err != nil {
+		return completion{}, err
+	}
 	result := completion{Content: parsed.Choices[0].Message.Content, ToolCalls: parsed.Choices[0].Message.ToolCalls}
 	if err := validateCompletionPayload(result); err != nil {
 		return completion{}, err

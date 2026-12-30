@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -17,6 +19,10 @@ func TestRejectedPlansAndInvalidApprovalIntentsAllowCorrection(t *testing.T) {
 	}
 	service.toolset, _ = service.buildTools()
 	for _, test := range []struct{ tool, args string }{
+		{"run_command", `{"command":"echo ok","dryRun":true}`},
+		{"db_query", `{"connectionId":"local","sql":"SELECT 1","limit":5}`},
+		{"update_plan", `{"steps":[{"title":"Review","status":"todo","extra":1}]}`},
+		{"http_request", `{"url":"https://example.com","headers":{"X-Test":12}}`},
 		{"update_plan", `{"steps":"invalid"}`},
 		{"update_plan", `{"steps":[{"title":" "}] }`},
 		{"write_file", `{"path":".git/config","content":"test"}`},
@@ -30,6 +36,28 @@ func TestRejectedPlansAndInvalidApprovalIntentsAllowCorrection(t *testing.T) {
 		if completedPlanTurn([]wireToolCall{call}, result.plan) {
 			t.Fatal("a rejected plan disabled subsequent tools")
 		}
+	}
+}
+
+func TestPrepareToolCallsProtectsProviderHistory(t *testing.T) {
+	calls := []wireToolCall{{Function: wireFunc{Name: "list_files", Arguments: " "}}}
+	if !prepareToolCalls(calls) || calls[0].Function.Arguments != "{}" || calls[0].Type != "function" {
+		t.Fatal("parameterless tool must send the empty JSON object")
+	}
+	for _, fn := range []wireFunc{
+		{Name: "  ", Arguments: "{}"},
+		{Name: "read_file", Arguments: "null"},
+		{Name: "read_file", Arguments: "["},
+		{Name: "read_file", Arguments: `{"path":"one","path":"two"}`},
+	} {
+		if prepareToolCalls(append(calls, wireToolCall{Function: fn})) {
+			t.Errorf("accepted malformed call %+v", fn)
+		}
+	}
+	tools, _ := (&Service{}).buildTools()
+	args := parseArgs(`{"url":"https://example.com","headers":{"X-Test":"ok"}}`)
+	if err := validateToolInputs("http_request", tools["http_request"].parameters, args); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -56,6 +84,26 @@ func TestAuditTargetsIncludeBothEndpointsAndIgnoreDecoys(t *testing.T) {
 		}}
 		if got := action.summary(); got != `Folder abc · " original.csv" → "out\\file"` || strings.Contains(got, "private") {
 			t.Fatalf("%s summary = %q", item.tool, got)
+		}
+	}
+}
+
+func TestListDirAcceptsTrailingSeparatorWithoutCleaningTraversal(t *testing.T) {
+	ws, root := openApprovalWorkspace(t)
+	if err := os.Mkdir(filepath.Join(root, "src"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "src", "one.txt"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tools, _ := (&Service{ws: ws}).buildTools()
+	result, err := tools["list_dir"].run(map[string]any{"path": "src/"})
+	if err != nil || !strings.Contains(result, "src/one.txt") {
+		t.Fatalf("list_dir(src/) = %q, %v", result, err)
+	}
+	for _, path := range []string{"/", "../", "src/../"} {
+		if _, err := tools["list_dir"].run(map[string]any{"path": path}); err == nil {
+			t.Fatalf("list_dir accepted unsafe directory %q", path)
 		}
 	}
 }

@@ -55,6 +55,8 @@ func TestPolicyDialContextRejectsPrivateMetadataAndMixedAnswers(t *testing.T) {
 		{name: "loopback through DNS", host: "attacker.example", answer: []netip.Addr{netip.MustParseAddr("127.0.0.1")}},
 		{name: "mixed answer fails closed", host: "attacker.example", answer: []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("192.168.1.10")}},
 		{name: "localhost cannot resolve public", host: "localhost", answer: []netip.Addr{netip.MustParseAddr("93.184.216.34")}},
+		{name: "scoped literal", host: "2001:db8::1%test"},
+		{name: "scoped answer", host: "provider.example", answer: []netip.Addr{netip.MustParseAddr("2001:db8::1%test")}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -125,6 +127,8 @@ func TestValidateEndpointRejectsLiteralNonPublicDestinations(t *testing.T) {
 		"http://10.0.0.1/api",
 		"http://192.168.1.1/api",
 		"http://[fe80::1]/api",
+		"https://[2001:db8::1%25test]/api",
+		"https://[::1%25test]/api",
 		"http://metadata.google.internal./computeMetadata/v1",
 	} {
 		if err := ValidateEndpoint(rawURL); err == nil {
@@ -152,7 +156,7 @@ func TestNewTransportDisablesAmbientProxyResolution(t *testing.T) {
 }
 
 func TestPolicyRejectsTransitionDestinations(t *testing.T) {
-	for _, host := range []string{"::10.0.0.1", "64:ff9b::a00:1", "64:ff9b:1::1", "2001:0::1", "2002:a00:1::"} {
+	for _, host := range []string{"::10.0.0.1", "64:ff9b::a00:1", "64:ff9b:1::1", "2001:0::1", "2002:a00:1::", "fec0::1", "64:ff9b::a00:1%25test", "64:ff9b:1::1%25test", "2002:a00:1::%25test"} {
 		if ValidateEndpoint("https://["+host+"]") == nil {
 			t.Errorf("accepted transition address %s", host)
 		}
@@ -175,5 +179,28 @@ func TestPolicyDialSharesDeadlineAcrossVettedRoutes(t *testing.T) {
 	_, err := dial(ctx, "tcp", "provider.example:443")
 	if err == nil || len(deadlines) != 2 || deadlines[1].Sub(deadlines[0]) < time.Second {
 		t.Fatalf("unexpected route deadlines %v, err %v", deadlines, err)
+	}
+}
+
+func TestPolicyRejectsScopedAndSiteLocalAddressesBeforeDial(t *testing.T) {
+	for _, host := range []string{"64:ff9b::a00:1%test", "64:ff9b:1::1%test", "2002:a00:1::%test", "2001::1%test", "2606:4700:4700::1111%test", "::ffff:127.0.0.1%test", "fec0::1"} {
+		t.Run(host, func(t *testing.T) {
+			addr := netip.MustParseAddr(host)
+			if !isBlockedAddress(addr) {
+				t.Fatal("scoped/site-local address passed the shared classifier")
+			}
+			for _, literal := range []bool{false, true} {
+				resolver := &scriptedResolver{answers: [][]netip.Addr{{addr}}}
+				var dialed []string
+				dial := PolicyDialContext(resolver, successfulRecordingDial(t, &dialed))
+				target := "provider.example"
+				if literal {
+					target = host
+				}
+				if _, err := dial(t.Context(), "tcp", net.JoinHostPort(target, "443")); err == nil || len(dialed) != 0 {
+					t.Fatalf("unsafe target reached dial: literal=%v addresses=%v error=%v", literal, dialed, err)
+				}
+			}
+		})
 	}
 }

@@ -22,3 +22,6 @@
 .continuecard__btns { display: flex; gap: 8px; }
 .continuecard__btns .btn { padding: 5px 12px; }
 .continuecard--resolved { border-color: var(--border); background: var(--bg-panel); color: var(--text-faint); font-size: var(--fs-xs); }
+
+.toolcard__actiondetail { max-height: none; }
+.toolcard__intentend { display: block; height: 1px; }

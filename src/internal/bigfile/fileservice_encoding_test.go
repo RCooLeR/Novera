@@ -10,6 +10,49 @@ import (
 	"novera/internal/bigfile/encodingx"
 )
 
+func TestViewerRecoversMalformedUTF8ForReadingOnly(t *testing.T) {
+	const word = "ошибка"
+	prefix := strings.Repeat(word+" сети\n", 10)
+	source := prefix + "\xd0\n" + strings.Repeat(word+" сети\n", 990)
+	s, m, path := openPrimaryWindowFixture(t, []byte(source))
+	if m.Encoding != "UTF-8" || m.EncodingOverride != "UTF-8" || m.EncodingConfidence >= 0.95 || m.Editable || m.Binary {
+		t.Fatalf("metadata: %+v", m)
+	}
+	hit, err := findNextOwned(t, s, m.FileID, word, int64(len(prefix)), false, true, false)
+	if err != nil || !hit.Found || hit.Offset != int64(len(prefix)+2) {
+		t.Fatalf("find: %+v, %v", hit, err)
+	}
+	if _, err := s.PrepareEditSession(m.FileID); !errors.Is(err, errViewerEncodingOverride) {
+		t.Fatalf("edit guard: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("clean\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	refreshed, err := s.RefreshFile(m.FileID)
+	if err != nil || refreshed.EncodingOverride != "" || !refreshed.Editable {
+		t.Fatalf("refresh: %+v, %v", refreshed, err)
+	}
+}
+
+func TestViewerRecoversUTF16LogsWithTerminalControls(t *testing.T) {
+	for _, name := range []string{"UTF-16LE", "UTF-16BE"} {
+		raw, err := encodingx.EncodeString(name, "INFO start\n\x1b[31mERROR\x1b[0m\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, sample := range [][]byte{raw, append(raw, 0x61)} {
+			s, m, _ := openPrimaryWindowFixture(t, sample)
+			if m.Binary || m.Encoding != name || m.Editable {
+				t.Fatalf("metadata: %+v", m)
+			}
+			hit, err := findNextOwned(t, s, m.FileID, "ERROR", 0, false, true, false)
+			if err != nil || !hit.Found || hit.Length != 10 {
+				t.Fatalf("find: %+v, %v", hit, err)
+			}
+		}
+	}
+}
+
 func TestViewerEncodingControlsDisplaySearchAndApproval(t *testing.T) {
 	const prefix = "INSERT INTO messages VALUES ('"
 	const term = "Привіт"
@@ -108,7 +151,7 @@ func TestViewerEncodingRejectsSharedAndEditedSessions(t *testing.T) {
 	}
 	prepareEditSessionForTest(t, s, m.FileID)
 	reject()
-	if _, err := s.StageEdit(m.FileID, 0, 5, "ALPHA"); err != nil {
+	if _, err := s.StageEdit(m.FileID, 0, 5, "ALPHA", editRevisionForTest(s, m.FileID)); err != nil {
 		t.Fatal(err)
 	}
 	reject()

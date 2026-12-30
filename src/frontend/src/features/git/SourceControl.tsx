@@ -126,11 +126,11 @@ function FileRow({ change, staged, indent }: { change: GitFileChange; staged: bo
       )}
       <span className="sc__rowactions">
         {staged ? (
-          <button className="icon-btn" title="Unstage" disabled={controlsDisabled} onClick={() => void unstageFile(change.path)}>
+          <button className="icon-btn" title="Unstage" aria-label={`Unstage ${change.path}`} disabled={controlsDisabled} onClick={() => void unstageFile(change.path)}>
             <Minus size={14} />
           </button>
         ) : (
-          <button className="icon-btn" title="Stage" disabled={controlsDisabled} onClick={() => void stageFile(change.path)}>
+          <button className="icon-btn" title={change.summary === "conflicted" ? "Resolve conflicts in Terminal before staging" : "Stage"} aria-label={`Stage ${change.path}`} disabled={controlsDisabled || change.summary === "conflicted"} onClick={() => void stageFile(change.path)}>
             <Plus size={14} />
           </button>
         )}
@@ -178,6 +178,9 @@ function Section({ changes, staged, tree }: { changes: GitFileChange[]; staged: 
 
 export default function SourceControl() {
   const gitStatus = useStore((s) => s.gitStatus);
+  const gitReviewRequired = useStore((s) => s.gitReviewRequired);
+  const acknowledgeGitReview = useStore((s) => s.acknowledgeGitReview);
+  const workspaceInstanceId = useStore((s) => s.workspaceInstanceId);
   const loadGitStatus = useStore((s) => s.loadGitStatus);
   const stageAll = useStore((s) => s.stageAll);
   const commit = useStore((s) => s.commit);
@@ -191,7 +194,7 @@ export default function SourceControl() {
 
   useEffect(() => {
     const refresh = () => {
-      if (!useStore.getState().gitBusy) void loadGitStatus();
+      if (!useStore.getState().gitBusy) void loadGitStatus(true);
     };
     refresh();
     window.addEventListener("focus", refresh);
@@ -216,7 +219,7 @@ export default function SourceControl() {
 
   const doCommit = async () => {
     const full = message.trim();
-    if (!full || controlsDisabled || !gitStatus.reviewToken) return;
+    if (!full || controlsDisabled || gitReviewRequired || !gitStatus.reviewToken) return;
     // Git convention: first line is the subject, the remainder (after the first
     // newline) is the body — so the textarea's extra lines aren't discarded.
     const nl = full.indexOf("\n");
@@ -244,7 +247,7 @@ export default function SourceControl() {
         <div className="sc__commitbar">
           <button
             className="btn btn--primary"
-            disabled={!message.trim() || !gitStatus.reviewToken || controlsDisabled}
+            disabled={!message.trim() || !gitStatus.reviewToken || gitReviewRequired || controlsDisabled}
             onClick={() => void doCommit()}
           >
             <Check size={15} /> {gitBusy ? "Working…" : `Commit (${staged.length})`}
@@ -261,6 +264,13 @@ export default function SourceControl() {
           </button>
         </div>
       </div>
+      {staged.length > 0 && gitReviewRequired && <div className="sc__empty" role="status">
+        The branch or staged content changed. Open the staged diffs and review the current changes before committing.
+        <button type="button" className="btn" disabled={controlsDisabled || !gitStatus.reviewToken}
+          onClick={() => acknowledgeGitReview(workspaceInstanceId, gitStatus)}>
+          I reviewed the current staged changes
+        </button>
+      </div>}
       {staged.length > 0 && !gitStatus.reviewToken && <div className="sc__empty" role="status">
         {commitRestriction}
       </div>}
@@ -275,11 +285,14 @@ export default function SourceControl() {
         </>
       )}
 
+      {unstaged.some((change) => change.summary === "conflicted") && <div className="sc__empty" role="status">
+        Resolve conflicts and stage the resolved files in Terminal. Stage all is unavailable while conflicts remain.
+      </div>}
       <div className="sc__section-title">
         <span>Changes</span>
         <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
           {unstaged.length > 0 && (
-            <button className="icon-btn" title="Stage all except .novera workspace metadata" aria-label="Stage all" disabled={controlsDisabled} onClick={() => void stageAll()}>
+            <button className="icon-btn" title="Stage all except .novera workspace metadata" aria-label="Stage all" disabled={controlsDisabled || unstaged.some((change) => change.summary === "conflicted")} onClick={() => void stageAll()}>
               <ListPlus size={14} />
             </button>
           )}

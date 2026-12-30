@@ -344,8 +344,8 @@ func TestShouldFinishAfterToolTurnContent(t *testing.T) {
 	if !shouldFinishAfterToolTurnContent("Here is the final review.", updatePlan, donePlan) {
 		t.Fatal("completed update_plan plus visible text should finish")
 	}
-	if !shouldFinishAfterToolTurnContent(strings.Repeat("SEO review findings. ", 20), updatePlan, openPlan) {
-		t.Fatal("substantive combined answer should finish even if the plan status lags")
+	if shouldFinishAfterToolTurnContent(strings.Repeat("SEO review findings. ", 20), updatePlan, openPlan) {
+		t.Fatal("a long introduction must not finish a plan with pending work")
 	}
 	if shouldFinishAfterToolTurnContent("Updating the plan.", updatePlan, openPlan) {
 		t.Fatal("short plan chatter should not finish while the plan remains open")

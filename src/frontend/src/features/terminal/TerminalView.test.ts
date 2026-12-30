@@ -15,7 +15,8 @@ interface TerminalOutput {
 
 const mocks = vi.hoisted(() => ({
   theme: "light" as ResolvedTheme,
-  created: vi.fn<(terminal: { options: ITerminalOptions }) => void>(),
+  created: vi.fn<(terminal: { options: ITerminalOptions; modes: { bracketedPasteMode: boolean } }) => void>(),
+  openExternal: vi.fn(async () => {}),
   dispose: vi.fn(),
   start: vi.fn(async () => "pty-1"),
   close: vi.fn(async () => {}),
@@ -32,7 +33,7 @@ vi.mock("../../hooks/useResolvedTheme", () => ({ useResolvedTheme: () => mocks.t
 vi.mock("./terminalAttachment", () => ({ attachTerminalRenderer: async () => {} }));
 vi.mock("../../api/services", () => ({
   Term: { Start: mocks.start, Close: mocks.close, Resize: mocks.resize, Write: mocks.writeInput, Read: mocks.read },
-  Workspace: {}, Settings: {}, Git: {}, LLM: {}, Agent: {}, Db: {}, Watcher: {}, Jobs: {}, Artifacts: {}, BigFile: {}, SecretService: {}, Shell: {},
+  Workspace: {}, Settings: {}, Git: {}, LLM: {}, Agent: {}, Db: {}, Watcher: {}, Jobs: {}, Artifacts: {}, BigFile: {}, SecretService: {}, Shell: { OpenExternal: mocks.openExternal },
   errMessage: (error: unknown) => String(error),
 }));
 vi.mock("@xterm/xterm", () => ({
@@ -199,4 +200,93 @@ it("serializes input writes and drops bytes queued for an exited shell", async (
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   }
+});
+
+async function reviewTerminal(check: (host: HTMLDivElement) => Promise<void>) {
+  mockReads();
+  mocks.paste.mockClear();
+  mocks.openExternal.mockClear();
+  mocks.start.mockResolvedValue("review-pty");
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(500);
+  useStore.setState({ ...useStore.getInitialState(), isOpen: true, root: "workspace", workspaceInstanceId: 3 }, true);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(createElement(TerminalView)));
+    await check(host);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+}
+async function pasteInto(host: HTMLDivElement, text: string) {
+  const event = new Event("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "clipboardData", { value: { getData: () => text } });
+  await act(async () => host.querySelector(".term")!.dispatchEvent(event));
+}
+
+it.each([false, true])("reviews sanitized multiline pastes regardless of bracketed mode (%s)", async (mode) => {
+  await reviewTerminal(async (host) => {
+    mocks.created.mock.calls.at(-1)![0].modes.bracketedPasteMode = mode;
+    await pasteInto(host, "safe\x1b[201~\r\nnext\x85");
+    const review = host.querySelector('[aria-label="Review multiline paste"]')!;
+    expect(review.textContent).toContain("Terminal control characters were removed");
+    expect(review.querySelector("pre")?.textContent).toContain("safe[201~");
+    expect(review.querySelector("pre")?.textContent).toContain("next");
+    expect(mocks.paste).not.toHaveBeenCalled();
+    const buttons = review.querySelectorAll("button");
+    expect(document.activeElement).toBe(buttons[0]);
+    await act(async () => buttons[1].click());
+    expect(mocks.paste).toHaveBeenCalledExactlyOnceWith("safe[201~\r\nnext");
+  });
+});
+
+it("reviews control-only single-line pastes and keeps ordinary single-line pastes immediate", async () => {
+  await reviewTerminal(async (host) => {
+    await pasteInto(host, "a\x00b");
+    const review = host.querySelector('[aria-label="Review multiline paste"]')!;
+    expect(review.querySelector("pre")?.textContent).toBe("ab");
+    await act(async () => review.querySelector("button")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    expect(host.querySelector('[aria-label="Review multiline paste"]')).toBeNull();
+    expect(mocks.paste).not.toHaveBeenCalled();
+    await pasteInto(host, "one\ttwo");
+    expect(mocks.paste).toHaveBeenCalledExactlyOnceWith("one\ttwo");
+  });
+});
+
+it("shows the actual OSC link destination and requires explicit session-scoped navigation", async () => {
+  await reviewTerminal(async (host) => {
+    const activate = (uri: string, options: MouseEventInit = { ctrlKey: true, detail: 1 }) => {
+      const terminal = mocks.created.mock.calls.at(-1)![0];
+      return act(async () => terminal.options.linkHandler!.activate(new MouseEvent("click", options), uri,
+        { start: { x: 1, y: 1 }, end: { x: 2, y: 1 } }));
+    };
+    await activate("https://evil.example/login", { detail: 1 });
+    expect(host.querySelector('[aria-label="Review terminal link"]')).toBeNull();
+    await activate("https://evil.example/login");
+    let review = host.querySelector('[aria-label="Review terminal link"]')!;
+    expect(review.querySelector("pre")?.textContent).toBe("https://evil.example/login");
+    expect(mocks.openExternal).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(review.querySelector("button"));
+    await act(async () => review.querySelector("button")!.click());
+    expect(mocks.openExternal).not.toHaveBeenCalled();
+    // A keyboard-generated activation can reach the same review without Ctrl.
+    await activate("https://safe.example/path", { detail: 0 });
+    review = host.querySelector('[aria-label="Review terminal link"]')!;
+    await act(async () => review.querySelectorAll("button")[1].click());
+    expect(mocks.openExternal).toHaveBeenCalledExactlyOnceWith("https://safe.example/path");
+    await activate("https://another.example/path");
+    review = host.querySelector('[aria-label="Review terminal link"]')!;
+    await act(async () => useStore.setState({ workspaceTransitioning: true }));
+    await act(async () => review.querySelectorAll("button")[1].click());
+    expect(mocks.openExternal).toHaveBeenCalledTimes(1);
+    await act(async () => mocks.pendingOutput.get("review-pty")?.({ exited: true, code: 0 }));
+    expect(host.querySelector('[aria-label="Review terminal link"]')).toBeNull();
+  });
 });

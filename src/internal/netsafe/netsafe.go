@@ -8,7 +8,6 @@ package netsafe
 
 import (
 	"errors"
-	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -34,11 +33,11 @@ func ValidateEndpoint(base string) error {
 	if isMetadataHostname(host) {
 		return errors.New("Refusing to connect to a cloud-metadata address.")
 	}
-	if ip := net.ParseIP(host); ip != nil && !isExplicitLoopbackHost(host) {
-		addr, ok := netip.AddrFromSlice(ip)
-		if !ok || isBlockedAddress(addr.Unmap()) {
-			return errors.New("Refusing to connect to a non-public address.")
-		}
+	if strings.Contains(host, "%") {
+		return errors.New("The base URL cannot include an IPv6 zone.")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && !isExplicitLoopbackHost(host) && isBlockedAddress(addr.Unmap()) {
+		return errors.New("Refusing to connect to a non-public address.")
 	}
 	return nil
 }

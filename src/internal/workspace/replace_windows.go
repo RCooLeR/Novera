@@ -8,10 +8,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"novera/internal/persistfile"
 )
 
 var replaceFileW = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReplaceFileW")
@@ -70,7 +71,101 @@ func prepareReplacement(tmp *os.File, dest string) error {
 // ReplaceFileW merges the original streams and security information. Supply
 // a unique backup name so a failed move cannot orphan the original file.
 func replaceExisting(tmp, dest string) error {
+	return replaceExistingWithOps(tmp, dest, replacementOps{
+		replace: nativeReplaceFile, remove: os.Remove, restore: renameNoReplace,
+		retry: persistfile.RetryFileOperation,
+	})
+}
+
+type replacementOps struct {
+	replace func(string, string, string) error
+	remove  func(string) error
+	restore func(string, string) error
+	retry   func(func() error) error
+}
+
+func replaceExistingWithOps(tmp, dest string, ops replacementOps) error {
 	backup := filepath.Join(filepath.Dir(dest), ".novera-"+rand.Text()+".bak")
+	original, err := os.Lstat(dest)
+	if err != nil {
+		return err
+	}
+	staged, err := os.Lstat(tmp)
+	if err != nil {
+		return err
+	}
+	if !original.Mode().IsRegular() || !staged.Mode().IsRegular() {
+		return ErrRawNotRegular
+	}
+	expectedRevision := revisionOfFile(dest)
+	finish := func() error {
+		if err := ops.retry(func() error {
+			info, err := os.Lstat(backup)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !os.SameFile(original, info) {
+				return ErrStale
+			}
+			return ops.remove(backup)
+		}); err != nil {
+			return &savedWithBackupWarning{path: backup}
+		}
+		return nil
+	}
+	return ops.retry(func() error {
+		current, err := os.Lstat(dest)
+		if err != nil || !os.SameFile(original, current) || current.Size() != original.Size() || !current.ModTime().Equal(original.ModTime()) || revisionOfFile(dest) != expectedRevision {
+			return ErrStale
+		}
+		currentStage, err := os.Lstat(tmp)
+		if err != nil || !os.SameFile(staged, currentStage) || currentStage.Size() != staged.Size() || !currentStage.ModTime().Equal(staged.ModTime()) {
+			return ErrStale
+		}
+		cause := ops.replace(tmp, dest, backup)
+		if cause == nil {
+			return finish()
+		}
+		// ReplaceFileW can move either name before reporting an error. Determine
+		// the result by pinned identities, never by the error code alone.
+		after, destinationErr := os.Lstat(dest)
+		if destinationErr == nil && os.SameFile(staged, after) {
+			return finish()
+		}
+		recovered, backupErr := os.Lstat(backup)
+		if backupErr == nil {
+			if !os.SameFile(original, recovered) {
+				return fmt.Errorf("replacement failed and its backup identity changed; inspect %q", backup)
+			}
+			if errors.Is(destinationErr, os.ErrNotExist) {
+				restoreErr := ops.retry(func() error {
+					info, err := os.Lstat(backup)
+					if err != nil || !os.SameFile(original, info) || revisionOfFile(backup) != expectedRevision {
+						return ErrStale
+					}
+					if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+						return ErrStale
+					}
+					return ops.restore(backup, dest)
+				})
+				if restoreErr == nil {
+					return fmt.Errorf("save failed; the original file was restored: %v", cause)
+				}
+				return fmt.Errorf("save failed; the original remains at %q because restoration failed: %v (replacement: %v)", backup, restoreErr, cause)
+			}
+			return fmt.Errorf("save failed; the destination changed and the original remains at %q: %v", backup, cause)
+		}
+		if !errors.Is(backupErr, os.ErrNotExist) {
+			return fmt.Errorf("cannot inspect replacement backup %q: %v", backup, backupErr)
+		}
+		return fmt.Errorf("cannot replace the file while preserving metadata: %w", cause)
+	})
+}
+
+func nativeReplaceFile(tmp, dest, backup string) error {
 	original, err := windows.UTF16PtrFromString(dest)
 	if err != nil {
 		return err
@@ -83,20 +178,9 @@ func replaceExisting(tmp, dest string) error {
 	if err != nil {
 		return err
 	}
-	for attempt := 0; ; attempt++ {
-		ok, _, cause := replaceFileW.Call(uintptr(unsafe.Pointer(original)), uintptr(unsafe.Pointer(replacement)), uintptr(unsafe.Pointer(recovery)), 0, 0, 0)
-		if ok != 0 {
-			if err := os.Remove(backup); err != nil {
-				return fmt.Errorf("file saved but the original backup remains at %q: %w", backup, err)
-			}
-			return nil
-		}
-		if _, err := os.Lstat(backup); err == nil {
-			return fmt.Errorf("save failed. The original is available at %q: %w", backup, cause)
-		}
-		if attempt >= 3 || !errors.Is(cause, windows.ERROR_SHARING_VIOLATION) {
-			return fmt.Errorf("cannot replace the file while preserving metadata: %w", cause)
-		}
-		time.Sleep((25 * time.Millisecond) << attempt)
+	ok, _, cause := replaceFileW.Call(uintptr(unsafe.Pointer(original)), uintptr(unsafe.Pointer(replacement)), uintptr(unsafe.Pointer(recovery)), 0, 0, 0)
+	if ok != 0 {
+		return nil
 	}
+	return cause
 }

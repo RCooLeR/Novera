@@ -12,11 +12,18 @@ import (
 
 func detectMetadata(path string, size int64, sample []byte) Metadata {
 	truncatedSample := int64(len(sample)) < size
-	enc := encodingx.DetectSample(sample)
+	var enc encodingx.Info
 	if truncatedSample {
 		enc = encodingx.DetectPrefixSample(sample)
+	} else {
+		enc = encodingx.DetectSample(sample)
 	}
 	binary, binaryConfidence := detectBinary(sample, truncatedSample)
+	var override string
+	if recovered, ok := encodingx.RecoverViewerEncoding(sample, enc, truncatedSample, binary); ok {
+		enc = recovered
+		override = enc.Name
+	}
 	if enc.RequiresConfirmation || strings.HasPrefix(enc.Name, "UTF-16") || strings.HasPrefix(enc.Name, "UTF-32") {
 		binary = false
 		binaryConfidence = enc.Confidence
@@ -27,6 +34,8 @@ func detectMetadata(path string, size int64, sample []byte) Metadata {
 	}
 
 	return Metadata{
+		automaticViewerFallback:      override != "",
+		EncodingOverride:             override,
 		Path:                         path,
 		Size:                         size,
 		Encoding:                     enc.Name,
@@ -38,6 +47,15 @@ func detectMetadata(path string, size int64, sample []byte) Metadata {
 		Binary:                       binary,
 		BinaryConfidence:             binaryConfidence,
 	}
+}
+
+// PersistentViewerEncoding carries only a user's explicit choice through
+// refresh. A newly readable sample should restore automatic detection.
+func (meta Metadata) PersistentViewerEncoding() string {
+	if meta.automaticViewerFallback {
+		return ""
+	}
+	return meta.EncodingOverride
 }
 
 // ValidateViewerEncoding rejects incompatible choices before disturbing the
@@ -75,6 +93,7 @@ func applyViewerEncoding(meta *Metadata, encoding string, sample []byte) error {
 	}
 	decoded := encodingx.DecodeBytesBestEffort(encoding, sample)
 	meta.EncodingOverride = encoding
+	meta.automaticViewerFallback = false
 	meta.Encoding = encoding
 	meta.EncodingRequiresConfirmation = false
 	meta.LineEnding = sampleLineEnding(decoded, int64(len(sample)) < meta.Size)

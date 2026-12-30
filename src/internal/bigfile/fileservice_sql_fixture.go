@@ -2,6 +2,7 @@ package bigfile
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,7 +16,7 @@ import (
 )
 
 // SqlSampleFixtureViaDialog writes a small "dev fixture" dump: each table's DDL
-// plus only its first rowsPerTable INSERT rows. Samples contain real data.
+// plus only its first rowsPerTable INSERT or REPLACE rows. Samples contain real data.
 func (s *FileService) SqlSampleFixtureViaDialog(fileID string, rowsPerTable int) (TransformResult, error) {
 	preflight, summary, err := s.sqlSummaryFor(fileID)
 	if err != nil {
@@ -51,9 +52,13 @@ func (s *FileService) SqlSampleFixtureViaDialog(fileID string, rowsPerTable int)
 		if err != nil {
 			return 0, err
 		}
+		mode, err := fixtureStringMode(verifiedSource)
+		if err != nil {
+			return 0, err
+		}
 		return writeDataOutput(ctx, current.Doc, current.Path, dst, func(out io.Writer) error {
 			bw := bufio.NewWriterSize(out, 1<<20)
-			if _, err := bw.WriteString(sqlextract.SliceWarning); err != nil {
+			if _, err := bw.WriteString(sqlextract.SlicePreamble(currentSummary) + "-- Fixture contains real source data. Independently sampled rows can omit referenced parents.\n-- REPLACE can overwrite existing rows. Import into an empty test database.\n"); err != nil {
 				return err
 			}
 			var processed int64
@@ -80,10 +85,10 @@ func (s *FileService) SqlSampleFixtureViaDialog(fileID string, rowsPerTable int)
 					if region.Kind == sqlanalyze.RegionCreate {
 						continue
 					}
-					if region.Kind != sqlanalyze.RegionInsert {
-						return fmt.Errorf("table %q: fixture sampling supports INSERT ... VALUES only", tableRange.Name)
+					if region.Kind != sqlanalyze.RegionInsert && region.Kind != sqlanalyze.RegionReplace {
+						return fmt.Errorf("table %q: fixture sampling supports only INSERT or REPLACE with VALUES", tableRange.Name)
 					}
-					sample, sampledRows, read, err := sampleInsertRowsCount(ctx, verifiedSource, region.StartOffset, region.EndOffset, remaining)
+					sample, sampledRows, read, err := sampleInsertRowsCount(ctx, verifiedSource, region.StartOffset, region.EndOffset, remaining, mode)
 					processed += read
 					progress(processed, "bytes read")
 					if err != nil {
@@ -111,7 +116,7 @@ func (s *FileService) SqlSampleFixtureViaDialog(fileID string, rowsPerTable int)
 	result := TransformResult{
 		OutputPath:     dst,
 		RecordsWritten: int64(len(plannedRanges)),
-		Note:           fmt.Sprintf("%d tables · ≤%d rows each · %s", len(plannedRanges), rowsPerTable, fmtByteCount(size)),
+		Note:           sqlextract.ResultNote(fmt.Sprintf("%d tables · ≤%d rows each · %s · Real data. Check foreign keys.", len(plannedRanges), rowsPerTable, fmtByteCount(size)), summary),
 	}
 	if err != nil {
 		return transformResultAfterPublication(result, err)
@@ -139,17 +144,37 @@ func copyRange(ctx context.Context, bw *bufio.Writer, doc document.ReaderAtSize,
 
 const maxFixtureSampleBytes int64 = 8 << 20
 
-// sampleInsertRows returns a strict, syntactically complete INSERT prefix from
-// doc[start:end). The bounded materialized prefix is parsed by the same grammar
-// and safety guard used by SQL reshape; guessed parenthesis counting is not
-// sufficient because column lists, nested expressions, comments, and trailing
-// clauses all affect whether a fixture is safe to publish.
+func fixtureStringMode(r io.ReaderAt) (sqlanalyze.StringMode, error) {
+	if r == nil {
+		return 0, errors.New("INSERT sample reader is required")
+	}
+	var header [sqlanalyze.StringProbeBytes]byte
+	n, err := r.ReadAt(header[:], 0)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return 0, err
+	}
+	return sqlanalyze.DetectStringMode(header[:n]), nil
+}
+
+// sampleInsertRows samples a complete VALUES prefix from doc[start:end).
+// Validate even unsampled tuples and trailing clauses before publication.
 func sampleInsertRows(ctx context.Context, r io.ReaderAt, start, end int64, maxRows int) ([]byte, int64, error) {
-	sample, _, read, err := sampleInsertRowsCount(ctx, r, start, end, maxRows)
+	mode, err := fixtureStringMode(r)
+	if err != nil {
+		return nil, 0, err
+	}
+	sample, _, read, err := sampleInsertRowsCount(ctx, r, start, end, maxRows, mode)
 	return sample, read, err
 }
 
-func sampleInsertRowsCount(ctx context.Context, r io.ReaderAt, start, end int64, maxRows int) ([]byte, int, int64, error) {
+func sampleInsertRowsCount(ctx context.Context, r io.ReaderAt, start, end int64, maxRows int, mode sqlanalyze.StringMode) ([]byte, int, int64, error) {
+	return sampleInsertRowsCountWithLimit(ctx, r, start, end, maxRows, mode, maxFixtureSampleBytes)
+}
+
+func sampleInsertRowsCountWithLimit(ctx context.Context, r io.ReaderAt, start, end int64, maxRows int, mode sqlanalyze.StringMode, memoryLimit int64) ([]byte, int, int64, error) {
+	if memoryLimit <= 0 || memoryLimit > maxFixtureSampleBytes {
+		return nil, 0, 0, errors.New("invalid INSERT sample memory limit")
+	}
 	if r == nil {
 		return nil, 0, 0, errors.New("INSERT sample reader is required")
 	}
@@ -166,12 +191,8 @@ func sampleInsertRowsCount(ctx context.Context, r io.ReaderAt, start, end int64,
 		return nil, 0, 0, err
 	}
 
-	readLength := end - start
-	truncated := false
-	if readLength > maxFixtureSampleBytes {
-		readLength = maxFixtureSampleBytes
-		truncated = true
-	}
+	length := end - start
+	readLength := min(length, memoryLimit)
 	data := make([]byte, int(readLength))
 	n, err := r.ReadAt(data, start)
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -184,15 +205,17 @@ func sampleInsertRowsCount(ctx context.Context, r io.ReaderAt, start, end int64,
 		return nil, 0, int64(n), err
 	}
 
-	sample, rows, satisfied, err := sqlreshape.SampleInsertRows(data, maxRows)
-	if err != nil {
-		if truncated && errors.Is(err, sqlreshape.ErrIncompleteStatement) {
-			return nil, 0, int64(n), fmt.Errorf("sampled SQL row prefix exceeds %d-byte memory limit", maxFixtureSampleBytes)
-		}
-		return nil, 0, int64(n), err
+	// REPLACE is never merged. Stream single large statements to avoid
+	// retaining millions of short tuples, even if they fit the byte cap.
+	replace := len(data) >= len("replace") && bytes.EqualFold(data[:len("replace")], []byte("replace"))
+	if length > readLength || length > sqlanalyze.MaxMergedInsertBytes || replace {
+		tail := &io.LimitedReader{R: io.NewSectionReader(r, start+readLength, length-readLength), N: length - readLength}
+		sample, rows, err := sqlreshape.SampleValuesStatement(ctx, data, tail, length, maxRows, mode)
+		return sample, rows, length - tail.N, err
 	}
-	if truncated && !satisfied {
-		return nil, 0, int64(n), fmt.Errorf("sampled SQL row prefix exceeds %d-byte memory limit", maxFixtureSampleBytes)
+	sample, rows, _, err := sqlreshape.SampleInsertRowsWithMode(data, maxRows, mode)
+	if err != nil {
+		return nil, 0, int64(n), err
 	}
 	if rows == 0 {
 		return nil, 0, int64(n), errors.New("INSERT sample contains no complete VALUES tuples")

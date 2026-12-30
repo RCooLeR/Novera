@@ -54,7 +54,10 @@ func (d *FileDocument) buildIndex(ctx context.Context) error {
 	}
 	defer f.Close()
 	source := io.NewSectionReader(f, 0, d.size)
-	if d.meta.EncodingOverride != "" || !persistentIndexCacheEnabled() || indexCachePath(d.path) == "" {
+	// Files above the hydration limit always build their index live. A
+	// digest and cache write would only consume CPU and managed storage.
+	if !shouldLoadIndexCacheSynchronously(d.size) || d.meta.EncodingOverride != "" ||
+		!persistentIndexCacheEnabled() || indexCachePath(d.path) == "" {
 		if err := d.idx.BuildWithEncoding(ctx, source, d.meta.Encoding); err != nil {
 			return err
 		}

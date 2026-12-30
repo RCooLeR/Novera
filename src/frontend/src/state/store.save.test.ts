@@ -456,6 +456,21 @@ describe("tab saves", () => {
     expect(useStore.getState().tabs[0].content).toBe("newer edit");
   });
 
+  it("lets a pending copy continue in the background without overlapping another write", async () => {
+    installTab(fileTab());
+    useStore.setState({ isOpen: true });
+    const pending = deferred<{ revision: string }>();
+    mocks.writeFile.mockReturnValueOnce(pending.promise);
+    useStore.getState().requestSaveCopy("copy");
+    const copying = useStore.getState().saveCopyTo("saved.txt");
+    useStore.getState().cancelSaveCopy();
+    useStore.getState().requestSaveCopy("as");
+    expect(useStore.getState()).toMatchObject({ saveCopyBusy: true, pendingSaveCopy: null });
+    pending.resolve({ revision: "created" });
+    await expect(copying).resolves.toBeNull();
+    expect(useStore.getState().saveCopyBusy).toBe(false);
+  });
+
   it("saves as a create-only write and retargets the draft after confirmation", async () => {
     const source = fileTab({ encoding: "utf-16le" });
     installTab(source);

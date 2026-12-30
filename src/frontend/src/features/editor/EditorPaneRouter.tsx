@@ -75,6 +75,7 @@ export default function EditorPaneRouter() {
         return (
           <div key={largeTab.instanceId} hidden={!active} style={active ? { display: "contents" } : undefined}>
             <BigFileView
+              active={active}
               abs={absolutePath}
               name={largeTab.name}
               tabPath={largeTab.path}

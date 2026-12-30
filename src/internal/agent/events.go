@@ -21,9 +21,22 @@ func (s *Service) emit(ev agentEvent) {
 // the frontend uses Seq to restore this authoritative backend order. Never hold
 // the lifecycle mutex while calling the external event dispatcher.
 func (s *Service) emitActive(runID string, ev agentEvent) bool {
+	return s.emitRunEvent(runID, ev, nil)
+}
+
+// A file receipt contains the reviewed paths and undo ID, never file
+// content. It may survive cancellation only in its original workspace.
+func (s *Service) emitFileReceipt(ev agentEvent) {
+	workspace, err := trustedAgentWorkspace(s.ws)
+	if err == nil {
+		s.emitRunEvent(ev.RunID, ev, &workspace)
+	}
+}
+
+func (s *Service) emitRunEvent(runID string, ev agentEvent, receipt *agentWorkspace) bool {
 	s.mu.Lock()
 	lease := s.runs[runID]
-	if lease == nil || lease.cancelRequested {
+	if lease == nil || lease.finishing || (receipt == nil && lease.cancelRequested) || (receipt != nil && lease.workspace != *receipt) {
 		s.mu.Unlock()
 		return false
 	}

@@ -2,6 +2,7 @@ package bigfile
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -118,5 +119,97 @@ func TestWriteSafeOutputAtomicallyReplacesCompleteDestination(t *testing.T) {
 	got, readErr := os.ReadFile(destination)
 	if readErr != nil || string(got) != "complete-new-output" {
 		t.Fatalf("destination = %q, %v", got, readErr)
+	}
+}
+
+func TestWriteSafeOutputRejectsAppearedOrChangedDestination(t *testing.T) {
+	for _, existed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing_%v", existed), func(t *testing.T) {
+			source, doc := openOutputTestDocument(t, "source-data")
+			destination := filepath.Join(filepath.Dir(source), "output.txt")
+			if existed {
+				if err := os.WriteFile(destination, []byte("approved"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := writeSafeOutput(doc, source, destination, func(w io.Writer) error {
+				if err := os.WriteFile(destination, []byte("another writer"), 0o600); err != nil {
+					return err
+				}
+				_, err := w.Write([]byte("new output"))
+				return err
+			})
+			if !errors.Is(err, ErrOutputDestinationChanged) {
+				t.Fatalf("destination conflict = %v", err)
+			}
+			got, err := os.ReadFile(destination)
+			if err != nil || string(got) != "another writer" {
+				t.Fatal("intervening destination was overwritten")
+			}
+		})
+	}
+}
+
+func TestWriteSafeOutputUsesDestinationFromApproval(t *testing.T) {
+	source, doc := openOutputTestDocument(t, "source-data")
+	destination := filepath.Join(filepath.Dir(source), "output.txt")
+	expected, err := captureOutputDestination(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(destination, []byte("intervening"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	_, err = writeSafeOutputValidatedContext(withOutputDestination(t.Context(), expected), doc, source, destination, func(io.Writer) error { called = true; return nil }, nil)
+	if !errors.Is(err, ErrOutputDestinationChanged) || called {
+		t.Fatalf("stale approval started producer: called=%v error=%v", called, err)
+	}
+}
+
+func TestWriteSafeOutputRejectsReadOnlyBeforeProducer(t *testing.T) {
+	source, doc := openOutputTestDocument(t, "source-data")
+	destination := filepath.Join(filepath.Dir(source), "readonly.txt")
+	if err := os.WriteFile(destination, []byte("approved"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(destination, 0o600)
+	called := false
+	_, err := writeSafeOutput(doc, source, destination, func(io.Writer) error { called = true; return nil })
+	if err == nil || called {
+		t.Fatalf("readonly destination started producer: called=%v error=%v", called, err)
+	}
+}
+
+func TestOutputDestinationRejectsOtherOpenSession(t *testing.T) {
+	s := NewFileService()
+	t.Cleanup(func() { _ = s.ServiceShutdown() })
+	path := filepath.Join(t.TempDir(), "open.txt")
+	if err := os.WriteFile(path, []byte("synthetic"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := s.OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.reviewOutputDestination(path); err == nil {
+		t.Fatal("open destination was approved")
+	}
+	alias := filepath.Join(filepath.Dir(path), "alias.txt")
+	if err := os.Link(path, alias); err == nil {
+		if _, err := s.reviewOutputDestination(alias); err == nil {
+			t.Fatal("hard-link alias of an open destination was approved")
+		}
+	}
+	if err := os.Remove(path); err == nil {
+		if _, err := s.reviewOutputDestination(path); err == nil {
+			t.Fatal("deleted-but-open destination path was approved")
+		}
+	}
+	if err := s.CloseFile(meta.FileID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.reviewOutputDestination(path); err != nil {
+		t.Fatal(err)
 	}
 }

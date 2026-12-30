@@ -3,12 +3,13 @@ import { useStore } from "../../state/store";
 import { displayPath } from "../../lib/workspace/displayPath";
 import type { DumpOutputFeedback } from "../../state/slices/toolsSlice";
 
-export default function DumpOutputForm({ rel, initialOutput, outputLabel, submitLabel, focusPath, write }: {
+export default function DumpOutputForm({ rel, initialOutput, outputLabel, submitLabel, focusPath, disabled, write }: {
   rel: string;
   initialOutput: string;
   outputLabel: string;
   submitLabel: string;
   focusPath?: boolean;
+  disabled?: boolean;
   write: (outRel: string) => Promise<DumpOutputFeedback | null>;
 }) {
   const root = useStore((state) => state.root);
@@ -18,7 +19,7 @@ export default function DumpOutputForm({ rel, initialOutput, outputLabel, submit
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy || !outRel.trim()) return;
+    if (busy || disabled || !outRel.trim()) return;
     setFeedback(null);
     setFeedback(await write(outRel));
   };
@@ -37,7 +38,7 @@ export default function DumpOutputForm({ rel, initialOutput, outputLabel, submit
           {outputLabel}
           <input autoFocus={focusPath} value={outRel} disabled={busy} spellCheck={false} onChange={(event) => setOutRel(event.target.value)} />
         </label>
-        <button type="submit" className="btn btn--primary" disabled={busy || !outRel.trim()}>
+        <button type="submit" className="btn btn--primary" disabled={busy || disabled || !outRel.trim()}>
           {busy ? "Writing…" : submitLabel}
         </button>
       </div>

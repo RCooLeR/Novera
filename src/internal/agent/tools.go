@@ -15,6 +15,7 @@ type tool struct {
 	gated       bool // non-mutating but sensitive (e.g. reads DB rows); gated behind approval
 	run         func(args map[string]any) (string, error)
 	runContext  func(context.Context, map[string]any) (string, error)
+	runDatabase func(context.Context, map[string]any, databaseApproval) (string, error)
 	runFile     func(args map[string]any, approved approvalIntentState) (string, error)
 }
 

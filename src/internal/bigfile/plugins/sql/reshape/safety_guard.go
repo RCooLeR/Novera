@@ -3,6 +3,7 @@ package reshape
 import (
 	"fmt"
 
+	"novera/internal/bigfile/plugins/sql/analyze"
 	sqldelimiter "novera/internal/bigfile/plugins/sql/delimiter"
 )
 
@@ -14,7 +15,13 @@ import (
 // State and token storage are constant-sized, so the guard remains independent
 // of source-file, statement, comment, and identifier length.
 type reshapeSafetyGuard struct {
-	offset int64
+	offset       int64
+	strings      analyze.StringMode
+	sqlMode      analyze.SQLModeGuard
+	pendingQuote bool
+	wordEnd      bool
+	pendingCR    bool
+	prevE        bool
 
 	mode       reshapeGuardMode
 	escaped    bool
@@ -54,6 +61,17 @@ const (
 func (g *reshapeSafetyGuard) Step(c byte) error {
 	offset := g.offset
 	g.offset++
+	if g.pendingCR && c != '\n' {
+		return fmt.Errorf("%w at byte %d: bare carriage return in line comment", ErrUnsupportedLexicalConstruct, offset-1)
+	}
+	g.pendingCR = c == '\r' && (g.mode == reshapeGuardLineComment || g.dashComment)
+	if g.pendingQuote && !analyze.WordContinuation(c) {
+		return fmt.Errorf("%w at byte %d: ambiguous backslash before quote without a dump header", ErrUnsupportedLexicalConstruct, offset-1)
+	}
+	g.pendingQuote = false
+	if g.sqlMode.Step(c, g.mode == reshapeGuardNormal || g.mode == reshapeGuardBlockComment || g.mode == reshapeGuardBacktick) {
+		return fmt.Errorf("%w at byte %d: NO_BACKSLASH_ESCAPES changes string boundaries", ErrUnsupportedLexicalConstruct, offset)
+	}
 
 	// Keep the existing raw client-directive refusal first so DELIMITER $$ is
 	// classified as a delimiter error rather than as a dollar-quote hazard.
@@ -75,20 +93,30 @@ func (g *reshapeSafetyGuard) Step(c byte) error {
 		g.noteQuotedByte(c)
 		switch {
 		case g.escaped:
+			g.pendingQuote = c == '\'' && g.strings == analyze.UnknownStrings
+			if g.pendingQuote && !g.wordEnd {
+				return fmt.Errorf("%w at byte %d: ambiguous backslash before quote without a dump header", ErrUnsupportedLexicalConstruct, offset)
+			}
 			g.escaped = false
-		case c == '\\':
+		case c == '\\' && g.strings != analyze.StandardStrings:
 			g.escaped = true
 		case c == '\'':
 			g.mode = reshapeGuardNormal
 			g.justExited = c
+		}
+		if !g.escaped {
+			g.wordEnd = analyze.WordContinuation(c)
 		}
 		return nil
 	case reshapeGuardDoubleQuote:
 		g.noteQuotedByte(c)
 		switch {
 		case g.escaped:
+			if c == '"' && g.strings == analyze.UnknownStrings {
+				return fmt.Errorf("%w at byte %d: ambiguous backslash before double quote", ErrUnsupportedLexicalConstruct, offset)
+			}
 			g.escaped = false
-		case c == '\\':
+		case c == '\\' && g.strings != analyze.StandardStrings:
 			g.escaped = true
 		case c == '"':
 			g.mode = reshapeGuardNormal
@@ -185,6 +213,10 @@ func (g *reshapeSafetyGuard) Step(c byte) error {
 }
 
 func (g *reshapeSafetyGuard) stepNormal(c byte, offset int64) error {
+	if c == '\'' && g.prevE && g.strings == analyze.StandardStrings {
+		return fmt.Errorf("%w at byte %d: PostgreSQL escape string", ErrUnsupportedLexicalConstruct, offset-1)
+	}
+	g.prevE = c == 'e' || c == 'E'
 	if g.prevLess && c == '<' {
 		return fmt.Errorf("%w at byte %d: Oracle block label", ErrUnsupportedLexicalConstruct, offset-1)
 	}
@@ -206,6 +238,7 @@ func (g *reshapeSafetyGuard) stepNormal(c byte, offset int64) error {
 		g.markLive(c)
 		g.mode = reshapeGuardSingleQuote
 		g.escaped = false
+		g.wordEnd = false
 	case '"':
 		g.markLive(c)
 		g.mode = reshapeGuardDoubleQuote
@@ -240,6 +273,9 @@ func (g *reshapeSafetyGuard) stepNormal(c byte, offset int64) error {
 }
 
 func (g *reshapeSafetyGuard) Finish() error {
+	if g.pendingCR {
+		return fmt.Errorf("%w: bare carriage return in line comment", ErrUnsupportedLexicalConstruct)
+	}
 	if g.delimiter.Finish() {
 		return ErrUnsupportedDelimiter
 	}

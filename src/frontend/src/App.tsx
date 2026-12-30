@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect } from "react";
 import { Events, Window } from "@wailsio/runtime";
 import { useStore } from "./state/store";
+import { keyboardShortcutKey } from "./app/keyboardShortcuts";
 import BootSplash from "./app/BootSplash";
 import { useResolvedTheme } from "./hooks/useResolvedTheme";
 import { useWorkspaceTrust } from "./app/workspaceTrust";
@@ -15,7 +16,7 @@ import {
   parseBigFileJobEnd,
   parseBigFileJobProgress,
   parseBigFileJobStart,
-  parseChangedPath,
+  parseChangedFile,
   parseErrorMessage,
   parseLLMEvent,
   parseMenuAction,
@@ -24,6 +25,7 @@ import Workbench from "./app/Workbench";
 import { ClearChatModal } from "./features/assistant";
 import { CloseTabModal, SaveCopyModal } from "./features/editor";
 import DraftRecoveryModal from "./features/editor/DraftRecoveryModal";
+import RetainedEdits from "./features/bigfile/viewer/RetainedEdits";
 import StatusBar from "./app/StatusBar";
 import Welcome from "./app/Welcome";
 import { ConfirmDeleteModal, FileContextMenu, FileOpModal } from "./features/explorer";
@@ -148,8 +150,8 @@ export default function App() {
       }
     });
     const offFs = Events.On("fs:changed", (e: { data: unknown }) => {
-      const path = parseChangedPath(e.data);
-      if (path) void reloadIfChanged(path);
+      const changed = parseChangedFile(e.data);
+      if (changed) void reloadIfChanged(changed.path, changed.removed);
       else setStatus("Ignored a malformed filesystem change event.", "error");
     });
     const offRewatch = Events.On("fs:rewatch", () => {
@@ -249,8 +251,7 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if (!booted || e.defaultPrevented || e.isComposing || e.altKey || e.getModifierState("AltGraph")) return;
       const mod = e.ctrlKey || e.metaKey;
-      const key = /^Key[A-Z]$/.test(e.code) ? e.code.slice(3).toLowerCase()
-        : e.code === "Backquote" ? "`" : e.key.toLowerCase();
+      const key = keyboardShortcutKey(e);
       if (mod && document.querySelector('[aria-modal="true"]')) {
         if (["s", "o", "w", "p", "b", "`"].includes(key)) e.preventDefault();
         return;
@@ -313,6 +314,7 @@ export default function App() {
 
   const workbench = (
     <div className="app">
+      <RetainedEdits />
       {isOpen ? (
         <Workbench />
       ) : (

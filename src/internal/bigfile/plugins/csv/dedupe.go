@@ -57,7 +57,7 @@ func (e *DedupeBudgetError) Error() string {
 		unit = "distinct keys"
 	}
 	return fmt.Sprintf(
-		"exact CSV deduplication refused record %d: %s would grow from %d to %d, exceeding the configured limit %d after %d distinct keys; disk-backed deduplication is not available and the final output was not published",
+		"exact CSV deduplication refused record %d: %s would grow from %d to %d, exceeding the safety limit %d after %d distinct keys; disk-backed deduplication is not available and the final output was not published",
 		e.Record, unit, e.Used, e.Required, e.Limit, e.DistinctKeys,
 	)
 }

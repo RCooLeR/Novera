@@ -20,6 +20,18 @@ env:
   WAILS_VERSION: "v3.1.0"
 
 jobs:
+  validate:
+    name: Validate the tagged revision
+    uses: ./.github/workflows/ci.yml
+
+  security:
+    name: Check the tagged revision for security issues
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/security.yml
+
   release-gate:
     name: Release publication intentionally disabled
     runs-on: ubuntu-24.04
@@ -32,7 +44,7 @@ jobs:
 
   package:
     name: Package ${{ matrix.target }}
-    needs: release-gate
+    needs: [release-gate, validate, security]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -107,13 +119,30 @@ jobs:
           echo "NOVERA_BUILD_CHANNEL=$channel" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
 
-      - name: Build Windows app
-        if: matrix.target == 'windows-amd64'
-        run: task build
-
-      - name: Build native Windows ARM64 app
-        if: matrix.target == 'windows-arm64'
-        run: task windows:build ARCH=arm64
+      - name: Build and verify the signed Windows app and installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+          SIGN_THUMBPRINT: ${{ vars.SIGN_THUMBPRINT }}
+          TIMESTAMP_SERVER: ${{ vars.TIMESTAMP_SERVER }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:MATRIX_TARGET -notmatch '^windows-(amd64|arm64)$') { throw 'Unexpected Windows target' }
+          $arch = $Matches[1]
+          if ($env:SIGN_THUMBPRINT -notmatch '^[a-f0-9]{40}$' -or
+              $env:TIMESTAMP_SERVER -notmatch '^https://[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._/-]*)?$') {
+            throw 'Configure the approved Windows signer and HTTPS timestamp server before packaging.'
+          }
+          task windows:sign:installer "ARCH=$arch" CGO_ENABLED=0
+          if ($LASTEXITCODE -ne 0) { throw 'Windows signing failed' }
+          $metadata = go version -m bin/Novera.exe
+          if ($LASTEXITCODE -ne 0 -or -not ($metadata -match "GOARCH=$arch$")) { throw 'Unexpected Windows architecture' }
+          foreach ($file in 'bin/Novera.exe', "bin/Novera-$arch-installer.exe") {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $env:SIGN_THUMBPRINT -or
+                -not $signature.TimeStamperCertificate) { throw "Missing or unexpected signature on $file" }
+          }
 
       - name: Build macOS app bundle
         if: matrix.target == 'darwin-universal'
@@ -123,7 +152,14 @@ jobs:
         if: matrix.target == 'linux-amd64'
         run: task build
 
-      - name: Create Windows archive
+      - name: Verify bundled dependency notices
+        run: node src/frontend/scripts/check-third-party-notices.mjs
+
+      - name: Verify Windows binary notice inventory
+        if: runner.os == 'Windows'
+        run: node src/frontend/scripts/check-third-party-notices.mjs bin/Novera.exe
+
+      - name: Stage signed Windows installer and portable archive
         if: runner.os == 'Windows'
         shell: pwsh
         env:
@@ -134,13 +170,19 @@ jobs:
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item "bin/Novera.exe" "$stage/Novera.exe"
           Copy-Item "README.md" "$stage/README.md"
+          Copy-Item "src/frontend/dist/THIRD-PARTY-NOTICES.txt" "$stage/THIRD-PARTY-NOTICES.txt"
+          Copy-Item "src/frontend/dist/THIRD-PARTY-INVENTORY.json" "$stage/THIRD-PARTY-INVENTORY.json"
           New-Item -ItemType Directory -Force "dist/release" | Out-Null
+          $arch = $env:MATRIX_TARGET.Split('-')[1]
+          Copy-Item "bin/Novera-$arch-installer.exe" "dist/release/Novera_${env:GITHUB_REF_NAME}_${target}_installer.exe"
           Compress-Archive -Path $stage -DestinationPath "dist/release/Novera_${env:GITHUB_REF_NAME}_${target}.zip" -Force
 
       - name: Create macOS archive
         if: matrix.target == 'darwin-universal'
         run: |
           mkdir -p dist/release
+          cp src/frontend/dist/THIRD-PARTY-NOTICES.txt bin/Novera.app/Contents/Resources/
+          cp src/frontend/dist/THIRD-PARTY-INVENTORY.json bin/Novera.app/Contents/Resources/
           ditto -c -k --keepParent bin/Novera.app "dist/release/Novera_${GITHUB_REF_NAME}_darwin_universal.zip"
 
       - name: Create Linux archive
@@ -149,6 +191,8 @@ jobs:
           mkdir -p dist/linux/Novera dist/release
           cp bin/Novera dist/linux/Novera/Novera
           cp README.md dist/linux/Novera/README.md
+          cp src/frontend/dist/THIRD-PARTY-NOTICES.txt dist/linux/Novera/
+          cp src/frontend/dist/THIRD-PARTY-INVENTORY.json dist/linux/Novera/
           cp bin/desktop/appicon.png dist/linux/Novera/Novera.png
           if [ -f src/build/linux/Novera.desktop ]; then
             cp src/build/linux/Novera.desktop dist/linux/Novera/Novera.desktop
@@ -241,7 +285,7 @@ jobs:
         run: |
           set -euo pipefail
           test ! -e checksums.txt
-          for asset in windows_amd64.zip windows_arm64.zip darwin_universal.zip linux_amd64.tar.gz; do
+          for asset in windows_amd64.zip windows_arm64.zip windows_amd64_installer.exe windows_arm64_installer.exe darwin_universal.zip linux_amd64.tar.gz; do
             test -s "Novera_${GITHUB_REF_NAME}_${asset}"
           done
           sha256sum -- * > ../release-checksums.txt

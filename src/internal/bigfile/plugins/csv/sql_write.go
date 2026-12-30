@@ -66,7 +66,7 @@ func mysqlBooleanLiteral(value string) (string, error) {
 	case value == "0", strings.EqualFold(value, "false"):
 		return "0", nil
 	default:
-		return "", fmt.Errorf("value %q is not a MySQL BOOLEAN; expected true, false, 1, 0, or an exact configured NULL token", value)
+		return "", errors.New("value is not a MySQL BOOLEAN; expected true, false, 1, 0, or an exact configured NULL token")
 	}
 }
 
@@ -224,6 +224,10 @@ func quoteSQLString(value string) (string, error) {
 	return out, err
 }
 
+// MySQLTextLiteral preserves exact valid UTF-8 text without depending on the
+// importing connection's character set or backslash-escape SQL mode.
+func MySQLTextLiteral(value string) (string, error) { return quoteSQLString(value) }
+
 // quoteSQLValue emits a MySQL value without depending on
 // NO_BACKSLASH_ESCAPES or the importing connection character set. Printable
 // ASCII uses apostrophe doubling. Backslashes, supported controls, and
@@ -244,26 +248,10 @@ func quoteSQLValue(value string, policy InvalidValuePolicy) (out string, sanitiz
 			}
 			return "", false, fmt.Errorf("invalid UTF-8 byte 0x%02X cannot be emitted safely: %w", value[i], errInvalidSQLValue)
 		}
-		switch r {
-		case 0, '\b', '\t', '\n', '\r', 0x1A, '\\':
+		if r < 0x20 || r >= 0x7F || r == '\\' {
 			requiresHex = true
-			b.WriteString(value[i : i+size])
-		default:
-			if r < 0x20 || r == 0x7F {
-				if policy == InvalidValueReplace {
-					b.WriteRune('\uFFFD')
-					sanitized = true
-					requiresHex = true
-					i += size
-					continue
-				}
-				return "", false, fmt.Errorf("control character U+%04X cannot be emitted safely: %w", r, errInvalidSQLValue)
-			}
-			if r > 0x7F {
-				requiresHex = true
-			}
-			b.WriteString(value[i : i+size])
 		}
+		b.WriteString(value[i : i+size])
 		i += size
 	}
 	normalized := b.String()

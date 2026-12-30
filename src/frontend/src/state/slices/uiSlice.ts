@@ -10,7 +10,7 @@ import {
 } from "../../api/services";
 import type { StatusKind, Status, State } from "../storeTypes";
 import {
-  workspaceFileStateGeneration,
+  workspacePathStateGeneration,
   jobsListRequests,
   auditLogRequests,
   diagnosticsRequests,
@@ -201,19 +201,19 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
     }
     if (requested.workspaceTransitioning) return;
     const workspaceInstanceId = requested.workspaceInstanceId;
-    const fileGeneration = workspaceFileStateGeneration;
+    const fileGeneration = workspacePathStateGeneration;
     const request = diagnosticsRequests.begin();
     const isCurrent = () => diagnosticsRequests.isCurrent(request) && canReportWorkspaceDiagnostic(get(), workspaceInstanceId);
     set({ loadingDiagnostics: true, diagnosticsError: null });
     try {
       const d = await diagnosticsRequests.track(request, Workspace.Diagnostics());
-      if (isCurrent() && workspaceFileStateGeneration === fileGeneration) set({ diagnostics: d });
+      if (isCurrent() && workspacePathStateGeneration === fileGeneration) set({ diagnostics: d });
     } catch (e) {
-      if (isCurrent() && workspaceFileStateGeneration === fileGeneration) set({ diagnostics: null, diagnosticsError: errMessage(e) });
+      if (isCurrent() && workspacePathStateGeneration === fileGeneration) set({ diagnostics: null, diagnosticsError: errMessage(e) });
     } finally {
       if (isCurrent()) {
         set({ loadingDiagnostics: false });
-        if (workspaceFileStateGeneration !== fileGeneration) {
+        if (workspacePathStateGeneration !== fileGeneration) {
           set({ diagnostics: null, diagnosticsError: "Workspace files changed during the scan. Run the scan again." });
         }
       }
@@ -230,22 +230,22 @@ export const createUiSlice: StateCreator<State, [], [], UiSlice> = (set, get) =>
     }
     if (requested.workspaceTransitioning) return;
     const workspaceInstanceId = requested.workspaceInstanceId;
-    const fileGeneration = workspaceFileStateGeneration;
+    const fileGeneration = workspacePathStateGeneration;
     const request = fileIndexRequests.begin();
     const isCurrent = () => fileIndexRequests.isCurrent(request) && canReportWorkspaceDiagnostic(get(), workspaceInstanceId);
     set({ loadingAllFiles: true, allFilesError: null });
     try {
       const files = await fileIndexRequests.track(request, Workspace.ListAllFiles());
-      if (isCurrent() && workspaceFileStateGeneration === fileGeneration) {
+      if (isCurrent() && workspacePathStateGeneration === fileGeneration) {
         set({ allFiles: files, loadingAllFiles: false });
       }
     } catch (e) {
-      if (isCurrent() && workspaceFileStateGeneration === fileGeneration) {
+      if (isCurrent() && workspacePathStateGeneration === fileGeneration) {
         set({ loadingAllFiles: false, allFilesError: errMessage(e) });
         get().setStatus(errMessage(e), "error");
       }
     } finally {
-      if (isCurrent() && workspaceFileStateGeneration !== fileGeneration) {
+      if (isCurrent() && workspacePathStateGeneration !== fileGeneration) {
         set({ loadingAllFiles: false, allFilesError: "Workspace files changed during indexing." });
       }
     }

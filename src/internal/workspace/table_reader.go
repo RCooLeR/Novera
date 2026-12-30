@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"archive/zip"
 	"bytes"
 	"errors"
 	"fmt"
@@ -9,8 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/xuri/excelize/v2"
 
 	"novera/internal/bigfile/plugins/csv"
 )
@@ -72,7 +69,12 @@ func openTableIter(abs, rel, delim string) ([]string, *tableIter, error) {
 		if !ok {
 			header = nil
 		}
-		return header, &tableIter{next: next, close: closer, sheet: sheet}, nil
+		header, sampledNext, err := sampleWorkbookColumns(header, next)
+		if err != nil {
+			closer()
+			return nil, nil, err
+		}
+		return header, &tableIter{next: sampledNext, close: closer, sheet: sheet}, nil
 	case ".csv", ".tsv":
 		f, err := os.Open(abs)
 		if err != nil {
@@ -108,6 +110,55 @@ func openTableIter(abs, rel, delim string) ([]string, *tableIter, error) {
 	return nil, nil, fmt.Errorf("not a tabular file: %s", ext)
 }
 
+// A workbook may begin with a title or blank row. Use a bounded leading sample
+// to discover columns, then replay every sampled data row in its original
+// position. The first row remains the header; no data or blank rows are skipped.
+func sampleWorkbookColumns(header []string, next func() ([]string, bool, error)) ([]string, func() ([]string, bool, error), error) {
+	header = append([]string(nil), header[:min(len(header), maxTableCols+1)]...)
+	originalColumns := len(header)
+	var rows [][]string
+	sampleBytes := 0
+	for range 32 {
+		rec, ok, err := next()
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			break
+		}
+		rec = normalizeRow(rec, min(len(rec), maxTableCols+1))
+		rowBytes, err := tableRowBytes(rec)
+		if err != nil {
+			return nil, nil, err
+		}
+		if rowBytes > tablePageMaxBytes {
+			return nil, nil, errors.New("workbook sample row exceeds the page byte budget")
+		}
+		rows = append(rows, rec)
+		for len(header) < len(rec) {
+			header = append(header, "")
+		}
+		sampleBytes += rowBytes
+		if sampleBytes >= tablePageMaxBytes {
+			break
+		}
+	}
+	for i := originalColumns; i < len(header); i++ {
+		header[i] = fmt.Sprintf("Column %d", i+1)
+	}
+	index := 0
+	replay := func() ([]string, bool, error) {
+		if index < len(rows) {
+			row := rows[index]
+			rows[index] = nil
+			index++
+			return row, true, nil
+		}
+		return next()
+	}
+	return header, replay, nil
+}
+
 func csvNext(r *csv.GridReader) func() ([]string, bool, error) {
 	return func() ([]string, bool, error) {
 		row, err := r.Read()
@@ -116,63 +167,6 @@ func csvNext(r *csv.GridReader) func() ([]string, bool, error) {
 		}
 		return row, err == nil, err
 	}
-}
-
-func openWorkbookWithLimits(abs string, compressedLimit, uncompressedLimit, xmlMemoryLimit int64) (*excelize.File, error) {
-	if compressedLimit < 0 || uncompressedLimit <= 0 || xmlMemoryLimit <= 0 || xmlMemoryLimit > uncompressedLimit {
-		return nil, errors.New("invalid workbook acquisition limits")
-	}
-	data, _, err := readRegularFileBounded(abs, compressedLimit)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateWorkbookArchive(data, uncompressedLimit, maxXlsxArchiveEntries); err != nil {
-		return nil, err
-	}
-	return excelize.OpenReader(bytes.NewReader(data), excelize.Options{
-		UnzipSizeLimit:    uncompressedLimit,
-		UnzipXMLSizeLimit: xmlMemoryLimit,
-	})
-}
-
-// validateWorkbookArchive measures actual decompressed bytes from the immutable
-// snapshot rather than trusting ZIP header sizes. This both enforces the
-// aggregate ceiling against forged size metadata and makes Excelize's later
-// header-based limit a defense-in-depth check.
-func validateWorkbookArchive(data []byte, uncompressedLimit int64, entryLimit int) error {
-	if uncompressedLimit <= 0 || entryLimit <= 0 {
-		return errors.New("invalid workbook archive limits")
-	}
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return fmt.Errorf("invalid workbook archive: %w", err)
-	}
-	if len(zr.File) > entryLimit {
-		return fmt.Errorf("workbook archive has %d entries; limit is %d", len(zr.File), entryLimit)
-	}
-	remaining := uncompressedLimit
-	for _, entry := range zr.File {
-		if entry.UncompressedSize64 > uint64(remaining) {
-			return fmt.Errorf("workbook expands beyond the %d-byte limit", uncompressedLimit)
-		}
-		r, err := entry.Open()
-		if err != nil {
-			return fmt.Errorf("open workbook archive entry %q: %w", entry.Name, err)
-		}
-		written, copyErr := io.Copy(io.Discard, io.LimitReader(r, remaining+1))
-		closeErr := r.Close()
-		if written > remaining {
-			return fmt.Errorf("workbook expands beyond the %d-byte limit", uncompressedLimit)
-		}
-		if copyErr != nil {
-			return fmt.Errorf("validate workbook archive entry %q: %w", entry.Name, copyErr)
-		}
-		if closeErr != nil {
-			return fmt.Errorf("close workbook archive entry %q: %w", entry.Name, closeErr)
-		}
-		remaining -= written
-	}
-	return nil
 }
 
 // delimiters maps a name to its rune, in tie-break preference order.

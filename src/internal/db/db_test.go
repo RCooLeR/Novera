@@ -232,6 +232,18 @@ func TestDSNMySQLSecureByDefault(t *testing.T) {
 	}
 }
 
+func TestSQLiteQueryKeepsFilterAfterBlockComment(t *testing.T) {
+	s := &Service{profiles: []Profile{{ID: "local", Name: "Local", Kind: "sqlite", File: seedSQLite(t)}}}
+	const query = "SELECT name FROM users /* old: /* v1 */ WHERE name = 'Ada'"
+	got, err := s.Query(t.Context(), "local", query, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Rows) != 1 || got.Rows[0][0] != "Ada" || got.Truncated {
+		t.Fatalf("filter did not select only Ada: %+v", got)
+	}
+}
+
 func TestSQLiteQueryIsReadOnlyAndLimited(t *testing.T) {
 	path := seedSQLite(t)
 	s := &Service{profiles: []Profile{{ID: "local", Name: "Local", Kind: "sqlite", File: path}}}

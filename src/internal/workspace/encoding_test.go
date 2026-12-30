@@ -2,6 +2,10 @@ package workspace
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -33,6 +37,130 @@ func TestDecodeText(t *testing.T) {
 		txt, enc, ok := decodeText(c.data)
 		if ok != c.wantOK || (ok && (txt != c.wantTxt || enc != c.wantEnc)) {
 			t.Errorf("%s: decodeText = (%q, %q, %v), want (%q, %q, %v)", c.name, txt, enc, ok, c.wantTxt, c.wantEnc, c.wantOK)
+		}
+	}
+}
+
+func TestUTF16SavePreservesOriginalBOMChoice(t *testing.T) {
+	for _, enc := range []string{encUTF16LE, encUTF16BE} {
+		for _, withBOM := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_bom_%v", enc, withBOM), func(t *testing.T) {
+				original, err := encodeText("hello world 😀\n", enc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !withBOM {
+					original = original[2:]
+				}
+				root := t.TempDir()
+				path := filepath.Join(root, "text.txt")
+				if err := os.WriteFile(path, original, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				s := New()
+				if _, err := s.Open(root); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(s.Close)
+				read, err := s.ReadFile("text.txt")
+				if err != nil || read.Binary || read.Encoding != enc || read.Content != "hello world 😀\n" {
+					t.Fatalf("read = %+v error=%v", read, err)
+				}
+				// An unchanged editor save must preserve every source byte.
+				result, err := s.WriteFile("text.txt", read.Content, read.Revision, read.Encoding)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := os.ReadFile(path)
+				if err != nil || !bytes.Equal(got, original) {
+					t.Fatal("unchanged UTF-16 save changed source bytes")
+				}
+				const edited = "hello earth 🚀\n"
+				want, err := encodeText(edited, enc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !withBOM {
+					want = want[2:]
+				}
+				// Agent callers use the same original snapshot and representation.
+				agentBytes, err := EncodeFileTextPreserving(edited, enc, original)
+				if err != nil || !bytes.Equal(agentBytes, want) {
+					t.Fatal("reviewed text encoder did not preserve the original BOM choice")
+				}
+				if _, err := s.WriteFile("text.txt", edited, result.Revision, enc); err != nil {
+					t.Fatal(err)
+				}
+				got, err = os.ReadFile(path)
+				if err != nil || !bytes.Equal(got, want) {
+					t.Fatal("edited UTF-16 save changed its BOM choice")
+				}
+				if _, err := s.WriteFile("text.txt", "stale", read.Revision, enc); !errors.Is(err, ErrStale) {
+					t.Fatalf("stale save error = %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestUTF16DecodingRejectsUnpairedSurrogatesAndNUL(t *testing.T) {
+	for _, enc := range []string{encUTF16LE, encUTF16BE} {
+		for _, units := range [][]uint16{{0xD800}, {0xDC00}, {0xD800, 'a'}, {'a', 0xDC00}, {'a', 0, 'b'}} {
+			t.Run(fmt.Sprintf("%s_%x", enc, units), func(t *testing.T) {
+				prefix := bomUTF16LE
+				if enc == encUTF16BE {
+					prefix = bomUTF16BE
+				}
+				raw := append([]byte(nil), prefix...)
+				for _, unit := range units {
+					if enc == encUTF16BE {
+						raw = append(raw, byte(unit>>8), byte(unit))
+					} else {
+						raw = append(raw, byte(unit), byte(unit>>8))
+					}
+				}
+				if text, _, ok := decodeText(raw); ok || text != "" {
+					t.Fatal("invalid UTF-16 was offered as editable text")
+				}
+				if _, err := decodeTextPage(raw, enc, 0); err == nil {
+					t.Fatal("invalid UTF-16 page was silently replaced")
+				}
+				if _, err := EncodeFileTextPreserving("replacement", enc, raw); err == nil {
+					t.Fatal("invalid original UTF-16 was accepted for a preserving write")
+				}
+				root := t.TempDir()
+				path := filepath.Join(root, "invalid.txt")
+				if err := os.WriteFile(path, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				s := New()
+				if _, err := s.Open(root); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(s.Close)
+				file, err := s.ReadFile("invalid.txt")
+				if err != nil || !file.Binary || file.Content != "" {
+					t.Fatalf("invalid UTF-16 file = %+v error=%v", file, err)
+				}
+				got, err := os.ReadFile(path)
+				if err != nil || !bytes.Equal(got, raw) {
+					t.Fatal("inspection changed malformed source bytes")
+				}
+			})
+		}
+		// A literal replacement character and a valid surrogate pair are valid
+		// source values; validation must distinguish them from decoder recovery.
+		valid, err := encodeText("valid � 😀", enc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text, _, ok := decodeText(valid); !ok || text != "valid � 😀" {
+			t.Fatal("valid UTF-16 was refused")
+		}
+	}
+	for _, enc := range []string{encUTF8, encUTF8BOM, encUTF16LE, encUTF16BE, encLatin1} {
+		if _, err := encodeText(string([]byte{0xff}), enc); err == nil {
+			t.Fatalf("invalid UTF-8 content accepted for %s", enc)
 		}
 	}
 }

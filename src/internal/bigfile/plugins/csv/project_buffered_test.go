@@ -17,7 +17,7 @@ func TestProjectionMatchesStandardCSVWithMixedRows(t *testing.T) {
 				"1|\"a|b\"|\"say \"\"hi\"\"\"\r\n"+
 				"2|\"optional\"|end\n"+
 				"3|\"line\nnext\"|Київ\n"+
-				"4|\"line\r\nnext\"|embedded\rCR\n\n"+
+				"4|\"line\r\nnext\"|\"embedded\rCR\"\n"+
 				"5|\u00a0leading|\\.\n"+
 				"6|  pad|\xff\n"+
 				"7||\r\n"+

@@ -59,7 +59,8 @@ type completionRequest struct {
 
 type completionResponse struct {
 	Choices []struct {
-		Message struct {
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
 			Content   string         `json:"content"`
 			ToolCalls []wireToolCall `json:"tool_calls"`
 		} `json:"message"`

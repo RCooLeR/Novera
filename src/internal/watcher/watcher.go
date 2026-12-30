@@ -67,9 +67,6 @@ type watchGeneration struct {
 	backend watchBackend
 	stop    chan struct{}
 	done    chan struct{}
-
-	closeOnce sync.Once
-	closeErr  error
 }
 
 func newWatchGeneration(backend watchBackend) *watchGeneration {
@@ -80,22 +77,22 @@ func newWatchGeneration(backend watchBackend) *watchGeneration {
 	}
 }
 
-func (generation *watchGeneration) closeBackend() error {
-	if generation == nil {
-		return nil
-	}
-	generation.closeOnce.Do(func() {
-		close(generation.stop)
-		generation.closeErr = generation.backend.Close()
-	})
-	return generation.closeErr
-}
-
+// Only the lifecycle owner closes a detached generation. Keep draining both
+// channels until Close returns. On Windows a concurrent error can consume
+// fsnotify's close request even with a reader, and Close has no cancellation.
 func (generation *watchGeneration) shutdown() error {
 	if generation == nil {
 		return nil
 	}
-	err := generation.closeBackend()
+	result := make(chan error, 1)
+	go func() { result <- generation.backend.Close() }()
+	var err error
+	select {
+	case err = <-result:
+	case <-time.After(5 * time.Second):
+		err = errors.New("timed out closing file watcher")
+	}
+	close(generation.stop)
 	<-generation.done
 	return err
 }
@@ -150,7 +147,7 @@ func newService(roots RootProvider, factory watcherFactory, report errorReporter
 	if err != nil {
 		var closeErr error
 		if w != nil {
-			closeErr = w.Close()
+			closeErr = s.startGeneration(w).shutdown()
 		}
 		s.initErr = errors.Join(fmt.Errorf("%w: %w", ErrUnavailable, err), closeErr)
 		s.report(s.initErr)
@@ -161,11 +158,17 @@ func newService(roots RootProvider, factory watcherFactory, report errorReporter
 		s.report(s.initErr)
 		return s
 	}
-	generation := newWatchGeneration(w)
+	s.mu.Lock()
 	s.w = w
-	s.generation = generation
-	go s.loop(generation)
+	s.generation = s.startGeneration(w)
+	s.mu.Unlock()
 	return s
+}
+
+func (s *Service) startGeneration(w watchBackend) *watchGeneration {
+	generation := newWatchGeneration(w)
+	go s.loop(generation)
+	return generation
 }
 
 func reportError(err error) {
@@ -273,19 +276,7 @@ func (s *Service) Watch(rels []string) error {
 		return s.rebuildWatcher(root, byDir, operationErrs)
 	}
 
-	s.mu.Lock()
-	// The current generation cannot be replaced while lifecycleMu is held.
-	// recordRuntimeError also takes mu before it closes that generation, so the
-	// backend stays usable for the duration of this update.
-	var syncErr error
-	s.files, s.waiting, syncErr = syncDirectories(root, s.w, s.dirs, byDir)
-	operationErr := errors.Join(errors.Join(operationErrs...), syncErr)
-	s.mu.Unlock()
-
-	if operationErr != nil {
-		s.report(operationErr)
-	}
-	return operationErr
+	return s.updateWatches(root, byDir, operationErrs)
 }
 
 type watchCandidate struct {
@@ -305,6 +296,7 @@ func (s *Service) rebuildWatcher(root string, byDir map[string][]watchCandidate,
 	s.w = nil
 	s.files = map[string]bool{}
 	s.dirs = map[string]bool{}
+	s.waiting = nil
 	s.mu.Unlock()
 
 	// Detach before Close so a channel-close notification from the poisoned
@@ -318,63 +310,31 @@ func (s *Service) rebuildWatcher(root string, byDir map[string][]watchCandidate,
 	if createErr == nil && backend == nil {
 		createErr = errors.New("watcher factory returned nil")
 	}
-	if s.shutdownRequested() {
-		var closeErr error
-		if backend != nil {
-			closeErr = backend.Close()
-		}
-		return errors.Join(ErrStopped, teardownErr, closeErr)
+	s.mu.Lock()
+	var generation *watchGeneration
+	if backend != nil {
+		generation = s.startGeneration(backend)
+	}
+	if s.stopping || s.stopped {
+		s.mu.Unlock()
+		return errors.Join(ErrStopped, teardownErr, generation.shutdown())
 	}
 	if createErr != nil {
-		var closeErr error
-		if backend != nil {
-			closeErr = backend.Close()
-		}
 		recoveryErr := fmt.Errorf("%w: watcher reconstruction: %w", ErrUnavailable, createErr)
-		s.latchRecoveryFailure(recoveryErr)
-		result := errors.Join(errors.Join(pathErrs...), previousFailure, teardownErr, recoveryErr, closeErr)
+		s.initErr = recoveryErr
+		s.mu.Unlock()
+		result := errors.Join(errors.Join(pathErrs...), previousFailure, teardownErr, recoveryErr, generation.shutdown())
 		s.report(result)
 		return result
 	}
-
-	newDirs := map[string]bool{}
-	newFiles, waiting, syncErr := syncDirectories(root, backend, newDirs, byDir)
-	if s.shutdownRequested() {
-		return errors.Join(ErrStopped, teardownErr, backend.Close())
-	}
-
-	generation := newWatchGeneration(backend)
-	s.mu.Lock()
-	if s.stopping || s.stopped {
-		s.mu.Unlock()
-		_ = backend.Close()
-		return ErrStopped
-	}
+	// Install before the first Add. Any overflow while registering must
+	// poison this generation too, even if all Add calls return successfully.
 	s.w = backend
 	s.generation = generation
-	s.files = newFiles
-	s.dirs = newDirs
-	s.waiting = waiting
-	// A path failure leaves the other watches usable. Only a backend failure
-	// should cause the next synchronization to retire this generation.
 	s.initErr = nil
 	s.runtimeErr = nil
 	s.mu.Unlock()
-	go s.loop(generation)
-
-	result := errors.Join(errors.Join(pathErrs...), teardownErr, syncErr)
-	if result != nil {
-		s.report(result)
-	}
-	return result
-}
-
-func (s *Service) latchRecoveryFailure(err error) {
-	s.mu.Lock()
-	if !s.stopping && !s.stopped {
-		s.initErr = err
-	}
-	s.mu.Unlock()
+	return s.updateWatches(root, byDir, append(pathErrs, teardownErr))
 }
 
 func (s *Service) shutdownRequested() bool {
@@ -385,29 +345,26 @@ func (s *Service) shutdownRequested() bool {
 
 func (s *Service) loop(generation *watchGeneration) {
 	defer close(generation.done)
-	for {
+	events, failures := generation.backend.Events(), generation.backend.Errors()
+	for events != nil || failures != nil {
 		select {
 		case <-generation.stop:
 			return
-		case e, ok := <-generation.backend.Events():
+		case e, ok := <-events:
 			if !ok {
+				events = nil
 				s.recordRuntimeError(generation, errors.New("event channel closed unexpectedly"))
-				_ = generation.closeBackend()
-				return
+				continue
 			}
-			s.handle(e)
-		case err, ok := <-generation.backend.Errors():
+			s.handleGeneration(generation, e)
+		case err, ok := <-failures:
 			if !ok {
-				s.recordRuntimeError(generation, errors.New("error channel closed unexpectedly"))
-				_ = generation.closeBackend()
-				return
-			}
-			if err == nil {
+				failures = nil
+				err = errors.New("error channel closed unexpectedly")
+			} else if err == nil {
 				err = errors.New("watcher reported a nil runtime error")
 			}
 			s.recordRuntimeError(generation, err)
-			_ = generation.closeBackend()
-			return
 		}
 	}
 }
@@ -418,7 +375,7 @@ func (s *Service) recordRuntimeError(generation *watchGeneration, err error) {
 	}
 	wrapped := fmt.Errorf("file watcher runtime failure: %w", err)
 	s.mu.Lock()
-	if s.stopping || s.stopped || s.generation != generation {
+	if s.stopping || s.stopped || s.generation != generation || s.runtimeErr != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -434,11 +391,19 @@ func emitRewatch() {
 }
 
 func (s *Service) handle(e fsnotify.Event) {
+	s.handleGeneration(nil, e)
+}
+
+func (s *Service) handleGeneration(generation *watchGeneration, e fsnotify.Event) {
 	if e.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Remove|fsnotify.Rename) == 0 {
 		return
 	}
 	key := fsKey(e.Name)
 	s.mu.Lock()
+	if s.stopping || s.stopped || generation != nil && (s.generation != generation || s.runtimeErr != nil) {
+		s.mu.Unlock()
+		return
+	}
 	rewatch := s.directoryChangedLocked(key, e.Op)
 	watched := s.files[key]
 	_, suppressed := s.suppress[key]

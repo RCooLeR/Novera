@@ -22,7 +22,7 @@ if (entryRecords.length !== 1) {
 }
 
 const [entryKey, entryRecord] = entryRecords[0];
-const expectedDynamicEntries = ["EditorPane", "TerminalView"].map((name) => {
+const expectedDynamicEntries = ["renderApp", "EditorPane", "TerminalView"].map((name) => {
   const matches = records.filter(([, record]) => record.name === name);
   if (matches.length !== 1) {
     throw new Error(`expected exactly one ${name} record in the Vite manifest, found ${matches.length}`);
@@ -57,7 +57,10 @@ const isHeavyRecord = (key, record) =>
     [key, record.name, record.src, record.file].filter(Boolean).join(" "),
   );
 
-const initialGraph = collectGraph([entryKey], ["imports"]);
+// The diagnostics entry starts renderApp immediately. Both static import
+// graphs must leave the editor and terminal behind their own lazy imports.
+const [rendererKey] = expectedDynamicEntries[0];
+const initialGraph = collectGraph([entryKey, rendererKey], ["imports"]);
 const eagerHeavyRecords = [...initialGraph].filter((key) => isHeavyRecord(key, manifest[key]));
 if (eagerHeavyRecords.length > 0) {
   throw new Error(`production entry statically imports heavy feature records: ${eagerHeavyRecords.join(", ")}`);

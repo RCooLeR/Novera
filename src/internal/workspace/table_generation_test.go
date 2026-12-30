@@ -7,6 +7,23 @@ import (
 	"testing"
 )
 
+func TestTableSortRequiresAllMatchingRows(t *testing.T) {
+	res := tableResult{columns: []string{"id"}, rows: [][]string{{"2"}, {"1"}}, capped: true}
+	for _, reason := range []string{"row-count budget", "retained-byte budget"} {
+		res.capReason = reason
+		if err := res.sort(TableQuery{SortCol: 0}); err == nil || res.rows[0][0] != "2" {
+			t.Fatalf("sorted an incomplete result at %s", reason)
+		}
+		if err := res.sort(TableQuery{SortCol: -1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res.capped = false
+	if err := res.sort(TableQuery{SortCol: 0}); err != nil || res.rows[0][0] != "1" {
+		t.Fatalf("complete result = %v, %v", res.rows, err)
+	}
+}
+
 func TestStaleTableCacheInstallCannotOverwriteCurrentWorkspace(t *testing.T) {
 	rootA := tableGenerationWorkspace(t, "a.csv", "id,name\n1,Ada\n")
 	rootB := tableGenerationWorkspace(t, "b.csv", "id,name\n2,Grace\n")

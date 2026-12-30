@@ -10,7 +10,7 @@ import { normalizeBigFileState } from "./bigFileNavigation";
 import { useViewerEditing } from "./useViewerEditing";
 import EditProgress from "./EditProgress";
 import LargeFileSaveActions from "./LargeFileSaveActions";
-import { useViewerPaging, loadHex, loadText, loadTail, type Mode } from "./useViewerPaging";
+import { useViewerPaging, loadHex, loadText, loadTail, type Mode, type ViewerNote } from "./useViewerPaging";
 import { useViewerNavigation, useViewerSearch } from "./useViewerNavigation";
 
 const needsHex = (meta: BigFileMeta) => meta.binary || meta.encodingRequiresConfirmation;
@@ -19,6 +19,7 @@ const changedSource = /opened source changed|source (?:file )?(?:has )?changed|s
 // The reader displays the original bytes. The separate edit window stages
 // changes in the Go session until the user saves a copy or discards them.
 export default function BigFileView({
+  active = true,
   abs,
   name,
   tabPath,
@@ -26,6 +27,7 @@ export default function BigFileView({
   sourceVersion = 0,
   staleOnDisk = false,
 }: {
+  active?: boolean;
   abs: string;
   name: string;
   tabPath: string;
@@ -38,17 +40,27 @@ export default function BigFileView({
   const [size, setSize] = useState(0);
   const [metadata, setMetadata] = useState<BigFileMeta | null>(null);
   const [changingEncoding, setChangingEncoding] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshRef = useRef<symbol | null>(null);
   const binary = metadata?.binary ?? !!binaryHint;
   const editable = !!metadata?.editable;
   const [mode, setMode] = useState<Mode>(binaryHint ? "hex" : "text");
   const [error, setError] = useState("");
+  const [openAttempt, setOpenAttempt] = useState(0);
   const [follow, setFollow] = useState(false);
-  const [note, setNote] = useState("");
+  const [note, setMessage] = useState("");
   const [staleGeneration, setStaleGeneration] = useState<number | null>(null);
-  const sourceChanged = staleOnDisk || changedSource.test(note) || staleGeneration === metadata?.generation;
+  const sourceChanged = staleOnDisk || staleGeneration === metadata?.generation;
   const [indexChoice, setIndexChoice] = useState<"deferred" | "failed" | null>(null);
   const [indexing, setIndexing] = useState(false);
   const generationRef = useRef(0);
+  const setNote = useCallback<ViewerNote>((message, kind) => {
+    // Successful output paths and search text can contain the same words.
+    if (kind === "error" && typeof message === "string" && changedSource.test(message)) {
+      setStaleGeneration(generationRef.current);
+    }
+    setMessage(message);
+  }, []);
 
   // Editing (UTF-8/LF files only). One window is editable at a time; staged
   // edits accumulate in the engine session and are applied on save.
@@ -61,7 +73,8 @@ export default function BigFileView({
   const fid = fileId;
   const search = useViewerSearch();
   const { cancelActiveSearch } = search;
-  const paging = useViewerPaging(fid, size, mode, editMode, cancelActiveSearch, setNote);
+  const paging = useViewerPaging(fid, size, mode, editMode, active, cancelActiveSearch, setNote,
+    !indexChoice && !follow && !refreshing && !sourceChanged);
   const {
     rows, setRows, atBof, atEof, approx, scrollRef, highlightOff,
     beginPage, finishPage, applyPage, viewRequestsRef, viewportAnchor, reset, prependPrev, appendNext, onScroll,
@@ -106,7 +119,7 @@ export default function BigFileView({
       setMode(view);
       await reset(fid, Math.min(anchor, total), "top", null, total, view);
     } catch (cause) {
-      if (viewRequestsRef.current.isCurrent(request)) setNote(errMessage(cause));
+      if (viewRequestsRef.current.isCurrent(request)) setNote(errMessage(cause), "error");
     } finally {
       finishPage(request);
       setChangingEncoding(false);
@@ -125,55 +138,84 @@ export default function BigFileView({
         setNote("Line index ready. Enter a line number to jump to it.");
       }
     } catch (cause) {
-      if (generation === generationRef.current) setNote(errMessage(cause));
+      if (generation === generationRef.current) setNote(errMessage(cause), "error");
     } finally {
       setIndexing(false);
     }
   }
 
+  // A refresh changes the host document even if a later view request wins.
+  // Own the paging barrier until the buffer belongs to the new metadata.
+  const refreshDocument = useCallback(async (anchor: number | null, view: Mode) => {
+    if (refreshRef.current) return;
+    const owner = Symbol();
+    refreshRef.current = owner;
+    setRefreshing(true);
+    const request = beginPage();
+    clearFindContext();
+    try {
+      const refreshed = await BigFile.RefreshFile(fid);
+      if (refreshRef.current !== owner) return;
+      const total = applyMetadata(refreshed);
+      restoreEditing(null);
+      clearFindContext();
+      setRows([]);
+      setNote(anchor === null ? "" : "Reloaded after an external file change.");
+      const nextView = needsHex(refreshed) ? "hex" : view;
+      if (anchor === null) {
+        const generation = beginPage();
+        try {
+          const tail = await loadTail(fid, total, nextView);
+          if (viewRequestsRef.current.isCurrent(generation)) applyPage(tail, "bottom");
+        } finally {
+          finishPage(generation);
+        }
+      } else {
+        if (await reset(fid, Math.min(anchor, total), "top", null, total, nextView)) setError("");
+      }
+    } finally {
+      finishPage(request);
+      if (refreshRef.current === owner) {
+        refreshRef.current = null;
+        setRefreshing(false);
+      }
+    }
+  }, [applyMetadata, applyPage, beginPage, clearFindContext, fid, finishPage, reset, restoreEditing, setNote, setRows, viewRequestsRef]);
+
   const reloadSource = useCallback(() => {
     if (!fid || saving || staleOnDisk || pendingEdits || follow) return;
-    // Follow owns its refresh cycle. An idle reader keeps the visible byte.
-    const anchor = viewportAnchor();
-    const generation = viewRequestsRef.current.begin();
-    clearFindContext();
+    // An unmodified editor has no scroll element. Its window starts at an
+    // original byte unless a retained edit has shifted the offsets.
+    const anchor = editMode && !hasStagedEdits ? editStart : viewportAnchor();
     // A refresh invalidates the backend edit session. Close a clean editor
     // before the async request starts so new text cannot be lost in flight.
     if (editMode) setEditMode(false);
-    void (async () => {
-      try {
-        const refreshed = await BigFile.RefreshFile(fid);
-        if (!viewRequestsRef.current.isCurrent(generation)) return;
-        const total = applyMetadata(refreshed);
-        restoreEditing(null);
-        setNote("Reloaded after an external file change.");
-        await reset(fid, Math.min(anchor, total), "top", null, total, needsHex(refreshed) ? "hex" : mode);
-      } catch (refreshError) {
-        if (viewRequestsRef.current.isCurrent(generation)) setNote(errMessage(refreshError));
-      }
-    })();
-  }, [applyMetadata, clearFindContext, editMode, fid, follow, mode, pendingEdits, reset, restoreEditing, saving, staleOnDisk, viewRequestsRef, viewportAnchor]);
+    void refreshDocument(anchor, mode).catch((error) => setNote(errMessage(error), "error"));
+  }, [editMode, editStart, fid, follow, hasStagedEdits, mode, pendingEdits, refreshDocument, saving, setNote, staleOnDisk, viewportAnchor]);
 
   useEffect(() => {
-    if (sourceVersionRef.current === sourceVersion || saving || changingEncoding) return;
+    // Coalesce background changes until the tab has a layout box again.
+    if (!active || sourceVersionRef.current === sourceVersion || !fid || saving || changingEncoding || refreshing) return;
     sourceVersionRef.current = sourceVersion;
     reloadSource();
-  }, [changingEncoding, reloadSource, saving, sourceVersion]);
+  }, [active, changingEncoding, fid, refreshing, reloadSource, saving, sourceVersion]);
 
   // Search and navigation update the note. Keep recovery available until
   // the stale generation itself is replaced, even without a watcher event.
   useEffect(() => {
-    if (changedSource.test(note) && metadata) setStaleGeneration(metadata.generation);
     if (sourceChanged) setFollow(false);
-  }, [metadata, note, sourceChanged]);
+  }, [sourceChanged]);
 
   // ---- open / close the file in the engine ----
   useEffect(() => {
     let alive = true;
     let openedId = "";
+    setRefreshing(false);
     const requests = viewRequestsRef.current;
     const generation = beginPage();
     setError("");
+    setFileId("");
+    setOpeningId("");
     setRows([]);
     BigFile.OpenFile(abs)
       .then(async (m) => {
@@ -201,7 +243,7 @@ export default function BigFileView({
         if (!alive || !requests.isCurrent(generation)) return;
         // A stale source can prevent a preview while staged state remains.
         // Keep the settlement actions visible even when the read fails.
-        if (stagingRef.current?.editCount || changedSource.test(errMessage(e))) setNote(errMessage(e));
+        if (stagingRef.current?.editCount || (openedId && changedSource.test(errMessage(e)))) setNote(errMessage(e), "error");
         else setError(errMessage(e));
       })
       .finally(() => {
@@ -209,21 +251,15 @@ export default function BigFileView({
       });
     return () => {
       alive = false;
+      refreshRef.current = null;
       cancelActiveSearch();
       requests.invalidate();
       setLargeFileState(tabPath, { sessionId: "" });
-      if (openedId) {
-        if (stagingRef.current) {
-          void BigFile.ReleaseCleanEditSession(openedId)
-            .then(() => BigFile.CloseFile(openedId))
-            .catch(() => undefined);
-        } else {
-          void BigFile.CloseFile(openedId);
-        }
-      }
+      // The host releases the last owner atomically with retaining dirty edits.
+      if (openedId) void BigFile.CloseFile(openedId);
     };
   }, [abs, applyMetadata, applyPage, beginPage, cancelActiveSearch, finishPage, restoreEditing,
-    setLargeFileState, setRows, stagingRef, tabPath, viewRequestsRef]);
+    openAttempt, setLargeFileState, setNote, setRows, stagingRef, tabPath, viewRequestsRef]);
 
   const switchMode = useCallback(
     async (m: Mode) => {
@@ -240,20 +276,23 @@ export default function BigFileView({
       } catch (error) {
         if (viewRequestsRef.current.isCurrent(generation)) {
           setMode(mode);
-          setNote(errMessage(error));
+          setNote(errMessage(error), "error");
         }
       } finally {
         finishPage(generation);
       }
     },
-    [applyPage, beginPage, cancelActiveSearch, finishPage, mode, fid, viewRequestsRef, viewportAnchor],
+    [applyPage, beginPage, cancelActiveSearch, finishPage, mode, fid, setNote, viewRequestsRef, viewportAnchor],
   );
 
   // ---- follow-tail ----
+  const refreshTail = useRef(refreshDocument);
+  useEffect(() => { refreshTail.current = refreshDocument; }, [refreshDocument]);
   useEffect(() => {
-    if (!follow || !fid || hasStagedEdits) return;
+    if (!active || !follow || !fid || hasStagedEdits) return;
     let cancelled = false;
     let polling = false;
+    let retries = 0;
     clearFindContext();
 
     // Text tailing is one backend operation that walks backward from EOF under
@@ -266,29 +305,29 @@ export default function BigFileView({
     };
 
     const poll = async (initial: boolean) => {
-      if (polling || cancelled) return;
+      if (polling || cancelled || refreshRef.current) return;
       polling = true;
       try {
         const state = normalizeBigFileState(await BigFile.FileState(fid));
         if (cancelled) return;
         const changed = !state.sameOpenedFile || state.changedFromOpen;
-        if (!initial && !changed) return;
-        const generation = viewRequestsRef.current.begin();
-        let total = state.size;
-        let view = modeRef.current;
+        if (!initial && !changed && !retries) return;
         if (changed) {
-          const refreshed = await BigFile.RefreshFile(fid);
-          if (cancelled || !viewRequestsRef.current.isCurrent(generation)) return;
-          total = applyMetadata(refreshed);
-          if (needsHex(refreshed)) view = "hex";
+          await refreshTail.current(null, modeRef.current);
+        } else {
+          const generation = beginPage();
+          try {
+            await jumpTail(state.size, generation, modeRef.current);
+          } finally {
+            finishPage(generation);
+          }
         }
-        if (cancelled || !viewRequestsRef.current.isCurrent(generation)) return;
-        setSize(total);
-        await jumpTail(total, generation, view);
+        retries = 0;
       } catch (error) {
         if (!cancelled) {
+          if (changedSource.test(errMessage(error)) && ++retries < 4) return;
           setFollow(false);
-          setNote(`Follow stopped. ${errMessage(error)}`);
+          setNote(`Follow stopped. ${errMessage(error)}`, "error");
         }
       } finally {
         polling = false;
@@ -303,16 +342,22 @@ export default function BigFileView({
       cancelled = true;
       clearInterval(t);
     };
-  }, [applyMetadata, applyPage, clearFindContext, follow, fid, hasStagedEdits, viewRequestsRef]);
+  }, [active, applyPage, beginPage, clearFindContext, finishPage, follow, fid, hasStagedEdits, setNote, viewRequestsRef]);
 
-  if (error) return <div className="editor-placeholder" role="alert">{error}</div>;
+  if (error) return (
+    <div className="editor-placeholder" role="alert">
+      {error}
+      <button type="button" className="btn" disabled={refreshing} onClick={() => setOpenAttempt((n) => n + 1)}>Retry</button>
+    </div>
+  );
 
   return (
     <div className="bfv">
       <ViewerToolbar
         name={name} metadata={metadata} binaryHint={binaryHint} size={size} mode={mode} approx={approx}
+        byteOffsets={rows[0]?.gutter === ""}
         navigation={navigation} follow={follow} setFollow={setFollow} editMode={editMode}
-        hasStagedEdits={hasStagedEdits} saving={saving || indexing || sourceChanged} changingEncoding={changingEncoding}
+        hasStagedEdits={hasStagedEdits} saving={saving || indexing || sourceChanged || refreshing} changingEncoding={changingEncoding || refreshing}
         changeEncoding={changeEncoding} switchMode={switchMode} enterEdit={enterEdit} exitEdit={exitEdit}
       />
       {metadata?.encodingRequiresConfirmation && (
@@ -322,7 +367,7 @@ export default function BigFileView({
       {indexChoice && !binary && !editMode && (
         <div className="bfv__editbanner">
           <span>{indexChoice === "failed" ? "Line indexing stopped." : "Automatic indexing is off for this storage location."} Building the index reads the entire file.</span>
-          <button type="button" className="btn" disabled={indexing || saving || sourceChanged || pendingEdits || changingEncoding}
+          <button type="button" className="btn" disabled={indexing || saving || sourceChanged || pendingEdits || changingEncoding || refreshing}
             onClick={() => void buildIndex()}>
             {indexChoice === "failed" ? "Retry indexing" : "Build line index"}
           </button>
@@ -331,10 +376,10 @@ export default function BigFileView({
       {sourceChanged && !staleOnDisk ? (
         <div className="bfv__editbanner" role="alert">
           <span>The file changed on disk.{pendingEdits && " Copy any draft text you need before discarding edits."}</span>
-          <button type="button" className="btn" disabled={saving || pendingEdits || follow || changingEncoding}
+          <button type="button" className="btn" disabled={saving || pendingEdits || follow || changingEncoding || refreshing}
             onClick={reloadSource}>Reload from disk</button>
         </div>
-      ) : note && !changedSource.test(note) && <div className="bfv__note" role="status" aria-live="polite">{note}</div>}
+      ) : note && <div className="bfv__note" role="status" aria-live="polite">{note}</div>}
 
       {staleOnDisk && (
         <div className="bfv__editbanner" role="alert">
@@ -362,7 +407,7 @@ export default function BigFileView({
           </span>
           <span className="bfv__spacer" />
           {sourceChanged ? <StagedEditRecovery key={fid} fileId={fid} /> : (
-            <button type="button" className="btn" disabled={saving} onClick={enterEdit}>
+            <button type="button" className="btn" disabled={saving} onClick={() => void enterEdit(true)}>
               Resume
             </button>
           )}
@@ -431,7 +476,7 @@ export default function BigFileView({
           />
         </div>
       ) : (
-        <ViewerRows name={name} rows={rows} atBof={atBof} atEof={atEof}
+        <ViewerRows name={name} rows={rows} nextByte={paging.nextByte} atBof={atBof} atEof={atEof}
           highlightOff={highlightOff} scrollRef={scrollRef} tokenize={mode === "text" ? tokenizer : null}
           onScroll={onScroll} earlier={prependPrev} later={appendNext} />
       )}

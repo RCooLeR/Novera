@@ -31,7 +31,7 @@ func (s *FileService) CsvProjectViaDialog(fileID string, sourceGeneration uint64
 	}
 	return s.withCSVTransformJob(fileID, sourceGeneration, "Project CSV", func(ctx context.Context, file *session.File, progress func(int64, string)) (TransformResult, error) {
 		jobOpts := opts
-		jobOpts.Progress = func(p csv.ProjectProgress) { progress(p.RecordsRead, "rows read") }
+		jobOpts.Progress = func(p csv.ProjectProgress) { progress(p.RecordsRead, "records read") }
 		sum, err := runCSVTransformVerified(ctx, file.Doc, file.Path, dst, progress, func(ctx context.Context, r io.Reader, w io.Writer) (csv.ProjectSummary, error) {
 			return csv.ProjectColumns(ctx, r, w, jobOpts)
 		})
@@ -63,7 +63,7 @@ func (s *FileService) CsvAddColumnViaDialog(fileID string, sourceGeneration uint
 	}
 	return s.withCSVTransformJob(fileID, sourceGeneration, "Add CSV column", func(ctx context.Context, file *session.File, progress func(int64, string)) (TransformResult, error) {
 		jobOpts := opts
-		jobOpts.Progress = func(p csv.AddColumnProgress) { progress(p.RecordsRead, "rows read") }
+		jobOpts.Progress = func(p csv.AddColumnProgress) { progress(p.RecordsRead, "records read") }
 		sum, err := runCSVTransformVerified(ctx, file.Doc, file.Path, dst, progress, func(ctx context.Context, r io.Reader, w io.Writer) (csv.AddColumnSummary, error) {
 			return csv.AddColumn(ctx, r, w, jobOpts)
 		})
@@ -124,7 +124,7 @@ func (s *FileService) CsvRedactViaDialog(fileID string, sourceGeneration uint64,
 	}
 	return s.withCSVTransformJob(fileID, sourceGeneration, "Redact CSV", func(ctx context.Context, file *session.File, progress func(int64, string)) (TransformResult, error) {
 		jobOpts := opts
-		jobOpts.Progress = func(r int64, _ int64) { progress(r, "rows read") }
+		jobOpts.Progress = func(r int64, _ int64) { progress(csvDataRows(r, hasHeader), "rows read") }
 		sum, err := runCSVTransformVerified(ctx, file.Doc, file.Path, dst, progress, func(ctx context.Context, r io.Reader, w io.Writer) (csv.RedactSummary, error) {
 			return csv.RedactColumns(ctx, r, w, jobOpts)
 		})
@@ -133,8 +133,8 @@ func (s *FileService) CsvRedactViaDialog(fileID string, sourceGeneration uint64,
 		}
 		return TransformResult{
 			OutputPath:     dst,
-			RecordsRead:    sum.RecordsRead,
-			RecordsWritten: sum.RecordsWritten,
+			RecordsRead:    csvDataRows(sum.RecordsRead, hasHeader),
+			RecordsWritten: csvDataRows(sum.RecordsWritten, hasHeader),
 			Note:           fmt.Sprintf("%d cells masked across %d columns", sum.CellsMasked, len(cols)),
 		}, nil
 	})
@@ -163,7 +163,7 @@ func (s *FileService) CsvFilterViaDialog(fileID string, sourceGeneration uint64,
 	}
 	return s.withCSVTransformJob(fileID, sourceGeneration, "Filter CSV", func(ctx context.Context, file *session.File, progress func(int64, string)) (TransformResult, error) {
 		jobOpts := opts
-		jobOpts.Progress = func(r int64) { progress(r, "rows read") }
+		jobOpts.Progress = func(r int64) { progress(csvDataRows(r, hasHeader), "rows read") }
 		sum, err := runCSVTransformVerified(ctx, file.Doc, file.Path, dst, progress, func(ctx context.Context, r io.Reader, w io.Writer) (csv.TransformSummary, error) {
 			return csv.FilterRows(ctx, r, w, jobOpts)
 		})
@@ -172,8 +172,8 @@ func (s *FileService) CsvFilterViaDialog(fileID string, sourceGeneration uint64,
 		}
 		return TransformResult{
 			OutputPath:     dst,
-			RecordsRead:    sum.RecordsRead,
-			RecordsWritten: sum.RecordsWritten,
+			RecordsRead:    csvDataRows(sum.RecordsRead, hasHeader),
+			RecordsWritten: csvDataRows(sum.RecordsWritten, hasHeader),
 			Note:           "rows matching filter kept",
 		}, nil
 	})
@@ -183,9 +183,11 @@ func (s *FileService) CsvFilterViaDialog(fileID string, sourceGeneration uint64,
 // (keyColumn>=0) or the whole row (keyColumn<0). First occurrence wins.
 func (s *FileService) CsvDedupeViaDialog(fileID string, sourceGeneration uint64, delimiter string, hasHeader bool, keyColumn int) (TransformResult, error) {
 	opts := csv.DedupeOptions{
-		Delimiter: delimiterRune(delimiter),
-		HasHeader: hasHeader,
-		KeyColumn: keyColumn,
+		Delimiter:       delimiterRune(delimiter),
+		HasHeader:       hasHeader,
+		KeyColumn:       keyColumn,
+		MaxDistinctKeys: csv.MaxDedupeDistinctKeys,
+		MaxMemoryBytes:  csv.MaxDedupeMemoryBytes,
 	}
 	if err := csv.ValidateDedupeOptions(opts); err != nil {
 		return TransformResult{}, err
@@ -199,7 +201,7 @@ func (s *FileService) CsvDedupeViaDialog(fileID string, sourceGeneration uint64,
 	}
 	return s.withCSVTransformJob(fileID, sourceGeneration, "Deduplicate CSV", func(ctx context.Context, file *session.File, progress func(int64, string)) (TransformResult, error) {
 		jobOpts := opts
-		jobOpts.Progress = func(r int64) { progress(r, "rows read") }
+		jobOpts.Progress = func(r int64) { progress(csvDataRows(r, hasHeader), "rows read") }
 		sum, err := runCSVTransformVerified(ctx, file.Doc, file.Path, dst, progress, func(ctx context.Context, r io.Reader, w io.Writer) (csv.TransformSummary, error) {
 			return csv.DedupeRows(ctx, r, w, jobOpts)
 		})
@@ -209,8 +211,8 @@ func (s *FileService) CsvDedupeViaDialog(fileID string, sourceGeneration uint64,
 		dropped := sum.RecordsRead - sum.RecordsWritten
 		return TransformResult{
 			OutputPath:     dst,
-			RecordsRead:    sum.RecordsRead,
-			RecordsWritten: sum.RecordsWritten,
+			RecordsRead:    csvDataRows(sum.RecordsRead, hasHeader),
+			RecordsWritten: csvDataRows(sum.RecordsWritten, hasHeader),
 			Note:           fmt.Sprintf("%d duplicate rows removed", dropped),
 		}, nil
 	})
@@ -239,7 +241,7 @@ func (s *FileService) CsvSampleViaDialog(fileID string, sourceGeneration uint64,
 	}
 	return s.withCSVTransformJob(fileID, sourceGeneration, "Sample CSV", func(ctx context.Context, file *session.File, progress func(int64, string)) (TransformResult, error) {
 		jobOpts := opts
-		jobOpts.Progress = func(r int64) { progress(r, "rows read") }
+		jobOpts.Progress = func(r int64) { progress(csvDataRows(r, hasHeader), "rows read") }
 		sum, err := runCSVTransformVerified(ctx, file.Doc, file.Path, dst, progress, func(ctx context.Context, r io.Reader, w io.Writer) (csv.TransformSummary, error) {
 			return csv.SampleRows(ctx, r, w, jobOpts)
 		})
@@ -248,8 +250,8 @@ func (s *FileService) CsvSampleViaDialog(fileID string, sourceGeneration uint64,
 		}
 		return TransformResult{
 			OutputPath:     dst,
-			RecordsRead:    sum.RecordsRead,
-			RecordsWritten: sum.RecordsWritten,
+			RecordsRead:    csvDataRows(sum.RecordsRead, hasHeader),
+			RecordsWritten: csvDataRows(sum.RecordsWritten, hasHeader),
 			Note:           fmt.Sprintf("kept every %dth row", everyN),
 		}, nil
 	})
@@ -275,15 +277,24 @@ func (s *FileService) CsvExportJSONLViaDialog(fileID string, sourceGeneration ui
 	}
 	return s.withCSVTransformJob(fileID, sourceGeneration, "Export JSONL", func(ctx context.Context, file *session.File, progress func(int64, string)) (TransformResult, error) {
 		jobOpts := opts
-		jobOpts.Progress = func(r int64) { progress(r, "rows read") }
+		jobOpts.Progress = func(r int64) { progress(csvDataRows(r, hasHeader), "rows read") }
 		sum, err := runCSVTransformVerified(ctx, file.Doc, file.Path, dst, progress, func(ctx context.Context, r io.Reader, w io.Writer) (csv.ExportSummary, error) {
 			return csv.ExportJSONL(ctx, r, w, jobOpts)
 		})
 		if err != nil {
 			return TransformResult{}, err
 		}
-		return TransformResult{OutputPath: dst, RecordsRead: sum.RecordsRead, RecordsWritten: sum.RecordsWritten, Note: "JSON Lines"}, nil
+		return TransformResult{OutputPath: dst, RecordsRead: csvDataRows(sum.RecordsRead, hasHeader), RecordsWritten: sum.RecordsWritten, Note: "JSON Lines"}, nil
 	})
+}
+
+// The bridge reports data rows for header-aware operations. Plugin record
+// counters retain their existing meaning, including the physical header.
+func csvDataRows(records int64, hasHeader bool) int64 {
+	if hasHeader && records > 0 {
+		return records - 1
+	}
+	return records
 }
 
 // CsvExportSQLiteViaDialog is disabled until SQLite publication can provide

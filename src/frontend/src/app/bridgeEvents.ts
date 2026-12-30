@@ -231,7 +231,7 @@ function hasRequiredAgentFields(value: Record<string, unknown>): boolean {
     case "continue_request":
       return nonEmptyString(value.callId) && nonEmptyString(value.text);
     case "tool_result":
-      return nonEmptyString(value.callId) && nonEmptyString(value.tool) && typeof value.result === "string";
+      return nonEmptyString(value.callId) && optionalString(value.tool) && typeof value.result === "string";
     case "plan":
       return Array.isArray(value.plan);
     case "done":
@@ -276,6 +276,7 @@ export function parseAgentEvent(data: unknown): AgentEvent | null {
   if (typeof value.callId === "string") result.callId = value.callId;
   if (typeof value.taskId === "string") result.taskId = value.taskId;
   if (typeof value.tool === "string") result.tool = value.tool;
+  if (value.type === "tool_result" && !nonEmptyString(value.tool)) result.tool = "(unnamed)";
   if (typeof value.args === "string") result.args = value.args;
   if (typeof value.intent === "string") result.intent = value.intent;
   if (typeof value.intentDigest === "string") result.intentDigest = value.intentDigest;
@@ -284,6 +285,13 @@ export function parseAgentEvent(data: unknown): AgentEvent | null {
   if (typeof value.outcome === "string") result.outcome = value.outcome as ToolOutcome;
   if (value.plan !== undefined) result.plan = parsedPlan;
   return result;
+}
+
+export function parseChangedFile(data: unknown): { path: string; removed: boolean } | null {
+  const value = record(eventPayload(data));
+  return value && typeof value.path === "string" && value.path.length > 0 &&
+    (value.removed === undefined || typeof value.removed === "boolean")
+    ? { path: value.path, removed: value.removed === true } : null;
 }
 
 export function parseChangedPath(data: unknown): string | null {

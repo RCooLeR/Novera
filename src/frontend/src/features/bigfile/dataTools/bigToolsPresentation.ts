@@ -5,6 +5,13 @@ export const BIG_TOOLS_IDENTIFIER_INPUT_LIMIT = 256;
 export const BIG_TOOLS_VALUE_INPUT_LIMIT = 64 * 1024;
 export const BIG_TOOLS_SQL_ROW_LIMIT = 10_000;
 
+export function transformCountUnit(label: string, isCsv: boolean): string {
+  if (label === "Harvest") return "matches";
+  if (label === "Keep columns" || label === "Add column") return "records written";
+  if (isCsv) return "data rows written";
+  return label.startsWith("Extract") ? "statement regions" : "";
+}
+
 const MAX_CSV_PAYLOAD_COLUMNS = 1_024;
 const MAX_CSV_PAYLOAD_WARNINGS = 4_096;
 const MAX_CSV_DELIMITER_CANDIDATES = 16;
@@ -282,15 +289,9 @@ export function boundedBigToolsText(value: string, maximum: number): string {
   return last >= 0xd800 && last <= 0xdbff ? bounded.slice(0, -1) : bounded;
 }
 
-export function boundedBigToolsInteger(
-  value: string,
-  minimum: number,
-  maximum: number,
-  fallback: number,
-): number {
+export function sqlRowCount(value: string): number | null {
   const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.min(maximum, Math.max(minimum, Math.trunc(parsed)));
+  return /^\d+$/.test(value) && parsed >= 1 && parsed <= BIG_TOOLS_SQL_ROW_LIMIT ? parsed : null;
 }
 
 export interface StringPage {

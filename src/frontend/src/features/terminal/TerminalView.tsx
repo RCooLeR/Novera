@@ -9,6 +9,9 @@ import { useStore } from "../../state/store";
 import { useResolvedTheme } from "../../hooks/useResolvedTheme";
 import { attachTerminalRenderer } from "./terminalAttachment";
 import { decodeTerminalOutput } from "./terminalOutput";
+import { visibleApprovalText } from "../assistant/approvalIntent";
+import { terminalLinkURL, terminalPasteText } from "./terminalReview";
+import "./terminalReview.css";
 import { terminalThemes } from "./terminalThemes";
 
 // Serialize terminal Start/Close calls across React effect generations. This
@@ -25,28 +28,19 @@ function enqueueTerminalLifecycle<T>(operation: () => Promise<T>): Promise<T> {
   return result;
 }
 
-function openTerminalLink(_event: MouseEvent, uri: string) {
-  let url: URL;
-  try {
-    url = new URL(uri);
-  } catch {
-    return;
-  }
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return;
-  void Shell.OpenExternal(uri).catch((error: unknown) => {
-    useStore.getState().setStatus(errMessage(error), "error");
-  });
-}
-
 export default function TerminalView() {
   const ref = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<XTerm | null>(null);
   const restartRef = useRef<(() => void) | null>(null);
   const ensureStartedRef = useRef<(() => void) | null>(null);
-  const confirmPasteRef = useRef<(() => void) | null>(null);
+  const confirmPasteRef = useRef<((reviewId: number) => void) | null>(null);
+  const confirmLinkRef = useRef<((reviewId: number) => void) | null>(null);
+  const reviewSequence = useRef(0);
   const cancelPasteButton = useRef<HTMLButtonElement>(null);
   const [restart, setRestart] = useState<{ root: string; message: string } | null>(null);
-  const [pasteReviewSession, setPasteReviewSession] = useState("");
+  const [pasteReview, setPasteReview] = useState<{ id: number; session: string; text: string; removedControls: boolean } | null>(null);
+  const [linkReview, setLinkReview] = useState<{ id: number; session: string; url: string } | null>(null);
+  const cancelLinkButton = useRef<HTMLButtonElement>(null);
   const theme = terminalThemes[useResolvedTheme()];
   const themeRef = useRef(theme);
   const isOpen = useStore((state) => state.isOpen);
@@ -55,8 +49,9 @@ export default function TerminalView() {
   const terminalSessionId = useStore((state) => state.terminalSessionId);
 
   useEffect(() => {
-    if (pasteReviewSession === terminalSessionId) cancelPasteButton.current?.focus();
-  }, [pasteReviewSession, terminalSessionId]);
+    if (pasteReview?.session === terminalSessionId) cancelPasteButton.current?.focus();
+    if (linkReview?.session === terminalSessionId) cancelLinkButton.current?.focus();
+  }, [pasteReview, linkReview, terminalSessionId]);
 
   // Update in place so toggling the theme keeps the PTY and scrollback alive.
   useEffect(() => {
@@ -69,6 +64,26 @@ export default function TerminalView() {
     const el = ref.current;
     if (!el) return;
 
+    const openTerminalLink = (event: MouseEvent, uri: string) => {
+      // Keyboard activation has detail zero; pointer activation requires a
+      // modifier so an ordinary selection click cannot open a destination.
+      if (event.detail > 0 && !event.ctrlKey && !event.metaKey) return;
+      event.preventDefault();
+      const url = terminalLinkURL(uri);
+      const session = id;
+      if (!url || !isCurrentSession(session)) return;
+      clearPasteReview();
+      const reviewId = ++reviewSequence.current;
+      confirmLinkRef.current = (shownId) => {
+        if (shownId !== reviewId || !isCurrentSession(session)) return;
+        clearLinkReview();
+        void Shell.OpenExternal(url).catch((error: unknown) => {
+          if (isCurrentSession(session)) useStore.getState().setStatus(errMessage(error), "error");
+        });
+        term.focus();
+      };
+      setLinkReview({ id: reviewId, session, url });
+    };
     const term = new XTerm({
       fontFamily: "Cascadia Code, JetBrains Mono, Consolas, monospace",
       fontSize: 13,
@@ -97,22 +112,35 @@ export default function TerminalView() {
       if (!disposed) term.writeln(`\r\n\x1b[31m[terminal ${operation} failed: ${String(error)}]\x1b[0m`);
     };
 
+    const isCurrentSession = (session: string) => {
+      const state = useStore.getState();
+      return !!session && !disposed && !closed && id === session && state.terminalSessionId === session &&
+        state.root === workspaceRoot && !state.workspaceTransitioning;
+    };
     const clearPasteReview = () => {
       confirmPasteRef.current = null;
-      setPasteReviewSession("");
+      setPasteReview(null);
+    };
+    const clearLinkReview = () => {
+      confirmLinkRef.current = null;
+      setLinkReview(null);
     };
     const paste = (text: string, session = id) => {
-      if (disposed || closed || id !== session || !text) return;
-      if (/[\r\n]/.test(text) && !term.modes.bracketedPasteMode) {
-        confirmPasteRef.current = () => {
+      if (!isCurrentSession(session) || !text) return;
+      const clean = terminalPasteText(text);
+      clearLinkReview();
+      if (clean.needsReview) {
+        const reviewId = ++reviewSequence.current;
+        confirmPasteRef.current = (shownId) => {
+          if (shownId !== reviewId || !isCurrentSession(session)) return;
           clearPasteReview();
-          if (closed || id !== session || disposed) return;
-          term.paste(text);
+          term.paste(clean.text);
           term.focus();
         };
-        setPasteReviewSession(session);
+        setPasteReview({ id: reviewId, session, text: clean.text, removedControls: clean.removedControls });
       } else {
-        term.paste(text);
+        clearPasteReview();
+        term.paste(clean.text);
       }
     };
     term.attachCustomKeyEventHandler((event) => {
@@ -153,6 +181,7 @@ export default function TerminalView() {
     const handleExit = (session: string, message: string) => {
       closed = true;
       clearPasteReview();
+      clearLinkReview();
       if (useStore.getState().terminalSessionId === session) useStore.setState({ terminalSessionId: null });
       writeBuffer = "";
       setRestart({ root: workspaceRoot, message });
@@ -220,6 +249,8 @@ export default function TerminalView() {
       if (starting || !canStart()) return;
       starting = true;
       setRestart(null);
+      clearPasteReview();
+      clearLinkReview();
       id = ""; // drop the stale id so a late write can't hit a dead session
       writeBuffer = "";
       try {
@@ -305,6 +336,7 @@ export default function TerminalView() {
       ensureStartedRef.current = null;
       terminalRef.current = null;
       confirmPasteRef.current = null;
+      confirmLinkRef.current = null;
       el.removeEventListener("paste", onPaste, true);
       ro.disconnect();
       void read?.cancel().catch((error: unknown) => console.error("terminal output cancellation failed", error));
@@ -330,15 +362,51 @@ export default function TerminalView() {
         {restart.message}
         <button type="button" className="btn" disabled={workspaceTransitioning} onClick={() => restartRef.current?.()}>Restart terminal</button>
       </div>}
-      {pasteReviewSession && pasteReviewSession === terminalSessionId && (
-        <div className="terminal-view__notice" role="group" aria-label="Review multiline paste">
-          The shell may execute each pasted line immediately.
-          <button ref={cancelPasteButton} type="button" className="btn" onClick={() => {
-            confirmPasteRef.current = null;
-            setPasteReviewSession("");
-            terminalRef.current?.focus();
-          }}>Cancel</button>
-          <button type="button" className="btn" onClick={() => confirmPasteRef.current?.()}>Paste lines</button>
+      {pasteReview && pasteReview.session === terminalSessionId && (
+        <div className="terminal-view__notice terminal-view__review" role="group" aria-label="Review multiline paste"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              confirmPasteRef.current = null;
+              setPasteReview(null);
+              terminalRef.current?.focus();
+            }
+          }}>
+          <span>The shell may execute each pasted line immediately. Review the text that will be pasted.</span>
+          {pasteReview.removedControls && <span>Terminal control characters were removed.</span>}
+          <pre className="terminal-view__reviewtext" tabIndex={0}>{visibleApprovalText(pasteReview.text) || "(empty)"}</pre>
+          <div>
+            <button ref={cancelPasteButton} type="button" className="btn" onClick={() => {
+              confirmPasteRef.current = null;
+              setPasteReview(null);
+              terminalRef.current?.focus();
+            }}>Cancel</button>
+            <button type="button" className="btn" disabled={workspaceTransitioning} onClick={() => confirmPasteRef.current?.(pasteReview.id)}>Paste lines</button>
+          </div>
+        </div>
+      )}
+      {linkReview && linkReview.session === terminalSessionId && (
+        <div className="terminal-view__notice terminal-view__review" role="group" aria-label="Review terminal link"
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              confirmLinkRef.current = null;
+              setLinkReview(null);
+              terminalRef.current?.focus();
+            }
+          }}>
+          <span>Open this address in your browser?</span>
+          <pre className="terminal-view__reviewtext" tabIndex={0}>{visibleApprovalText(linkReview.url)}</pre>
+          <div>
+            <button ref={cancelLinkButton} type="button" className="btn" onClick={() => {
+              confirmLinkRef.current = null;
+              setLinkReview(null);
+              terminalRef.current?.focus();
+            }}>Cancel</button>
+            <button type="button" className="btn" disabled={workspaceTransitioning} onClick={() => confirmLinkRef.current?.(linkReview.id)}>Open in browser</button>
+          </div>
         </div>
       )}
       <div className="term" ref={ref} />

@@ -29,39 +29,21 @@ func (s *Session) RecoveryPage(revision string, index, offset int) (StagedEditRe
 	if !s.IsSourceBound() {
 		return StagedEditRecoveryPage{}, ErrSessionSourceUnbound
 	}
-	current := s.binding.recoveryID + ":" + strconv.FormatUint(s.revision, 10)
+	current := s.RevisionToken()
 	if revision != current && (revision != "" || index != 0 || offset != 0) {
 		return StagedEditRecoveryPage{}, errors.New("staged edits changed, reopen recovery")
 	}
 	page := StagedEditRecoveryPage{Revision: current, Index: index, Offset: offset}
 
-	// Original pieces remain ordered. Each gap, including the leading and
-	// trailing gaps, is replaced by the added pieces between its neighbours.
-	// Replace repacks these in document order, so we only need one slice.
-	var start int64
-	var from, to int
 	var replacement []byte
-	gap := func(end int64) {
-		if start == end && from == to {
-			return
-		}
+	s.table.visitChanges(func(e Edit, _ int64) {
 		if page.Count == index {
-			page.SourceStart = strconv.FormatInt(start, 10)
-			page.SourceEnd = strconv.FormatInt(end, 10)
-			replacement = s.table.added[from:to]
+			page.SourceStart = strconv.FormatInt(e.Start, 10)
+			page.SourceEnd = strconv.FormatInt(e.End, 10)
+			replacement = e.Text
 		}
 		page.Count++
-		from = to
-	}
-	for _, p := range s.table.pieces {
-		if p.source == pieceAdded {
-			to += int(p.length)
-			continue
-		}
-		gap(p.start)
-		start = p.start + p.length
-	}
-	gap(s.originalSize)
+	})
 	if page.Count == 0 {
 		return StagedEditRecoveryPage{}, errors.New("there are no remaining staged changes to recover")
 	}
@@ -79,4 +61,13 @@ func (s *Session) RecoveryPage(revision string, index, offset int) (StagedEditRe
 	page.Text = string(replacement[offset:end])
 	page.NextOffset = end
 	return page, nil
+}
+
+// RevisionToken also distinguishes a newly prepared session at the same
+// path, generation and edit count from the one that was discarded.
+func (s *Session) RevisionToken() string {
+	if !s.IsSourceBound() {
+		return ""
+	}
+	return s.binding.recoveryID + ":" + strconv.FormatUint(s.revision, 10)
 }

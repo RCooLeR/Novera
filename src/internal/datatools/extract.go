@@ -25,6 +25,10 @@ func ExtractSQLTableContext(ctx context.Context, r io.Reader, table string, w io
 	for {
 		stmt, err := d.next()
 		if err == io.EOF {
+			if found {
+				err := writeRestriction(cw, "unrestrict", d.restriction)
+				return cw.n, found, err
+			}
 			return cw.n, found, nil
 		}
 		if err != nil {
@@ -35,6 +39,11 @@ func ExtractSQLTableContext(ctx context.Context, r io.Reader, table string, w io
 			return cw.n, found, err
 		}
 		if selected {
+			if !found {
+				if err := writeRestriction(cw, "restrict", d.restriction); err != nil {
+					return cw.n, false, err
+				}
+			}
 			found = true
 			if _, err := io.WriteString(cw, stmt.text+"\n"); err != nil {
 				return cw.n, found, err

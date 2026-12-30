@@ -24,10 +24,12 @@ export interface GitSlice {
   // git
   gitStatus: GitStatus | null;
   gitBusy: boolean;
+  gitReviewRequired: boolean;
+  acknowledgeGitReview: (workspaceInstanceId: number, snapshot: GitStatus) => void;
   gitCommitDrafts: Record<string, string>;
   setGitCommitDraft: (workspaceRoot: string, message: string) => void;
   // actions — git
-  loadGitStatus: () => Promise<void>;
+  loadGitStatus: (background?: boolean) => Promise<void>;
   stageFile: (rel: string) => Promise<void>;
   unstageFile: (rel: string) => Promise<void>;
   stageAll: () => Promise<void>;
@@ -36,6 +38,7 @@ export interface GitSlice {
 }
 
 const diffRequests = new LatestRequest();
+const backgroundStatusReads = new Set<number>();
 
 function removeGitDiffs(state: State, path?: string) {
   const tabs = state.tabs.filter((tab) => tab.kind !== "diff" || !/^diff:[su]:/.test(tab.path) || (path && tab.rel !== path));
@@ -44,37 +47,69 @@ function removeGitDiffs(state: State, path?: string) {
   return { tabs, activePath };
 }
 
+const reviewNotice = "The branch or staged content changed. Review the staged changes again before committing.";
+
+function sameGitSnapshot(left: GitStatus | null, right: GitStatus): boolean {
+  return !!left && left.available === right.available && left.branch === right.branch &&
+    left.head === right.head && left.reviewToken === right.reviewToken;
+}
+
+function acceptGitStatus(state: State, status: GitStatus, userMutation = false): Partial<State> {
+  if ((state.gitStatus && !sameGitSnapshot(state.gitStatus, status)) || !status.available) {
+    diffRequests.invalidate();
+    const tabs = state.tabs.filter((tab) => tab.kind !== "diff" || !tab.path.startsWith("diff:s:"));
+    return {
+      gitStatus: status,
+      gitReviewRequired: state.gitReviewRequired || !userMutation || state.tabs.some((tab) => tab.path.startsWith("diff:s:")),
+      tabs,
+      activePath: tabs.some((tab) => tab.path === state.activePath) ? state.activePath : tabs.at(-1)?.path ?? null,
+    };
+  }
+  return { gitStatus: status };
+}
+
 export const createGitSlice: StateCreator<State, [], [], GitSlice> = (set, get) => ({
   gitStatus: null,
   gitBusy: false,
+  gitReviewRequired: false,
+  acknowledgeGitReview: (workspaceInstanceId, snapshot) => {
+    const state = get();
+    if (isCurrentGitWorkspace(state, workspaceInstanceId) && !state.gitBusy &&
+      state.gitStatus?.available && snapshot.reviewToken && sameGitSnapshot(state.gitStatus, snapshot)) {
+      set({ gitReviewRequired: false });
+    }
+  },
   gitCommitDrafts: {},
   setGitCommitDraft: (workspaceRoot, message) => set((st) => ({ gitCommitDrafts: { ...st.gitCommitDrafts, [workspaceRoot]: message } })),
 
-  loadGitStatus: async () => {
+  loadGitStatus: async (background = false) => {
     const requested = get();
     if (!requested.isOpen || !requested.workspaceTrusted || requested.workspaceTransitioning) {
       if (!requested.isOpen) set({ gitStatus: null, gitBusy: false });
       return;
     }
     const workspaceInstanceId = requested.workspaceInstanceId;
+    if (background && (requested.gitBusy || backgroundStatusReads.has(workspaceInstanceId))) return;
+    if (background) backgroundStatusReads.add(workspaceInstanceId);
     const attempt = claimGitOperation();
-    set((st) => (isCurrentGitWorkspace(st, workspaceInstanceId) ? { gitBusy: true } : {}));
+    if (!background) set((st) => (isCurrentGitWorkspace(st, workspaceInstanceId) ? { gitBusy: true } : {}));
     try {
       await enqueueGitOperation(async () => {
         if (!isCurrentGitWorkspace(get(), workspaceInstanceId)) return;
         try {
           const status = await Git.Status();
-          set((st) => (isCurrentGitWorkspace(st, workspaceInstanceId) ? { gitStatus: status } : {}));
+          set((st) => (isCurrentGitWorkspace(st, workspaceInstanceId) && attempt === latestGitOperationAttempt ? acceptGitStatus(st, status) : {}));
         } catch (error) {
-          if (!isCurrentGitWorkspace(get(), workspaceInstanceId)) return;
+          if (!isCurrentGitWorkspace(get(), workspaceInstanceId) || attempt !== latestGitOperationAttempt) return;
           const message = errMessage(error);
           // Surface the failure in the panel instead of leaving it stuck on
           // "Loading…" forever when the very first status call throws.
-          set({ gitStatus: unavailableGitStatus(message) });
+          set((st) => acceptGitStatus(st, unavailableGitStatus(message)));
         }
       });
     } finally {
-      set((st) =>
+      if (background) backgroundStatusReads.delete(workspaceInstanceId);
+      if (!background) set((st) =>
         isCurrentGitWorkspace(st, workspaceInstanceId) && attempt === latestGitOperationAttempt ? { gitBusy: false } : {},
       );
     }
@@ -82,6 +117,10 @@ export const createGitSlice: StateCreator<State, [], [], GitSlice> = (set, get) 
 
   stageFile: async (rel: string) => {
     const requested = get();
+    if (requested.gitStatus?.unstaged.some((change) => change.path === rel && change.summary === "conflicted")) {
+      requested.setStatus("Resolve conflicts and stage the resolved file in Terminal.", "error");
+      return;
+    }
     if (!requested.isOpen || !requested.workspaceTrusted || requested.workspaceTransitioning) return;
     const workspaceInstanceId = requested.workspaceInstanceId;
     const attempt = claimGitOperation();
@@ -92,7 +131,7 @@ export const createGitSlice: StateCreator<State, [], [], GitSlice> = (set, get) 
         const outcome = await mutateAndRefreshGit(() => Git.Stage(rel), (status) => status);
         if (!isCurrentGitWorkspace(get(), workspaceInstanceId)) return;
         const message = gitMutationError("Stage", outcome);
-        set({ gitStatus: outcome.status ?? unavailableGitStatus(message || "Git status is unavailable.") });
+        set((st) => acceptGitStatus(st, outcome.status ?? unavailableGitStatus(message || "Git status is unavailable."), true));
         if (outcome.result) {
           diffRequests.invalidate();
           set((st) => removeGitDiffs(st, rel));
@@ -118,7 +157,7 @@ export const createGitSlice: StateCreator<State, [], [], GitSlice> = (set, get) 
         const outcome = await mutateAndRefreshGit(() => Git.Unstage(rel), (status) => status);
         if (!isCurrentGitWorkspace(get(), workspaceInstanceId)) return;
         const message = gitMutationError("Unstage", outcome);
-        set({ gitStatus: outcome.status ?? unavailableGitStatus(message || "Git status is unavailable.") });
+        set((st) => acceptGitStatus(st, outcome.status ?? unavailableGitStatus(message || "Git status is unavailable."), true));
         if (outcome.result) {
           diffRequests.invalidate();
           set((st) => removeGitDiffs(st, rel));
@@ -134,6 +173,10 @@ export const createGitSlice: StateCreator<State, [], [], GitSlice> = (set, get) 
 
   stageAll: async () => {
     const requested = get();
+    if (requested.gitStatus?.unstaged.some((change) => change.summary === "conflicted")) {
+      requested.setStatus("Resolve conflicts and stage the resolved files in Terminal before staging all changes.", "error");
+      return;
+    }
     if (!requested.isOpen || !requested.workspaceTrusted || requested.workspaceTransitioning) return;
     const workspaceInstanceId = requested.workspaceInstanceId;
     const attempt = claimGitOperation();
@@ -144,7 +187,7 @@ export const createGitSlice: StateCreator<State, [], [], GitSlice> = (set, get) 
         const outcome = await mutateAndRefreshGit(() => Git.StageAll(), (status) => status);
         if (!isCurrentGitWorkspace(get(), workspaceInstanceId)) return;
         const message = gitMutationError("Stage all", outcome);
-        set({ gitStatus: outcome.status ?? unavailableGitStatus(message || "Git status is unavailable.") });
+        set((st) => acceptGitStatus(st, outcome.status ?? unavailableGitStatus(message || "Git status is unavailable."), true));
         if (outcome.result) {
           diffRequests.invalidate();
           set((st) => removeGitDiffs(st));
@@ -162,6 +205,10 @@ export const createGitSlice: StateCreator<State, [], [], GitSlice> = (set, get) 
     const requested = get();
     if (!requested.isOpen || !requested.workspaceTrusted || requested.workspaceTransitioning) return false;
     if (!requested.gitStatus?.available || !requested.gitStatus.reviewToken) return false;
+    if (requested.gitReviewRequired) {
+      requested.setStatus(reviewNotice, "error");
+      return false;
+    }
     const reviewed = requested.gitStatus.reviewToken;
     const workspaceInstanceId = requested.workspaceInstanceId;
     const attempt = claimGitOperation();
@@ -176,14 +223,14 @@ export const createGitSlice: StateCreator<State, [], [], GitSlice> = (set, get) 
         } catch (error) {
           if (isCurrentGitWorkspace(get(), workspaceInstanceId)) {
             const message = errMessage(error);
-            set({ gitStatus: unavailableGitStatus(message) });
+            set((st) => acceptGitStatus(st, unavailableGitStatus(message)));
             get().setStatus(`Could not check staged changes: ${message}`, "error");
           }
           return;
         }
         if (!isCurrentGitWorkspace(get(), workspaceInstanceId)) return;
-        if (!fresh.available || reviewed !== fresh.reviewToken) {
-          set({ gitStatus: fresh });
+        if (!sameGitSnapshot(requested.gitStatus, fresh) || get().gitReviewRequired) {
+          set((st) => ({ ...acceptGitStatus(st, fresh), gitReviewRequired: true }));
           diffRequests.invalidate();
           set((st) => removeGitDiffs(st));
           get().setStatus("The branch or staged content changed. Review Source Control before committing.", "error");
@@ -195,9 +242,12 @@ export const createGitSlice: StateCreator<State, [], [], GitSlice> = (set, get) 
         );
         if (!isCurrentGitWorkspace(get(), workspaceInstanceId)) return;
         const message = gitMutationError("Commit", outcome);
-        set({ gitStatus: outcome.status ?? unavailableGitStatus(message || "Git status is unavailable.") });
+        set((st) => acceptGitStatus(st, outcome.status ?? unavailableGitStatus(message || "Git status is unavailable.")));
         const result = outcome.result;
         committed = !!result && (result.committed || !!result.hash);
+        if (committed && outcome.status?.available && outcome.status.staged.length === 0) {
+          set({ gitReviewRequired: false });
+        }
         if (committed || (outcome.status && outcome.status.reviewToken !== reviewed)) {
           diffRequests.invalidate();
           set((st) => removeGitDiffs(st));
@@ -233,7 +283,17 @@ export const createGitSlice: StateCreator<State, [], [], GitSlice> = (set, get) 
     const key = `diff:${staged ? "s" : "u"}:${rel}`;
     const label = `${baseName(rel)} ${staged ? "(staged)" : "(working tree)"}`;
     try {
-      const d = await Git.Diff(rel, oldRel, staged);
+      const d = staged ? await enqueueGitOperation(async () => {
+        if (!isCurrentGitWorkspace(get(), workspaceInstanceId) || !diffRequests.isCurrent(request)) return null;
+        const before = await Git.Status();
+        set((st) => isCurrentGitWorkspace(st, workspaceInstanceId) ? acceptGitStatus(st, before) : {});
+        if (!sameGitSnapshot(requested.gitStatus, before) || !diffRequests.isCurrent(request)) return null;
+        const diff = await Git.Diff(rel, oldRel, true);
+        const after = await Git.Status();
+        set((st) => isCurrentGitWorkspace(st, workspaceInstanceId) ? acceptGitStatus(st, after) : {});
+        return sameGitSnapshot(before, after) ? diff : null;
+      }) : await Git.Diff(rel, oldRel, false);
+      if (!d) return;
       const current = get();
       if (
         !diffRequests.isCurrent(request) || !canReportWorkspaceDiagnostic(current, workspaceInstanceId) ||
@@ -255,6 +315,7 @@ export const createGitSlice: StateCreator<State, [], [], GitSlice> = (set, get) 
             t.path === key ? { ...t, name: label, binary: d.binary, diffOld: d.oldText, diffNew: d.newText } : t,
           ),
           activePath: key,
+          ...(staged ? { gitReviewRequired: false } : {}),
         }));
         return;
       }
@@ -273,9 +334,10 @@ export const createGitSlice: StateCreator<State, [], [], GitSlice> = (set, get) 
         diffNew: d.newText,
         rel,
       };
-      set((st) => ({ tabs: [...st.tabs, tab], activePath: key }));
+      set((st) => ({ tabs: [...st.tabs, tab], activePath: key, ...(staged ? { gitReviewRequired: false } : {}) }));
     } catch (e) {
       if (diffRequests.isCurrent(request) && canReportWorkspaceDiagnostic(get(), workspaceInstanceId) && !pathChangedSince(fileGeneration, rel)) {
+        if (staged) set((st) => acceptGitStatus(st, unavailableGitStatus(errMessage(e))));
         get().setStatus(errMessage(e), "error");
       }
     }

@@ -710,6 +710,7 @@ export class TableQuery {
 export class WriteResult {
     "path": string;
     "revision": string;
+    "warning"?: string;
 
     /** Creates a new WriteResult instance. */
     constructor($$source: Partial<WriteResult> = {}) {

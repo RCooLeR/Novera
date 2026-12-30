@@ -116,7 +116,7 @@ func (d *FileDocument) validateHandleStateLocked() error {
 	if err != nil {
 		return err
 	}
-	if openedInfo.Size() != d.size || !openedInfo.ModTime().Equal(d.mtime) {
+	if !d.acceptReadState(openedInfo) {
 		return fmt.Errorf(
 			"%w: opened size=%d mtime=%s, current size=%d mtime=%s",
 			ErrSourceChanged,
@@ -133,7 +133,7 @@ func (d *FileDocument) validateHandleStateLocked() error {
 	if !pathInfo.Mode().IsRegular() || !os.SameFile(openedInfo, pathInfo) {
 		return fmt.Errorf("%w: current source path no longer names the opened regular file", ErrSourceChanged)
 	}
-	if pathInfo.Size() != d.size || !pathInfo.ModTime().Equal(d.mtime) {
+	if !d.acceptReadState(pathInfo) {
 		return fmt.Errorf(
 			"%w: path size=%d mtime=%s, opened size=%d mtime=%s",
 			ErrSourceChanged,

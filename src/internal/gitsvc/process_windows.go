@@ -8,6 +8,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"novera/internal/winprocess"
 )
 
 // hideWindow prevents a console window flashing when git runs on Windows.
@@ -16,6 +18,9 @@ func hideWindow(cmd *exec.Cmd) {
 }
 
 func prepareGitProcessTree(cmd *exec.Cmd) (attach func() error, release func(), err error) {
+	// The Git for Windows launcher may start another git.exe immediately.
+	// Keep it suspended until every descendant will inherit the job.
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return nil, nil, err
@@ -34,13 +39,8 @@ func prepareGitProcessTree(cmd *exec.Cmd) (attach func() error, release func(), 
 		}
 		defer windows.CloseHandle(process)
 		if err := windows.AssignProcessToJobObject(job, process); err != nil {
-			// A short command can exit after Start and before assignment.
-			var code uint32
-			if windows.GetExitCodeProcess(process, &code) == nil && code != 259 { // STILL_ACTIVE
-				return nil
-			}
 			return err
 		}
-		return nil
+		return winprocess.ResumePrimaryThread(uint32(cmd.Process.Pid))
 	}, func() { _ = windows.CloseHandle(job) }, nil
 }

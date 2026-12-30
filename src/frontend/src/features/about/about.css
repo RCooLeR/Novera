@@ -6,3 +6,17 @@
 .about__text { font-size: var(--fs-sm); color: var(--text); line-height: 1.6; margin-bottom: 12px; }
 .about__text em { color: var(--text-strong); font-style: italic; }
 .about__meta { font-size: var(--fs-xs); color: var(--text-faint); margin-bottom: 16px; }
+
+.modal.about--notices { width: 760px; }
+.about__notices {
+  max-height: 55vh;
+  overflow: auto;
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  user-select: text;
+}

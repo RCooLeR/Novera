@@ -25,6 +25,7 @@ export type {
   SearchHit,
   SearchAllResult,
   StagingState,
+  RetainedEdit,
   StagedEdit,
   DiffWindow,
   SaveResult,

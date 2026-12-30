@@ -207,7 +207,7 @@ func AnalyzeSQLDumpContext(ctx context.Context, r io.Reader, maxBytes int64) (Du
 	return scanDump(ctx, r, maxBytes, nil)
 }
 
-func scanDump(ctx context.Context, r io.Reader, maxBytes int64, visit func(string, int64, int64) error) (DumpSummary, error) {
+func scanDump(ctx context.Context, r io.Reader, maxBytes int64, visit func(string, int64, int64, string) error) (DumpSummary, error) {
 	if maxBytes > 0 && maxBytes < math.MaxInt64 {
 		r = io.LimitReader(r, maxBytes+1)
 	}
@@ -246,33 +246,35 @@ func scanDump(ctx context.Context, r io.Reader, maxBytes int64, visit func(strin
 			if err != nil {
 				return sum, err
 			}
+		case "alter", "index":
+			// Preserve schema changes in source order without counting rows.
 		default:
 			continue
 		}
 		if _, ok := idx[stmt.table]; !ok && len(idx) >= 10000 {
 			return sum, errors.New("dump exceeds the 10,000 table analysis limit")
 		}
-		recordTable(&sum, idx, stmt.table, stmt.start, stmt.kind == "create")
+		recordTable(&sum, idx, stmt.table, stmt.start, stmt.kind)
 		if visit != nil {
-			if err := visit(stmt.table, stmt.start, d.offset); err != nil {
+			if err := visit(stmt.table, stmt.start, d.offset, d.restriction); err != nil {
 				return sum, err
 			}
 		}
 	}
 }
 
-func recordTable(sum *DumpSummary, idx map[string]int, name string, off int64, isCreate bool) {
+func recordTable(sum *DumpSummary, idx map[string]int, name string, off int64, kind string) {
 	i, ok := idx[name]
 	if !ok {
 		i = len(sum.Tables)
 		idx[name] = i
 		sum.Tables = append(sum.Tables, DumpTable{Name: name, CreateOffset: -1, InsertOffset: -1})
 	}
-	if isCreate {
+	if kind == "create" {
 		if sum.Tables[i].CreateOffset < 0 {
 			sum.Tables[i].CreateOffset = off
 		}
-	} else if sum.Tables[i].InsertOffset < 0 {
+	} else if (kind == "insert" || kind == "copy") && sum.Tables[i].InsertOffset < 0 {
 		sum.Tables[i].InsertOffset = off
 	}
 }

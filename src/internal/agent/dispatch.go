@@ -101,6 +101,12 @@ func (s *Service) dispatch(ctx context.Context, runID string, tc wireToolCall, a
 		out, err = s.runCommandAt(ctx, approved.workspaceRoot, approved.workspaceGeneration, getStr(args, "command"), cfg.CommandTimeout())
 	case name == "http_request":
 		out, err = s.runHTTPRequest(ctx, args)
+	case t.runDatabase != nil:
+		if approved.database == nil {
+			err = fmt.Errorf("missing database approval for %s", name)
+		} else {
+			out, err = t.runDatabase(ctx, args, *approved.database)
+		}
 	case t.runContext != nil:
 		out, err = t.runContext(ctx, args)
 	default:
@@ -116,6 +122,12 @@ func (s *Service) dispatch(ctx context.Context, runID string, tc wireToolCall, a
 			}
 			out, err = t.run(args)
 		}()
+	}
+	// Stop can still roll back the transcript, but it cannot undo a
+	// completed file change. Send its receipt before the terminal event.
+	committed := err == nil && decision == "approved" && (t.runFile != nil || name == "rollback_file_mutation")
+	if committed {
+		s.emitFileReceipt(toolResultEvent(runID, tc.ID, name, clip(out, cfg.Normalized().MaxToolOutputChars)))
 	}
 	if s.runCanceled(runID, ctx) {
 		status := "completed_after_cancel"
@@ -142,6 +154,8 @@ func (s *Service) dispatch(ctx context.Context, runID string, tc wireToolCall, a
 	if err != nil {
 		event.Outcome = "error"
 	}
-	s.emitActive(runID, event)
+	if !committed {
+		s.emitActive(runID, event)
+	}
 	return dispatchResult{output: out, tool: name, plan: steps, changed: t.mutating && (err == nil || name == "run_command")}
 }

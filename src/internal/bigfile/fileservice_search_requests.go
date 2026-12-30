@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 
 	"novera/internal/bigfile/encodingx"
+	"novera/internal/bigfile/regexutil"
 	"novera/internal/bigfile/search"
 )
 
@@ -406,7 +408,8 @@ func (s *FileService) findRegisteredContext(
 	if query == "" || (backward && start == 0) {
 		return SearchHit{}, nil
 	}
-	pattern, unsupported := prepareSearchPattern(f.Doc.Metadata().Encoding, query, regex, caseSensitive, wholeWord)
+	pattern, foldedLiteral, unsupported := prepareSearchPattern(f.Doc.Metadata().Encoding, query, regex, caseSensitive, wholeWord)
+	regex = regex || foldedLiteral
 	if unsupported != "" {
 		return SearchHit{Unsupported: true, Message: unsupported}, nil
 	}
@@ -429,6 +432,7 @@ func (s *FileService) findRegisteredContext(
 	}
 	if regex {
 		results, err = search.CollectRegexp(ctx, f.Doc, pattern, search.RegexOptions{
+			WholeWord:       foldedLiteral && wholeWord,
 			StartOffset:     start,
 			Progress:        progress,
 			MaxHits:         1,
@@ -478,7 +482,11 @@ func searchContinuation(start int64, p search.Progress, backward, regex bool, pa
 		remaining := p.BytesTotal - p.BytesProcessed
 		if regex {
 			// Backward regexp uses its initial end as a hard right edge.
-			remaining += min(int64(harvestRegexMatchWindow), p.BytesProcessed)
+			overlap := p.OverlapBytes
+			if overlap <= 0 {
+				overlap = harvestRegexMatchWindow
+			}
+			remaining += min(overlap, p.BytesProcessed)
 		}
 		return remaining
 	}
@@ -523,7 +531,7 @@ func (s *FileService) searchAllRegisteredContext(
 	if query == "" {
 		return SearchAllResult{}, nil
 	}
-	pattern, unsupported := prepareSearchPattern(f.Doc.Metadata().Encoding, query, regex, caseSensitive, wholeWord)
+	pattern, foldedLiteral, unsupported := prepareSearchPattern(f.Doc.Metadata().Encoding, query, regex, caseSensitive, wholeWord)
 	if unsupported != "" {
 		return SearchAllResult{Unsupported: true, Message: unsupported}, nil
 	}
@@ -532,8 +540,9 @@ func (s *FileService) searchAllRegisteredContext(
 	var err error
 	truncated := false
 	more := func() { truncated = true }
-	if regex {
+	if regex || foldedLiteral {
 		results, err = search.CollectRegexp(ctx, f.Doc, pattern, search.RegexOptions{
+			WholeWord:       foldedLiteral && wholeWord,
 			MaxHits:         maxHits,
 			OnExtraMatch:    more,
 			CaseInsensitive: !caseSensitive,
@@ -596,23 +605,31 @@ func documentGenerationMismatchError(expected, current uint64) error {
 	return fmt.Errorf("search source generation changed from %d to %d", expected, current)
 }
 
-func prepareSearchPattern(encoding, query string, regex, caseSensitive, wholeWord bool) ([]byte, string) {
+func prepareSearchPattern(encoding, query string, regex, caseSensitive, wholeWord bool) (pattern []byte, foldedLiteral bool, unsupported string) {
 	isUTF8 := encoding == "" || strings.EqualFold(encoding, "UTF-8")
 	if regex {
 		if !isUTF8 {
-			return nil, "Regex search isn't supported on " + encoding + " files. Use plain text search, or convert the file to UTF-8."
+			return nil, false, "Regex search isn't supported on " + encoding + " files. Use plain text search, or convert the file to UTF-8."
 		}
-		return []byte(query), ""
+		return []byte(query), false, ""
 	}
 	if reason := plainSearchUnsupportedReason(encoding, query, caseSensitive, wholeWord); reason != "" {
-		return nil, reason
+		return nil, false, reason
 	}
 	if isUTF8 {
-		return []byte(query), ""
+		if !caseSensitive && !isASCIIText(query) {
+			if len(query) > regexutil.MaxPatternBytes {
+				return nil, false, "This Unicode term is too long for case-insensitive search. Turn on Match case or shorten the term."
+			}
+			// The bounded regex engine handles Unicode folds of different
+			// source widths. Quote every metacharacter in a plain query.
+			return []byte(regexp.QuoteMeta(query)), true, ""
+		}
+		return []byte(query), false, ""
 	}
 	encoded, err := encodingx.EncodeString(encoding, query)
 	if err != nil {
-		return nil, "This term can't be searched in a " + encoding + " file."
+		return nil, false, "This term can't be searched in a " + encoding + " file."
 	}
-	return encoded, ""
+	return encoded, false, ""
 }

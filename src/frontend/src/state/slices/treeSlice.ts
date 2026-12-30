@@ -1,5 +1,6 @@
 import type { StateCreator } from "zustand";
 import { Workspace, Watcher, errMessage, type Entry } from "../../api/services";
+import { ownPathValue } from "../../lib/workspace/pathRecord";
 import { watchRecovery } from "../../lib/workspace/watchRecovery";
 import { enqueueWatchOperation, latestDirectoryLoadAttempts, claimDirectoryLoad } from "../operations";
 import { tabResourcePath, canReportWorkspaceDiagnostic } from "../reconcile";
@@ -71,9 +72,9 @@ export const createTreeSlice: StateCreator<State, [], [], TreeSlice> = (set, get
 
   toggleDir: async (path: string) => {
     if (get().workspaceTransitioning) return;
-    const open = !get().expanded[path];
+    const open = !ownPathValue(get().expanded, path);
     set((st) => ({ expanded: { ...st.expanded, [path]: open }, selectedPath: path }));
-    if (open && !get().childrenByPath[path]) {
+    if (open && !ownPathValue(get().childrenByPath, path)) {
       await get().loadChildren(path);
     }
   },

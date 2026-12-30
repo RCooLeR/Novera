@@ -15,7 +15,7 @@ import (
 )
 
 type ProjectOptions struct {
-	StrictLines       bool
+	StrictLines       bool // retained for caller compatibility; parsing is always strict
 	Delimiter         rune
 	Columns           []int
 	AllowShortRecords bool
@@ -80,7 +80,7 @@ func ProjectColumns(ctx context.Context, r io.Reader, w io.Writer, opts ProjectO
 	counting := &countingReader{r: br}
 	reader, err := newBoundedCSVReader(ctx, bufio.NewReaderSize(counting, 128*1024), csvReaderConfig{
 		Delimiter: opts.Delimiter, MaxRecordBytes: opts.MaxRecordBytes,
-		FieldsPerRecord: -1, ReuseRecord: true, StrictLines: opts.StrictLines,
+		FieldsPerRecord: -1, ReuseRecord: true, StrictLines: true,
 	})
 	if err != nil {
 		return ProjectSummary{}, err

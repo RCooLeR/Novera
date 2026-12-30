@@ -16,10 +16,9 @@ needle produced these medians:
 | Forward | 86.704 ms | 0.261 ms | 0 |
 | Backward | 79.607 ms | 0.262 ms | 0 |
 
-This measures a synthetic in-memory pathological case, not general app or disk
-speed. The baseline used the exact pre-edit source with the same toolchain.
-See the [historical analysis](project-analysis-2026-09-20.md#performance-evidence),
-[raw before results](benchmarks/2026-09-20-folded-search-before.txt), and
+This benchmark isolates repeated near-matches in memory. The baseline used
+the pre-edit source with the same toolchain. Compare the medians in the
+[raw before results](benchmarks/2026-09-20-folded-search-before.txt) and
 [raw after results](benchmarks/2026-09-20-folded-search-after.txt).
 
 Run the regression benchmark from `src/` with:

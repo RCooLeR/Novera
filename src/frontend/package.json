@@ -10,13 +10,15 @@
   "scripts": {
     "dev": "vite",
     "build:dev": "tsc && vite build --minify false --mode development",
-    "build": "tsc && vite build --mode production && node scripts/check-production-csp.mjs && node scripts/check-production-entry.mjs",
+    "build": "tsc && vite build --mode production && node scripts/check-production-csp.mjs && node scripts/check-production-entry.mjs && npm run check:notices",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
     "check:csp": "node scripts/check-production-csp.mjs",
-    "check:entry": "node scripts/check-production-entry.mjs"
+    "check:entry": "node scripts/check-production-entry.mjs",
+    "test:notices": "node --test scripts/third-party-notices.test.mjs",
+    "check:notices": "node scripts/check-third-party-notices.mjs"
   },
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",
@@ -49,13 +51,13 @@
     "dompurify": "$dompurify",
     "cross-spawn": "7.1.2",
     "eslint": {
-      "minimatch": "11.0.12"
+      "minimatch": "11.0.25"
     },
     "@eslint/config-array": {
-      "minimatch": "11.0.12"
+      "minimatch": "11.0.25"
     },
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "11.0.12"
+      "minimatch": "11.0.25"
     }
   }
 }

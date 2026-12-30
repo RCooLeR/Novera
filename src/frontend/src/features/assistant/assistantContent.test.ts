@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { assistantFencedCode, assistantInlineCode, visibleAssistantContent } from "./assistantContent";
 
+it("keeps info strings, prose and later fences in their proper blocks", () => {
+  expect(assistantFencedCode('```python title="a.py"\nprint(1)\n```\nparagraph\n```js\nlet x = 1;')).toEqual([
+    { text: "print(1)\n", code: true }, { text: "\nparagraph\n", code: false }, { text: "let x = 1;", code: true },
+  ]);
+  expect(assistantFencedCode("````js\n```\n````")).toEqual([{ text: "```\n", code: true }]);
+  expect(assistantFencedCode("inline ```js\ntext")).toEqual([{ text: "inline ```js\ntext", code: false }]);
+  expect(assistantFencedCode("```example```")).toEqual([{ text: "```example```", code: false }]);
+});
+
 describe("visibleAssistantContent", () => {
   it.each([
     "analysis\nThis is a legitimate report section.",

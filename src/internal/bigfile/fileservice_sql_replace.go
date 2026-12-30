@@ -117,8 +117,17 @@ func (s *FileService) SqlReplaceViaDialog(fileID, find, replaceWith string, rege
 	return transformResultAfterPublication(TransformResult{
 		OutputPath:     dst,
 		RecordsWritten: summary.Matches,
-		Note:           fmt.Sprintf("Replacements %d · Single-quoted values checked %d · Skipped quoted or bracketed regions %d · Binary literals skipped %d · Comments skipped %d. PHP keys and class names preserved, serialized byte lengths recalculated where applicable.", summary.Matches, summary.TextLiterals, summary.QuotedRegions, summary.BinaryLiterals, summary.Comments),
+		Note:           sqlReplaceNote(summary.SQLReplaceReport),
 	}, err)
+}
+
+func sqlReplaceNote(report replace.SQLReplaceReport) string {
+	note := fmt.Sprintf("Replacements %d · Single-quoted values checked %d · Skipped quoted or bracketed regions %d · Binary literals skipped %d · Comments skipped %d.",
+		report.Matches, report.TextLiterals, report.QuotedRegions, report.BinaryLiterals, report.Comments)
+	if report.ExecutableComments > 0 {
+		note += fmt.Sprintf(" Executable SQL comments left unchanged %d · Containing search text %d.", report.ExecutableComments, report.MatchingExecutableComments)
+	}
+	return note + " PHP keys and class names preserved, serialized byte lengths recalculated where applicable."
 }
 
 func validateSQLReplaceCapability(file *session.File) error {

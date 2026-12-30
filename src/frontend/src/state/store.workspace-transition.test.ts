@@ -33,6 +33,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("../api/services", () => ({
   Workspace: {
     Open: mocks.open,
+    Restore: mocks.open,
     Close: mocks.close,
     Current: mocks.current,
     ListDir: mocks.listDir,
@@ -59,7 +60,7 @@ vi.mock("../api/services", () => ({
   Watcher: { Watch: mocks.watch },
   Jobs: {},
   Artifacts: { ListArtifacts: mocks.listArtifacts },
-  BigFile: { DiscardEdits: mocks.discardBigFileEdits },
+  BigFile: { AttachRenderer: async () => [], DiscardEdits: mocks.discardBigFileEdits },
   SecretService: {},
   Shell: {},
   STALE_MARKER: "file changed on disk",
@@ -115,6 +116,7 @@ function dirtyLargeFileTab(): Tab {
     content: "",
     savedContent: "",
     largeFileSessionId: "f-large",
+    largeFileRevision: "rev1",
     largeFileDirty: true,
   };
 }
@@ -169,6 +171,7 @@ afterEach(async () => {
     streamAttempt: 0,
     agentRunId: null,
     agentStarting: false,
+    agentStopping: false,
     agentAttempt: 0,
     conversationResetting: false,
     conversationResetAttempt: 0,
@@ -408,6 +411,8 @@ describe("workspace transition identity", () => {
     mocks.settingsLoad.mockResolvedValue({ lastWorkspace: "saved folder", recentWorkspaces: [], uiFontSize: 13, llm: { provider: "custom", baseURL: "" } });
     mocks.llmKeyStatus.mockResolvedValue({ state: "missing", message: "" });
     const saved = deferred<{ root: string; name: string; isOpen: boolean }>();
+    const cancel = vi.fn();
+    Object.assign(saved.promise, { cancel });
     mocks.open.mockReturnValueOnce(saved.promise).mockResolvedValueOnce({ root: "new folder", name: "new folder", isOpen: true });
 
     await useStore.getState().init();
@@ -415,6 +420,7 @@ describe("workspace transition identity", () => {
     expect(useStore.getState()).toMatchObject({ appReady: true, restoringWorkspace: "saved folder", workspaceTransitioning: true });
 
     const newer = useStore.getState().requestFolderChange("new folder");
+    expect(cancel).toHaveBeenCalledOnce();
     expect(useStore.getState().restoringWorkspace).toBeNull();
     expect(mocks.open).toHaveBeenCalledTimes(1);
     saved.resolve({ root: "saved folder", name: "saved folder", isOpen: true });
@@ -451,6 +457,30 @@ describe("workspace transition identity", () => {
 
     remember.resolve({ recentWorkspaces: ["B"] });
     await vi.waitFor(() => expect(useStore.getState().recents).toEqual(["B"]));
+  });
+
+  it("drops the previous folder's feedback on switch and close", async () => {
+    installSuccessfulDefaults();
+    installWorkspaceA();
+    mocks.open.mockResolvedValue({ root: "B", name: "B" });
+    useStore.getState().setStatus("This repository requires commit signing.", "error");
+    await useStore.getState().openWorkspace("B");
+    expect(useStore.getState().status).toBeNull();
+    useStore.getState().setStatus("Cannot read a file in B.", "error");
+    useStore.getState().closeWorkspace();
+    await vi.waitFor(() => expect(useStore.getState().isOpen).toBe(false));
+    expect(useStore.getState().status).toBeNull();
+  });
+
+  it("keeps a diagnostic raised during a switch", async () => {
+    installSuccessfulDefaults();
+    installWorkspaceA();
+    mocks.open.mockImplementationOnce(async () => {
+      useStore.getState().setStatus("Watch limit reached.", "error");
+      return { root: "B", name: "B" };
+    });
+    await useStore.getState().openWorkspace("B");
+    expect(useStore.getState().status?.message).toBe("Watch limit reached.");
   });
 
   it("promotes a durable settings diagnostic when RememberWorkspace fails", async () => {
@@ -498,7 +528,7 @@ describe("workspace transition identity", () => {
     expect(useStore.getState().chat).toEqual(before);
   });
 
-  it("surfaces a user-triggered Agent cancellation rejection without restoring the active run", async () => {
+  it("keeps a failed Agent cancellation attached and retryable until the run settles", async () => {
     installSuccessfulDefaults();
     installWorkspaceA();
     useStore.setState({ agentRunId: "run-cancel", chatStreaming: true });
@@ -507,7 +537,7 @@ describe("workspace transition identity", () => {
     useStore.getState().cancelChat();
 
     await vi.waitFor(() => expect(useStore.getState().status?.message).toBe("Agent cancellation failed: agent cancel transport failed"));
-    expect(useStore.getState()).toMatchObject({ agentRunId: null, agentStarting: false, chatStreaming: false });
+    expect(useStore.getState()).toMatchObject({ agentRunId: "run-cancel", agentStarting: false, agentStopping: false, chatStreaming: true });
   });
 
   it("does not surface an old cancellation rejection in a successor workspace", async () => {
@@ -589,7 +619,7 @@ describe("workspace transition identity", () => {
     });
 
     expect(useStore.getState().chat.find((message) => message.callId === "run-job-tool-1")?.approval).toBe("denied");
-    expect(useStore.getState().chat.some((message) => message.content === "rolled back")).toBe(false);
+    expect(useStore.getState().chat.find((message) => message.content === "rolled back")).toMatchObject({ agentHistoryContext: "stopped", streaming: false });
     expect(useStore.getState().chatStreaming).toBe(false);
   });
 
@@ -631,7 +661,7 @@ describe("workspace transition identity", () => {
     expect(mocks.agentApprove).toHaveBeenCalledWith("run-intent-continue-1", false);
   });
 
-  it("removes run-scoped assistant output on an explicit UI cancellation", () => {
+  it("settles run-scoped assistant output only after an explicit UI cancellation is acknowledged", async () => {
     installSuccessfulDefaults();
     installWorkspaceA();
     useStore.setState({ agentRunId: "run-ui", chatStreaming: true });
@@ -640,7 +670,41 @@ describe("workspace transition identity", () => {
     useStore.getState().cancelChat();
 
     expect(mocks.agentCancel).toHaveBeenCalledWith("run-ui");
-    expect(useStore.getState().chat.some((message) => message.content === "partial answer")).toBe(false);
+    expect(useStore.getState().chat.some((message) => message.content === "partial answer")).toBe(true);
+    await vi.waitFor(() => expect(useStore.getState().chatStreaming).toBe(false));
+    expect(useStore.getState().chat.find((message) => message.content === "partial answer")).toMatchObject({
+      agentHistoryContext: "stopped", streaming: false,
+    });
+  });
+
+  it("settles only the next approved file receipt if Stop returns before its delivery", async () => {
+    installSuccessfulDefaults();
+    installWorkspaceA();
+    useStore.setState({ agentRunId: "run-late", chatStreaming: true });
+    const call = { runId: "run-late", callId: "write-1", tool: "write_file" };
+    const intentDigest = "b".repeat(64);
+    useStore.getState().handleAgentEvent({
+      ...call, seq: 1, type: "approval_request", intentDigest,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    await useStore.getState().approveAgent(call.callId, true, intentDigest);
+    useStore.getState().cancelChat();
+    await vi.waitFor(() => expect(useStore.getState().agentRunId).toBeNull());
+    const card = () => useStore.getState().chat.find((message) => message.callId === call.callId);
+    expect(card()).toMatchObject({ approval: "approved", stoppedMayHaveCompleted: true });
+    const receipt = { ...call, seq: 2, type: "tool_result", result: "Saved. Undo 42", outcome: "success" as const };
+    const deliver = useStore.getState().handleAgentEvent;
+    deliver({ ...receipt, seq: 3 });
+    deliver({ ...receipt, taskId: "other" });
+    deliver({ ...receipt, tool: "run_command" });
+    useStore.setState({ workspaceInstanceId: 200 });
+    deliver(receipt);
+    expect(card()?.result).toBeUndefined();
+    useStore.setState({ workspaceInstanceId: 100, agentRunId: "next", chatStreaming: true });
+    deliver(receipt);
+    deliver({ ...receipt, result: "duplicate" });
+    expect(card()).toMatchObject({ result: receipt.result, outcome: "success", stoppedMayHaveCompleted: false });
+    expect(useStore.getState()).toMatchObject({ agentRunId: "next", chatStreaming: true });
   });
 
   it("cancels an Ask request id that resolves after the UI attempt was canceled", async () => {
@@ -931,9 +995,21 @@ describe("workspace transition identity", () => {
     expect(useStore.getState().chat).toEqual([]);
   });
 
+  it("keeps trust and the Agent generation when a rejected switch did not move the root", async () => {
+    installSuccessfulDefaults();
+    installWorkspaceA();
+    useStore.setState({ workspaceTrusted: true, chatDraft: "continue" });
+    mocks.open.mockRejectedValueOnce(new Error("folder missing"));
+    await expect(useStore.getState().openWorkspace("missing")).rejects.toThrow("folder missing");
+    expect(mocks.open).toHaveBeenCalledOnce();
+    expect(mocks.abortWorkspaceTransition).toHaveBeenCalledWith("transition-token");
+    expect(useStore.getState()).toMatchObject({ root: "A", workspaceTrusted: true, chatDraft: "continue" });
+  });
+
   it("preserves newer-owner chat when an older failed End settlement rejects", async () => {
     installSuccessfulDefaults();
     installWorkspaceA();
+    mocks.current.mockResolvedValueOnce({ root: "B", name: "B", isOpen: true });
     const endB = deferred<void>();
     const openC = deferred<{ root: string; name: string; isOpen: boolean }>();
     mocks.endWorkspaceTransition.mockReset();
@@ -1005,7 +1081,7 @@ describe("workspace transition identity", () => {
 
     await useStore.getState().confirmCloseTab(false);
 
-    expect(mocks.discardBigFileEdits).toHaveBeenCalledWith("f-large");
+    expect(mocks.discardBigFileEdits).toHaveBeenCalledWith("f-large", "rev1");
     expect(useStore.getState().tabs).toEqual([]);
     expect(useStore.getState().pendingTabClose).toBeNull();
   });
@@ -1045,6 +1121,7 @@ describe("workspace transition identity", () => {
     const openC = deferred<{ root: string; name: string; isOpen: boolean }>();
     mocks.abortWorkspaceTransition.mockReset();
     mocks.abortWorkspaceTransition.mockReturnValueOnce(abortB.promise).mockResolvedValue(undefined);
+    mocks.current.mockResolvedValueOnce({ root: "B", name: "B", isOpen: true });
     mocks.open
       .mockRejectedValueOnce(new Error("B is unavailable"))
       .mockResolvedValueOnce({ root: "A", name: "A", isOpen: true })

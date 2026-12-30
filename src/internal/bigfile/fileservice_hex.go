@@ -51,6 +51,8 @@ func (s *FileService) GetHexWindow(fileID string, startByte int64, maxBytes int)
 	if maxBytes > maxHexWindowBytes {
 		return HexWindow{}, fmt.Errorf("%w: requested %d bytes, maximum %d", ErrHexRequestTooLarge, maxBytes, maxHexWindowBytes)
 	}
+	// NextByte must advance to another row even for a sub-row request.
+	maxBytes = (maxBytes + hexBytesPerLine - 1) / hexBytesPerLine * hexBytesPerLine
 	size := f.Doc.Size()
 	if startByte > size {
 		startByte = size

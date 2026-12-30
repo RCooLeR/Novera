@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"novera/internal/workspace"
 )
 
 func TestEndSessionReadsOnlyTheFastDirtyState(t *testing.T) {
@@ -27,25 +29,67 @@ func TestEndSessionReadsOnlyTheFastDirtyState(t *testing.T) {
 	}
 }
 
-func TestStagedReviewOwnsTheCloseDecision(t *testing.T) {
+func TestEditReviewOwnsTheCloseDecision(t *testing.T) {
 	now := time.Now()
 	gate := deterministicNativeCloseGate(&now, "first", "next")
 	gate.requestClose()
-	if gate.holdForStagedReview("other") || !gate.holdForStagedReview("first") {
+	if gate.holdForEditReview("other") || !gate.holdForEditReview("first") {
 		t.Fatal("review did not require the current request")
 	}
 	if gate.resolve("first", false) != nativeCloseStale || gate.finishRecovery("first", false) {
 		t.Fatal("renderer replay or cancel authorized an exit")
 	}
-	if allowed, req := gate.requestClose(); allowed || req == nil || !gate.holdForStagedReview(req.Nonce) {
+	if allowed, req := gate.requestClose(); allowed || req == nil || !gate.holdForEditReview(req.Nonce) {
 		t.Fatal("cancel did not permit a fresh prompt")
 	}
 	if gate.finishRecovery("first", true) || !gate.finishRecovery("next", true) {
 		t.Fatal("only the latest prompt may grant a close")
 	}
-	message := stagedReviewMessage([]string{"a\nname", "b"})
+	edits := retainedEdits{staged: []string{"a\nname", "b"}}
+	message := edits.message()
+	if !edits.pending() || edits.matches(retainedEdits{}) {
+		t.Fatal("large-file edits did not require review")
+	}
 	if !strings.Contains(message, `"a\nname"`) || !strings.Contains(message, `"b"`) {
 		t.Fatalf("misleading file list %q", message)
+	}
+}
+
+func TestCloseReviewRetainsDraftsAcrossRendererReload(t *testing.T) {
+	ws := workspace.New()
+	info, err := ws.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery := workspace.NewDraftRecovery(ws)
+	store := func(content string) {
+		t.Helper()
+		snapshot, err := recovery.Begin(info.Root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		draft := workspace.RecoveryDraft{Path: "notes.txt", Revision: "base", Content: content}
+		if ok, err := recovery.Store(snapshot.Lease, 1, []workspace.RecoveryDraft{draft}); !ok || err != nil {
+			t.Fatalf("store = %v, %v", ok, err)
+		}
+	}
+	if reviewRetainedEdits(ws, nil).pending() {
+		t.Fatal("clean workspace asked to discard edits")
+	}
+	store("first draft")
+	edits := reviewRetainedEdits(ws, nil)
+	if !edits.pending() || !edits.matches(reviewRetainedEdits(ws, nil)) {
+		t.Fatal("unattached text draft did not require review")
+	}
+	combined := retainedEdits{drafts: edits.drafts, staged: []string{"large.txt"}}
+	message := combined.message()
+	if !strings.Contains(message, "text draft") || !strings.Contains(message, "large.txt") ||
+		strings.Contains(message, "first draft") || edits.matches(combined) {
+		t.Fatal("combined review must distinguish the retained resources without exposing draft contents")
+	}
+	store("later draft")
+	if edits.matches(reviewRetainedEdits(ws, nil)) {
+		t.Fatal("a discard decision for the previous renderer covered new text")
 	}
 }
 

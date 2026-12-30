@@ -30,8 +30,8 @@ func plainSearchUnsupportedReason(encoding string, query string, caseSensitive b
 	if wholeWord && !isUTF8 {
 		return "Whole-word search is unavailable for " + encoding + " files because byte boundaries do not represent character boundaries. Convert the file to UTF-8 or turn off Whole word."
 	}
-	if !caseSensitive && !isASCIIText(query) {
-		return "Case-insensitive plain search currently supports ASCII terms only. Turn on Match case for this term."
+	if !isUTF8 && !caseSensitive && !isASCIIText(query) {
+		return "Case-insensitive search for non-ASCII terms requires UTF-8. Turn on Match case for this term."
 	}
 	return ""
 }

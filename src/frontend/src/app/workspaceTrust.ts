@@ -29,11 +29,7 @@ export function useWorkspaceTrust() {
       finish(requestId, root, false);
       useStore.getState().setStatus("Could not verify folder trust. Try again.", "error");
     };
-    const timer = window.setTimeout(failed, 125_000);
     void Events.Emit("app:request-workspace-trust", { requestId, root }).catch(failed);
-    return () => {
-      window.clearTimeout(timer);
-      off();
-    };
+    return () => { off(); };
   }, [finish, requestId, root]);
 }

@@ -3,9 +3,12 @@ package datatools
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
+
+	"novera/internal/bigfile/plugins/csv"
 )
 
 type repeatedByteReader struct {
@@ -80,11 +83,11 @@ func TestConvertCSVToSQL(t *testing.T) {
 	}
 }
 
-func TestSQLStringEscapesMySQLBackslashAndControlSequences(t *testing.T) {
+func TestSQLStringPreservesMySQLBackslashAndControlSequences(t *testing.T) {
 	input := "slash\\quote'; DROP TABLE users; --\x00\b\t\n\r\x1amultibyte-п»„"
-	want := `'slash\\quote''; DROP TABLE users; --\0\b\t\n\r\Zmultibyte-п»„'`
-	if got := sqlStr(input); got != want {
-		t.Fatalf("sqlStr() = %q, want %q", got, want)
+	want := fmt.Sprintf("CONVERT(X'%X' USING utf8mb4)", []byte(input))
+	if got, err := csv.MySQLTextLiteral(input); err != nil || got != want {
+		t.Fatalf("MySQL text literal = %q, error=%v, want %q", got, err, want)
 	}
 }
 

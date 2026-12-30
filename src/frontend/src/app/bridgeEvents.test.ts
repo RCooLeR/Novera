@@ -5,6 +5,7 @@ import {
   parseBigFileJobProgress,
   parseBigFileJobStart,
   parseChangedPath,
+  parseChangedFile,
   parseErrorMessage,
   parseLLMEvent,
   parseMenuAction,
@@ -92,4 +93,18 @@ describe("bridge event validation", () => {
     expect(parseBigFileJobProgress({ ...payload, note: null })).toBeNull();
     expect(parseBigFileJobEnd({ ...payload, status: "unknown" })).toBeNull();
   });
+});
+
+it("preserves removal notifications without accepting malformed removal flags", () => {
+  expect(parseChangedFile({ path: "notes.txt", removed: true })).toEqual({ path: "notes.txt", removed: true });
+  expect(parseChangedFile([{ path: "notes.txt" }])).toEqual({ path: "notes.txt", removed: false });
+  expect(parseChangedFile({ path: "notes.txt", removed: "true" })).toBeNull();
+});
+
+it("keeps unknown-tool errors with an omitted or empty tool name recoverable", () => {
+  const event = { runId: "run", seq: 1, type: "tool_result", callId: "call", result: "Unknown tool", outcome: "error" };
+  expect(parseAgentEvent(event)?.tool).toBe("(unnamed)");
+  expect(parseAgentEvent({ ...event, tool: "" })?.tool).toBe("(unnamed)");
+  expect(parseAgentEvent({ ...event, tool: 12 })).toBeNull();
+  expect(parseAgentEvent({ ...event, type: "tool_call", args: "{}" })).toBeNull();
 });

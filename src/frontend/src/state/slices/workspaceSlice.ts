@@ -1,5 +1,5 @@
 import type { StateCreator, StoreApi } from "zustand";
-import { Workspace, Settings, Agent, Watcher, Shell, errMessage } from "../../api/services";
+import { Workspace, Settings, Agent, BigFile, Watcher, Shell, errMessage, type RetainedEdit } from "../../api/services";
 import {
   nextWorkspaceInstanceId,
   stopWorkspaceScans,
@@ -14,6 +14,12 @@ import { isUnsavedResourceTab } from "../reconcile";
 import type { State } from "../storeTypes";
 import { sessionWarnings } from "../sessionReview";
 
+// Drop feedback from the folder we left, preserving durable settings errors
+// and any newer diagnostic reported while the bridge call was pending.
+function statusAfterChange(previous: State["status"], state: State) {
+  return state.status !== previous || state.status?.message === state.settingsError ? state.status : null;
+}
+
 export interface WorkspaceSlice {
   // workspace
   workspaceInstanceId: number;
@@ -27,6 +33,9 @@ export interface WorkspaceSlice {
   isOpen: boolean;
   recents: string[];
   appReady: boolean; // settings initialization has settled
+  retainedEdits: RetainedEdit[];
+  retainedEditsError: string;
+  checkRetainedEdits: () => Promise<void>;
   restoringWorkspace: string | null;
   // actions — workspace
   init: () => Promise<void>;
@@ -64,6 +73,18 @@ function rememberWorkspace(root: string, set: StoreApi<State>["setState"], get: 
 }
 
 let trustAttempt = 0;
+let pendingRestore: ReturnType<typeof Workspace.Restore> | null = null;
+
+async function openFolder(path: string, restoring: boolean) {
+  if (!restoring) return Workspace.Open(path);
+  const call = Workspace.Restore(path);
+  pendingRestore = call;
+  try {
+    return await call;
+  } finally {
+    if (pendingRestore === call) pendingRestore = null;
+  }
+}
 
 async function checkRootAfterFailure(expected: string): Promise<string | null> {
   try {
@@ -77,8 +98,9 @@ async function checkRootAfterFailure(expected: string): Promise<string | null> {
 }
 
 const detachedWorkspace: Partial<State> = {
+  agentStopping: false,
   workspaceTrusted: false, root: "", wsName: "", isOpen: false, childrenByPath: {}, expanded: {},
-  loadingPath: {}, selectedPath: null, chat: [], taskId: "", pausedTasks: [], agentPlan: [], gitStatus: null, gitBusy: false,
+  loadingPath: {}, selectedPath: null, chat: [], taskId: "", pausedTasks: [], agentPlan: [], gitStatus: null, gitReviewRequired: false, gitBusy: false,
 };
 
 export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> = (set, get) => ({
@@ -91,6 +113,18 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
   isOpen: false,
   recents: [],
   appReady: false,
+  retainedEdits: [],
+  retainedEditsError: "",
+  checkRetainedEdits: async () => {
+    try {
+      // One identity per document, including React remounts. The host returns
+      // the same retained set on retry without detaching current viewers.
+      const edits = await BigFile.AttachRenderer(String(performance.timeOrigin));
+      set({ retainedEdits: edits, retainedEditsError: "" });
+    } catch (error) {
+      set({ retainedEditsError: errMessage(error) });
+    }
+  },
   restoringWorkspace: null,
 
   requestWorkspaceTrust: () => {
@@ -108,6 +142,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
 
   init: async () => {
     const workspaceInstanceId = get().workspaceInstanceId;
+    const recovery = get().checkRetainedEdits();
     let lastWorkspace = "";
     try {
       const loaded = await loadAuthoritativeSettingsState();
@@ -123,6 +158,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
     } catch (e) {
       get().setStatus(errMessage(e), "error");
     }
+    await recovery;
     set({ appReady: true });
     try {
       // On renderer reload the host's already open folder has priority over
@@ -168,6 +204,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
       return;
     }
     if (state.restoringWorkspace) {
+      void pendingRestore?.cancel();
       set({ restoringWorkspace: null });
       state.dismissStatus();
     }
@@ -240,7 +277,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
         if (get().tabs.some(isUnsavedResourceTab)) throw new Error("New edits need to be saved before switching folders.");
 
         backendOpenAttempted = true;
-        const info = await Workspace.Open(path);
+        const info = await openFolder(path, get().restoringWorkspace === path);
         if (!isCurrent()) return null;
         if (get().tabs.some(isUnsavedResourceTab)) throw new Error("New edits need to be saved before switching folders.");
 
@@ -297,6 +334,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
       }
 
       let restoreError: unknown = null;
+      let keptRoot = false;
       try {
         await enqueueWorkspaceTransition(async () => {
           if (!isCurrent()) return;
@@ -304,6 +342,14 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
             const mismatch = await checkRootAfterFailure(reattachRoot);
             if (mismatch) throw new Error(mismatch);
           } else if (fallbackWasOpen && fallbackRoot) {
+            // Opening an unchanged root would revoke trust and orphan the
+            // Agent's prior transcript and rollback generation.
+            const hosted = await Workspace.Current();
+            if (!isCurrent()) return;
+            if (hosted.isOpen && hosted.root === fallbackRoot) {
+              keptRoot = true;
+              return;
+            }
             const restored = await Workspace.Open(fallbackRoot);
             if (restored.root !== fallbackRoot) throw new Error("The previous folder now resolves to another location.");
           } else {
@@ -341,7 +387,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
         get().setStatus(`Could not restore the previous workspace: ${errMessage(restoreError)}`, "error");
       } else {
         // Reopening the previous root creates a new backend generation.
-        set({ workspaceTransitioning: false, workspaceTrusted: false, loadingPath: {}, gitStatus: null });
+        set({ workspaceTransitioning: false, loadingPath: {}, ...(!keptRoot && { workspaceTrusted: false, gitStatus: null }) });
         get().syncWatches();
       }
       throw openError;
@@ -351,6 +397,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
     const { info } = opened;
     rememberWorkspace(info.root, set, get);
     set({
+      status: statusAfterChange(before.status, get()),
       workspaceTransitioning: false,
       restoringWorkspace: null,
       workspaceTrusted: false,
@@ -359,6 +406,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
       wsName: info.name,
       isOpen: true,
       agentMode: false,
+      agentStopping: false,
       // A reset started in the previous folder may still be resolving.
       conversationResetting: false,
       conversationResetAttempt: get().conversationResetAttempt + 1,
@@ -369,7 +417,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
       selectedPath: null,
       tabs: [],
       activePath: null,
-      gitStatus: null,
+      gitStatus: null, gitReviewRequired: false,
       gitBusy: false,
       chat: [],
       taskId: "",
@@ -385,6 +433,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
       dbTables: [],
       dbTablesLoading: false,
       dbSql: {},
+      dbGeneratedSql: {},
       dbHistory: {},
       dbQueries: {},
       dbTablesError: "",
@@ -392,6 +441,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
       searchResults: null,
       searchError: null,
       searchStale: false,
+      searchContentStale: false,
       searching: false,
       pendingReveal: null,
       diagnostics: null,
@@ -427,6 +477,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
     // finishes waiting.
     const transitionId = nextWorkspaceInstanceId();
     const fallbackRoot = get().isOpen ? get().root : "";
+    const previousStatus = get().status;
     set({
       ...stopWorkspaceScans(),
       artifactReview: null,
@@ -470,6 +521,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
         }
         rememberWorkspace("", set, get);
         set({
+          status: statusAfterChange(previousStatus, get()),
           workspaceInstanceId: transitionId,
           workspaceTransitioning: true,
           workspaceTrusted: false,
@@ -481,12 +533,13 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
           tabs: [],
           activePath: null,
           selectedPath: null,
-          gitStatus: null,
+          gitStatus: null, gitReviewRequired: false,
           gitBusy: false,
           loadingPath: {},
           // Clear per-workspace assistant / db-session / search / diagnostics / index
           // state so a newly opened workspace can't inherit the previous one's data.
           agentMode: false,
+          agentStopping: false,
           conversationResetting: false,
           conversationResetAttempt: get().conversationResetAttempt + 1,
           chatDraft: "",
@@ -501,6 +554,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
           dbTables: [],
           dbTablesLoading: false,
           dbSql: {},
+          dbGeneratedSql: {},
           dbHistory: {},
           dbQueries: {},
           dbTablesError: "",
@@ -511,6 +565,7 @@ export const createWorkspaceSlice: StateCreator<State, [], [], WorkspaceSlice> =
           searchResults: null,
           searchError: null,
           searchStale: false,
+          searchContentStale: false,
           searching: false,
           pendingReveal: null,
           diagnostics: null,

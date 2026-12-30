@@ -4,11 +4,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"novera/internal/bigfile"
 	"novera/internal/persistfile"
+	"novera/internal/workspace"
 )
 
 // A Windows session-end query is synchronous. Do not start a bridge round
@@ -22,14 +25,40 @@ func (s *Shell) queryEndSession(message uint32, hasStagedEdits func() bool) (uin
 	return 0, s.hasUnsavedResources() || hasStagedEdits()
 }
 
-func stagedReviewMessage(paths []string) string {
+type retainedEdits struct {
+	drafts workspace.DraftReview
+	staged []string
+}
+
+func reviewRetainedEdits(ws *workspace.Service, files *bigfile.FileService) retainedEdits {
+	return retainedEdits{drafts: workspace.ReviewDrafts(ws), staged: bigfile.UnsavedEditPaths(files)}
+}
+
+func (edits retainedEdits) pending() bool {
+	return edits.drafts.Count > 0 || len(edits.staged) > 0
+}
+
+func (edits retainedEdits) matches(current retainedEdits) bool {
+	return edits.drafts == current.drafts && slices.Equal(edits.staged, current.staged)
+}
+
+func (edits retainedEdits) message() string {
 	var text strings.Builder
-	text.WriteString("Novera still holds changes to these files. Choose No and reopen them to resume editing or save a copy.\n")
-	for _, path := range paths {
+	switch edits.drafts.Count {
+	case 0:
+	case 1:
+		text.WriteString("Novera still has one unsaved text draft in memory.\n")
+	default:
+		fmt.Fprintf(&text, "Novera still has %d unsaved text drafts in memory.\n", edits.drafts.Count)
+	}
+	if len(edits.staged) > 0 {
+		text.WriteString("These large files have unsaved edits.\n")
+	}
+	for _, path := range edits.staged {
 		text.WriteString("\n")
 		text.WriteString(strconv.QuoteToGraphic(path))
 	}
-	text.WriteString("\n\nQuit and discard these edits?")
+	text.WriteString("\nChoose No to keep Novera open. Quit and discard these changes?")
 	return text.String()
 }
 

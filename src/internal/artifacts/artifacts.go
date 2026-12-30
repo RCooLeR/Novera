@@ -28,15 +28,17 @@ import (
 const EventChanged = "artifacts:changed"
 
 const (
-	registryVersion        = 1
-	registryLastGoodSuffix = ".last-good"
-	maxRegistryBytes       = 16 << 20
-	maxRegistryArtifacts   = 100_000
-	maxArtifactFieldBytes  = 32 << 10
-	maxArtifactNoteBytes   = 1 << 20
-	maxArtifactSources     = 4096
-	maxRegistrySources     = 20_000
-	maxArtifactTextBytes   = 2 << 20
+	registryVersion           = 1
+	registryLastGoodSuffix    = ".last-good"
+	maxRegistryBytes          = 16 << 20
+	maxRegistryArtifacts      = 2000
+	maxArtifactFieldBytes     = 32 << 10
+	maxArtifactNoteBytes      = 1 << 20
+	maxArtifactSources        = 256
+	maxRegistrySources        = 1000
+	maxArtifactPathBytes      = 4096
+	maxArtifactPathComponents = 64
+	maxArtifactTextBytes      = 2 << 20
 )
 
 var (
@@ -106,6 +108,7 @@ func (e *RegistryCorruptionError) Is(target error) bool {
 // Service is the bound Wails artifacts registry.
 type Service struct {
 	mu            sync.Mutex
+	statusMu      sync.Mutex
 	ws            Workspace
 	writeRegistry func(string, []byte) error
 }
@@ -120,6 +123,12 @@ func New(ws Workspace) *Service {
 // ListArtifacts returns all registered artifacts (newest first) with freshness
 // computed.
 func (s *Service) ListArtifacts() ([]Artifact, error) {
+	// Admit one bounded scan rather than multiplying untrusted filesystem work
+	// when several renderer refreshes arrive together.
+	if !s.statusMu.TryLock() {
+		return nil, ErrStatusScanBusy
+	}
+	defer s.statusMu.Unlock()
 	list, status, err := s.loadForStatus()
 	if err != nil {
 		return nil, err
@@ -138,6 +147,10 @@ func (s *Service) ListArtifacts() ([]Artifact, error) {
 
 // GetArtifact returns one artifact by id.
 func (s *Service) GetArtifact(id string) (Artifact, error) {
+	if !s.statusMu.TryLock() {
+		return Artifact{}, ErrStatusScanBusy
+	}
+	defer s.statusMu.Unlock()
 	list, status, err := s.loadForStatus()
 	if err != nil {
 		return Artifact{}, err

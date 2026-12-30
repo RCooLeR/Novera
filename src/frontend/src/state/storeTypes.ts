@@ -34,7 +34,7 @@ export type TabKind = "file" | "diff" | "db" | "table";
 // error. In particular, close flows may only discard the in-memory tab after a
 // successful write of the snapshot they asked to save.
 export type TabSaveResult =
-  | { ok: true; outcome: "saved" | "unchanged"; submittedContent: string }
+  | { ok: true; outcome: "saved" | "unchanged"; submittedContent: string; warning?: string }
   | { ok: false; outcome: "failed" | "superseded" | "unavailable"; submittedContent?: string; message?: string };
 
 export type ToolOutcome = "success" | "error" | "denied" | "timed_out" | "canceled" | "stale" | "skipped";
@@ -51,6 +51,9 @@ export interface ChatMsg {
   args?: string;
   result?: string;
   outcome?: ToolOutcome;
+  stoppedMayHaveCompleted?: boolean; // cancellation cannot undo a tool that already ran
+  stoppedReceipt?: { workspaceInstanceId: number; seq: number };
+  agentHistoryContext?: "stopped" | "rolledBack" | "interrupted";
   callId?: string;
   runId?: string;
   approval?: "pending" | "approved" | "denied";
@@ -137,7 +140,10 @@ export interface Tab {
   revision: string;
   binary: boolean;
   tooLarge: boolean;
+  forceLargeFileViewer?: boolean; // explicit CSV/TSV viewer choice survives refresh
+  missingOnDisk?: boolean; // observed removal; recreating must use a create-only write
   largeFileSessionId?: string;
+  largeFileRevision?: string;
   largeFileDirty?: boolean;
   encoding?: string; // detected on-disk encoding (utf-8, utf-16le, latin-1, …); save round-trips it
   staleOnDisk?: boolean; // changed on disk by another program

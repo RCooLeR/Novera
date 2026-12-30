@@ -92,10 +92,11 @@ func (s *FileService) CsvSchema(fileID string, delimiter string, hasHeader bool)
 		return CsvSchemaResult{}, err
 	}
 	rep, err := csv.InferSchemaContext(context.Background(), bytes.NewReader(data), csv.SchemaOptions{
-		Delimiter: parsedDelimiter,
-		HasHeader: hasHeader,
-		MaxBytes:  decodedSampleLimit(data),
-		MaxRows:   2000,
+		Delimiter:  parsedDelimiter,
+		HasHeader:  hasHeader,
+		MaxBytes:   decodedSampleLimit(data),
+		MaxRows:    2000,
+		NullValues: []string{"", "NULL", "null", "\\N"},
 	})
 	if err != nil {
 		return CsvSchemaResult{}, err
@@ -178,15 +179,25 @@ func (s *FileService) CsvProfile(fileID, delimiter string, hasHeader bool) (CsvP
 		Delimiter:  parsedDelimiter,
 		HasHeader:  hasHeader,
 		MaxBytes:   decodedSampleLimit(data),
+		MaxRows:    csv.MaxSampleRows,
 		NullValues: []string{"", "NULL", "null", "\\N"},
 	})
 	if err != nil {
 		return CsvProfileResult{}, err
 	}
+	if sample.truncated {
+		for i := range rep.Columns {
+			rep.Columns[i].DistinctCapped = true
+		}
+	}
+	rowsScanned := rep.RecordsScanned
+	if hasHeader && rowsScanned > 0 {
+		rowsScanned--
+	}
 	return CsvProfileResult{
 		Generation:     sample.generation,
 		Columns:        rep.Columns,
-		RecordsScanned: rep.RecordsScanned,
+		RecordsScanned: rowsScanned,
 		RaggedRows:     rep.RaggedRows,
 		Truncated:      rep.TruncatedSample || sample.truncated,
 	}, nil

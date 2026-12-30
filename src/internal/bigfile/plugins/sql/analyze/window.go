@@ -3,6 +3,7 @@ package analyze
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sort"
 
 	"novera/internal/bigfile/asciifold"
@@ -11,18 +12,14 @@ import (
 func processWindow(ctx context.Context, summary *Summary, tables map[tableIdentity]*Table, regionCount *int, boundaries *regionBoundaryState, window, scratch []byte, windowStart int64, processLimit int, st maskState) (maskState, []byte, error) {
 	if windowStart == 0 {
 		// The lookahead retains the opening banner until it can be classified.
-		prefix := bytes.TrimSpace(bytes.TrimPrefix(window[:min(len(window), 256)], []byte("\xef\xbb\xbf")))
-		prefix = bytes.ToLower(prefix)
-		st.standardStrings = bytes.HasPrefix(prefix, []byte("pragma foreign_keys")) ||
-			bytes.HasPrefix(prefix, []byte("-- postgresql database dump")) ||
-			bytes.HasPrefix(prefix, []byte("--\n-- postgresql database dump")) ||
-			bytes.HasPrefix(prefix, []byte("--\r\n-- postgresql database dump"))
+		st.strings = DetectStringMode(window)
 	}
 	boundaries.values = boundaries.values[:0]
-	scan, nextState, err := maskSQLLiteralsAndComments(ctx, window, scratch, st, processLimit, &boundaries.values)
+	scan, nextState, err := maskSQLLiteralsAndComments(ctx, window, scratch, st, processLimit, &boundaries.values, windowStart)
 	if err != nil {
 		return st, scan, err
 	}
+	summary.DefinerCount += nextState.versionedDefiners - st.versionedDefiners
 	if processLimit > len(scan) {
 		processLimit = len(scan)
 	}
@@ -103,7 +100,7 @@ func processWindow(ctx context.Context, summary *Summary, tables map[tableIdenti
 			// must fail closed instead of being retained under the database name.
 			end := searchAt + match[1]
 			if end < len(scan) && !isSQLSpace(scan[end]) && scan[end] != '(' && scan[end] != '.' && scan[end] != ';' {
-				return st, scan, ErrUnresolvedStatementPrefix
+				return st, scan, fmt.Errorf("%w at byte %d", ErrUnresolvedStatementPrefix, windowStart+int64(matchStart))
 			}
 			afterName := skipSQLSpace(scan, end)
 			if afterName >= len(scan) || scan[afterName] == '.' {
@@ -111,6 +108,11 @@ func processWindow(ctx context.Context, summary *Summary, tables map[tableIdenti
 				continue
 			}
 			ref := parsedTableRef{tableStart: searchAt + match[4], tableEnd: searchAt + match[5]}
+			// The optional IF NOT EXISTS group can backtrack to a bare IF
+			// when the actual target is unsupported or beyond lookahead.
+			if bytes.EqualFold(scan[ref.tableStart:ref.tableEnd], []byte("if")) {
+				return st, scan, fmt.Errorf("%w at byte %d", ErrUnresolvedStatementPrefix, windowStart+int64(matchStart))
+			}
 			if match[2] >= 0 {
 				ref.databaseStart = searchAt + match[2]
 				ref.databaseEnd = searchAt + match[3]

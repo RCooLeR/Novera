@@ -153,6 +153,26 @@ func TestReviewedCommitPreservesConfirmedSuccessWhenRefreshFails(t *testing.T) {
 	}
 }
 
+func TestDiffRejectsLossyText(t *testing.T) {
+	svc, git := reviewedGitFixture(t)
+	writeReviewedFixture(t, svc, "notes.txt", "before \xe9\n")
+	git("add", "notes.txt")
+	git("commit", "-m", "Initial text")
+	writeReviewedFixture(t, svc, "notes.txt", "before \xe8\n")
+	for _, staged := range []bool{false, true} {
+		if staged {
+			git("add", "notes.txt")
+		}
+		diff, err := svc.Diff("notes.txt", "", staged)
+		if err != nil || diff.Message != nonUTF8Diff || diff.OldText != "" || diff.NewText != "" {
+			t.Fatalf("lossy diff (staged %v) = %+v, %v", staged, diff, err)
+		}
+		if _, err := FileDiff(svc, "notes.txt"); err == nil || !strings.Contains(err.Error(), "non-UTF-8") {
+			t.Fatalf("lossy unified diff (staged %v) = %v", staged, err)
+		}
+	}
+}
+
 func TestStagedDeletionAndRecreatedFileHaveDistinctDiffs(t *testing.T) {
 	svc, git := reviewedGitFixture(t)
 	writeReviewedFixture(t, svc, "notes.txt", "before\n")
@@ -191,5 +211,22 @@ func TestUnmergedIndexGetsAConflictRowAndDiffMessage(t *testing.T) {
 	diff, err := svc.Diff("notes.txt", "", false)
 	if err != nil || !strings.Contains(diff.Message, "unmerged") {
 		t.Fatalf("conflicted diff = %+v, %v", diff, err)
+	}
+	before := git("ls-files", "-u", "-z")
+	writeReviewedFixture(t, svc, "other.txt", "unrelated\n")
+	for _, action := range []func() (Status, error){
+		svc.StageAll,
+		func() (Status, error) { return svc.Stage("notes.txt") },
+		func() (Status, error) { return svc.Unstage("notes.txt") },
+	} {
+		if _, err := action(); err == nil || !strings.Contains(err.Error(), "conflict") {
+			t.Fatalf("expected conflict guidance, got %v", err)
+		}
+		if git("ls-files", "-u", "-z") != before || git("ls-files", "--", "other.txt") != "" {
+			t.Fatal("refused action changed the index")
+		}
+	}
+	if _, err := svc.Stage("other.txt"); err != nil || git("ls-files", "-u", "-z") != before {
+		t.Fatalf("staging an unrelated path: %v", err)
 	}
 }

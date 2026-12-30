@@ -109,10 +109,12 @@ go install github.com/go-task/task/v3/cmd/task@v3.54.0
 Run these commands from the repository root. Root Task commands delegate to the
 application in `src/`; direct Go and Wails commands must run inside `src/`.
 
-Install frontend dependencies:
+Install frontend dependencies and populate the pinned Go module cache.
+Production builds collect the dependency notices offline from these caches.
 
 ```powershell
 npm --prefix src/frontend ci
+go -C src mod download
 ```
 
 Run the app with hot reload:
@@ -126,6 +128,7 @@ Run frontend checks:
 ```powershell
 npm --prefix src/frontend run typecheck
 npm --prefix src/frontend run test
+npm --prefix src/frontend run test:notices
 ```
 
 Run focused backend tests:
@@ -136,11 +139,12 @@ go test ./internal/settings ./internal/agent ./internal/datatools ./internal/db
 Pop-Location
 ```
 
-Run all backend tests:
+Build the embedded assets before running the full backend tests on a clean checkout.
 
 ```powershell
+npm --prefix src/frontend run build
 Push-Location src
-go test . ./internal/...
+go test . ./internal/... ./build/scripts/...
 Pop-Location
 ```
 
@@ -205,10 +209,19 @@ them before editing UI code.
 
 GitHub Actions runs CI on `master` and pull requests across Windows, macOS, and
 Linux. Each runner installs the pinned Go, Node, Task, and Wails versions, then
-runs backend tests, frontend checks, and a production build.
+runs backend tests, frontend checks, and a production build. Linux CI also
+compares generated Windows bindings and builds unsigned x64 and ARM64 NSIS
+installers for verification. Those packages are not published.
 
-Publication remains frozen. The release workflow at the current commit has a
-failing gate and prepares a draft only after that gate. The historical local
+**Help → About Novera → Third-party notices** displays license texts and
+source locations from the installed build. Production builds also emit
+`THIRD-PARTY-NOTICES.txt` and `THIRD-PARTY-INVENTORY.json` for packaging.
+The gated Windows release job requires signed applications and installers
+for both architectures before preparing a draft.
+
+Publication remains frozen. The release workflow runs CI and security checks
+for the tagged revision. Packaging requires those checks and an additional
+release gate that currently always fails. The historical local
 `v0.1.0` tag points to an older workflow that lacks the gate. Leave historical
 tags untouched during release preparation.
 
@@ -264,8 +277,11 @@ Novera is local-first and intentionally conservative around user data:
 - Workspace paths are resolved through containment checks before reads/writes.
 - Saves are atomic and guarded by a revision hash to avoid stale clobbers.
 - Windows protects saved credentials with per-user DPAPI. See [Local data and privacy](#local-data-and-privacy).
-- Agent file mutations, shell commands, sensitive DB reads, and outbound HTTP
-  requests require explicit approval.
+- Agent file changes, shell commands, database queries, connection and table
+  listings, and outbound HTTP requests require explicit approval.
+- On Windows, Agent commands require a folder opened through a drive letter.
+  You can browse UNC and WSL share paths, but the Agent cannot run commands
+  there. Use an explicit path such as `.\build.cmd` for a workspace script.
 - Expand a tool outcome in the conversation to inspect its bounded output.
   The action audit stores operation metadata. Review the workspace, target
   and complete request before allowing a change.
@@ -273,10 +289,20 @@ Novera is local-first and intentionally conservative around user data:
   mutations.
 - Database user queries pass `sqlguard` and run through read-only execution
   paths.
+- Table and query-result CSV exports protect spreadsheets by prefixing
+  formula-like cells with an apostrophe. This also changes ordinary text
+  such as `@handle` and `-n/a`. The copy or export message counts changed
+  cells, including headings. Signed numbers keep their original spelling.
+  Use the source file when an exact copy is required.
 
 See [Agent Runtime](docs/agent-runtime.md) for Agent mode behavior and tuning.
 
 ## Local data and privacy
+
+Read the [privacy notice](docs/privacy.md) before opening sensitive files.
+The Windows workbench uses Microsoft Edge WebView2. Microsoft collects
+required runtime diagnostics and can receive crash dumps. Windows
+**Diagnostics & feedback** controls optional diagnostic data.
 
 **Before opening a folder**, check who controls it. The editor and local
 search work with restricted folders. Trust enables capabilities such as
@@ -303,8 +329,9 @@ Review generated edits, queries and answers for errors before using them.
 - On Welcome, **Clear list** removes saved recent folder paths and the last
   startup path. It leaves files on disk. **Clear task** removes the selected
   conversation, draft and plan. It does not revert work already performed.
-- The Agent audit stores action metadata in agent-audit.jsonl in the user
-  configuration directory. It compacts from 8 MiB to a recent 4 MiB window.
+- The Agent audit stores action metadata in `agent-audit.jsonl` in the user
+  configuration directory. It can include file and folder names. Keep
+  this file private. It compacts from 8 MiB to a recent 4 MiB window.
   Open **Agent audit log → Clear history** to clear the retained log across
   folders after stopping active Agent work.
 - Some exports and artifact actions record file names and source information
@@ -339,17 +366,15 @@ it. It leaves connections and workspaces in place. You must re-enter all
 required provider keys and database passwords. Protect that backup like
 the original file. A transient read failure does not enable this action.
 
-Large-file engine state is stored separately under the same OS config root at
-`Novera/bigfile` and can be redirected with `NOVERA_BIGFILE_HOME`. On first use,
-when canonical Novera state is absent, parseable legacy settings are sanitized
-and copied forward, matching line-index caches from `QUARRY_HOME` or the former
-`~/.quarry` directory are republished, and at most a bounded recent portion of
-the legacy log is imported. Existing canonical state wins, legacy inputs are
-never modified, malformed settings/caches are not imported, non-regular inputs
-are rejected, and malformed log lines are skipped when diagnostics are read.
+Persistent large-file indexes use `Novera/bigfile` under the same OS config
+root. You can redirect this storage with `NOVERA_BIGFILE_HOME`. When an
+index is missing, Novera can reuse a matching cache from `QUARRY_HOME`
+or the former `~/.quarry` directory. Existing Novera state wins and the
+legacy input is left untouched.
 Setting `NOVERA_BIGFILE_HOME` disables implicit `~/.quarry` discovery unless
 `QUARRY_HOME` is also set explicitly. Novera leaves existing `.quarry.*`
-recovery sidecars untouched. It has no recovery viewer or resume controls.
+recovery sidecars untouched. The current recovery controls read only edits
+held in the running Novera process. They cannot import those sidecars.
 
 Important local-LLM controls:
 
@@ -388,5 +413,5 @@ temporary LLM/tool scratch files.
 - [Release checklist](docs/release-checklist.md)
 - [Wails runtime containment and upgrade policy](docs/wails-runtime-policy.md)
 - [Large-file performance evidence](docs/performance.md)
-- [Historical project analysis, 2026-09-20](docs/project-analysis-2026-09-20.md)
+- [Privacy notice](docs/privacy.md)
 - [Diagnostics and support-data policy](docs/diagnostics-policy.md)

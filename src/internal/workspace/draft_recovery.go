@@ -127,11 +127,30 @@ func (s *DraftRecovery) Store(lease string, sequence uint64, drafts []RecoveryDr
 	return len(accepted) == len(drafts), nil
 }
 
-// HasRecoveryDrafts is used by the native shutdown guard, not the bridge.
-func HasRecoveryDrafts(ws *Service) bool {
+// DraftReview lets the native close dialog detect a changed snapshot without
+// copying draft contents or disclosing file names.
+type DraftReview struct {
+	Count      int
+	generation uint64
+	serial     uint64
+	sequence   uint64
+}
+
+// ReviewDrafts includes the workspace and renderer identity because sequence
+// numbers start over when a renderer reattaches.
+func ReviewDrafts(ws *Service) DraftReview {
 	ws.mu.RLock()
 	defer ws.mu.RUnlock()
-	return len(ws.draftRecovery.drafts) > 0
+	state := &ws.draftRecovery
+	if len(state.drafts) == 0 {
+		return DraftReview{}
+	}
+	return DraftReview{Count: len(state.drafts), generation: ws.rootGeneration, serial: state.serial, sequence: state.sequence}
+}
+
+// HasRecoveryDrafts is used by the native shutdown guard, not the bridge.
+func HasRecoveryDrafts(ws *Service) bool {
+	return ReviewDrafts(ws).Count != 0
 }
 
 func recoveryPathAllowed(root, rel string) bool {

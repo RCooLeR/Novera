@@ -1,19 +1,42 @@
 package agent
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"path/filepath"
 	"strings"
+
+	"novera/internal/jsonsafe"
 )
 
 func parseArgs(raw string) map[string]any {
 	out := map[string]any{}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &out); err != nil {
+	if err := jsonsafe.Unmarshal([]byte(strings.TrimSpace(raw)), &out); err != nil {
 		return nil
 	}
 	return out
+}
+
+// Some providers omit the empty object for parameterless calls. Normalize
+// that spelling before both event emission and transcript storage. Invalid
+// batches must never become provider history or trigger a partial action.
+func prepareToolCalls(calls []wireToolCall) bool {
+	for i := range calls {
+		if strings.TrimSpace(calls[i].Type) == "" {
+			calls[i].Type = "function"
+		}
+		fn := &calls[i].Function
+		if strings.TrimSpace(fn.Name) == "" {
+			return false
+		}
+		if strings.TrimSpace(fn.Arguments) == "" {
+			fn.Arguments = "{}"
+		} else if parseArgs(fn.Arguments) == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func getStr(args map[string]any, key string) string {
@@ -78,7 +101,13 @@ func validateToolInputs(name string, parameters map[string]any, args map[string]
 	}
 	properties, _ := parameters["properties"].(map[string]any)
 	for key, value := range args {
-		prop, _ := properties[key].(map[string]any)
+		prop, declared := properties[key].(map[string]any)
+		if !declared {
+			prop, declared = parameters["additionalProperties"].(map[string]any)
+			if !declared {
+				return fmt.Errorf("unexpected argument %q", clip(key, 100))
+			}
+		}
 		var valid bool
 		switch prop["type"] {
 		case "string":
@@ -103,12 +132,18 @@ func validateToolInputs(name string, parameters map[string]any, args map[string]
 				}
 			}
 		case "object":
-			_, valid = value.(map[string]any)
+			object, ok := value.(map[string]any)
+			if ok {
+				if err := validateToolInputs("", prop, object); err != nil {
+					return fmt.Errorf("%s: %w", key, err)
+				}
+			}
+			valid = ok
 		case "integer":
 			n, ok := value.(float64)
 			valid = ok && float64(int64(n)) == n
 		default:
-			continue
+			return fmt.Errorf("unsupported argument type for %q", key)
 		}
 		if !valid {
 			return fmt.Errorf("%s must be of type %v", key, prop["type"])
@@ -118,4 +153,14 @@ func validateToolInputs(name string, parameters map[string]any, args map[string]
 		return errors.New("supply one command line at a time")
 	}
 	return nil
+}
+
+// Directory arguments may carry a trailing separator. Do not Clean them:
+// traversal and absolute paths must still reach the containment checks intact.
+func directoryArgument(value string) string {
+	trimmed := strings.TrimRight(value, "/"+string(filepath.Separator))
+	if trimmed == "" && value != "" {
+		return value
+	}
+	return trimmed
 }

@@ -28,6 +28,19 @@ const (
 	MaxErrorResponseBytes int64 = 8 * 1024
 )
 
+// CheckFinishReason handles explicit truncation from OpenAI-compatible
+// providers. Some local providers omit the field on a normal response.
+func CheckFinishReason(reason string) error {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "length", "max_tokens":
+		return errors.New("The response is incomplete because the model reached its output limit.")
+	case "content_filter":
+		return errors.New("The response is incomplete because the provider filtered the output.")
+	default:
+		return nil
+	}
+}
+
 // ErrResponseTooLarge identifies a response rejected by an acquisition-time
 // byte budget. Callers can use errors.Is while retaining the concrete limit in
 // the returned error message.

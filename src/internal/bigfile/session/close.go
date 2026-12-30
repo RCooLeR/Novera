@@ -34,7 +34,7 @@ func (r *Registry) BeginClose(id string) (*CloseHandle, error) {
 		return nil, ErrRegistryStopped
 	}
 	e, ok := r.files[id]
-	if !ok {
+	if !ok || e.owners == 0 {
 		r.mu.Unlock()
 		return nil, fmt.Errorf("%w %q", ErrUnknownFile, id)
 	}

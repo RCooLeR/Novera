@@ -57,14 +57,17 @@ type Region struct {
 }
 
 type Summary struct {
-	Tables          []Table
-	CreateTables    int
-	InsertTables    int
-	DefinerCount    int
-	Charsets        map[string]int
-	Collations      map[string]int
-	MysqldumpHeader bool
-	ExternalDDL     bool
+	Tables            []Table
+	CreateTables      int
+	InsertTables      int
+	DefinerCount      int
+	Charsets          map[string]int
+	Collations        map[string]int
+	MysqldumpHeader   bool
+	ExternalDDL       bool
+	OtherDML          DataChanges
+	CaseVariants      [2]string
+	QualifierVariants [2]string
 }
 
 type Options struct {
@@ -290,8 +293,8 @@ func Analyze(ctx context.Context, r ReaderAtSize, opts Options) (Summary, error)
 			}
 			break
 		}
-		if bytes.IndexByte(buf[:n], 0) >= 0 {
-			return Summary{}, fmt.Errorf("%w: SQL analysis requires UTF-8 text without NUL bytes", ErrUnsupportedLexicalConstruct)
+		if index := bytes.IndexByte(buf[:n], 0); index >= 0 {
+			return Summary{}, fmt.Errorf("%w at byte %d: SQL analysis requires UTF-8 text without NUL bytes", ErrUnsupportedLexicalConstruct, processed+int64(index))
 		}
 		if err := ctx.Err(); err != nil {
 			return Summary{}, err
@@ -302,7 +305,7 @@ func Analyze(ctx context.Context, r ReaderAtSize, opts Options) (Summary, error)
 				return Summary{}, err
 			}
 			if delimiterProbe.Scan(buf[i:min(i+probeBytes, n)]) {
-				return Summary{}, ErrUnsupportedDelimiter
+				return Summary{}, fmt.Errorf("%w at byte %d", ErrUnsupportedDelimiter, delimiterProbe.Offset())
 			}
 		}
 
@@ -329,7 +332,7 @@ func Analyze(ctx context.Context, r ReaderAtSize, opts Options) (Summary, error)
 		}
 	}
 	if delimiterProbe.Finish() {
-		return Summary{}, ErrUnsupportedDelimiter
+		return Summary{}, fmt.Errorf("%w at byte %d", ErrUnsupportedDelimiter, delimiterProbe.Offset())
 	}
 
 	if len(window) > 0 {
@@ -342,7 +345,10 @@ func Analyze(ctx context.Context, r ReaderAtSize, opts Options) (Summary, error)
 		}
 	}
 	if maskSt.hasUnterminatedConstruct() {
-		return Summary{}, fmt.Errorf("%w: unterminated quoted literal, identifier, or block comment", ErrUnsupportedLexicalConstruct)
+		return Summary{}, fmt.Errorf("%w at byte %d: unterminated quoted literal, identifier, or block comment", ErrUnsupportedLexicalConstruct, maskSt.openingOffset)
+	}
+	if maskSt.restrictionKey != "" && !maskSt.restrictionClosed {
+		return Summary{}, fmt.Errorf("%w at byte %d: missing pg_dump unrestrict command", ErrUnsupportedLexicalConstruct, maskSt.restrictionOffset)
 	}
 	if regionBoundaries.compound.Finish() {
 		return Summary{}, ErrUnsupportedCompoundStatement
@@ -370,6 +376,7 @@ func Analyze(ctx context.Context, r ReaderAtSize, opts Options) (Summary, error)
 		return Summary{}, err
 	}
 	summary.ExternalDDL = regionBoundaries.externalDDL || regionBoundaries.compound.externalDDL
+	summary.OtherDML = regionBoundaries.changes | regionBoundaries.compound.changes
 	summary.Tables = make([]Table, 0, len(tables))
 	for _, table := range tables {
 		if len(summary.Tables)&1023 == 0 {
@@ -393,6 +400,9 @@ func Analyze(ctx context.Context, r ReaderAtSize, opts Options) (Summary, error)
 		}
 		return summary.Tables[i].Name < summary.Tables[j].Name
 	})
+	if err := summary.checkIdentities(ctx); err != nil {
+		return Summary{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return Summary{}, err
 	}

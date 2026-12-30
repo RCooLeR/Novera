@@ -2,10 +2,12 @@
 import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
+import { clearRendererDiagnostics, readRendererDiagnostics } from "../../app/rendererDiagnostics";
 import RecoveryBoundary from "./RecoveryBoundary";
 
 it("retries a failed pane, preserves healthy state and clears a failure on tab change", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  clearRendererDiagnostics();
   const host = document.createElement("div");
   const root = createRoot(host, { onCaughtError: () => {} });
   let broken = true;
@@ -21,6 +23,8 @@ it("retries a failed pane, preserves healthy state and clears a failure on tab c
     await render(1);
     expect(host.querySelector('[role="alert"]')?.textContent).toContain("Try again");
     expect(host.textContent).not.toContain("private details");
+    expect(host.textContent).toContain("NVR-RENDER");
+    expect(readRendererDiagnostics().map((record) => record.code)).toEqual(["NVR-RENDER"]);
     broken = false;
     await act(async () => host.querySelector("button")!.click());
     await act(async () => host.querySelector("button")!.click());
@@ -34,6 +38,7 @@ it("retries a failed pane, preserves healthy state and clears a failure on tab c
     expect(host.textContent).toBe("0");
   } finally {
     await act(async () => root.unmount());
+    clearRendererDiagnostics();
     vi.unstubAllGlobals();
   }
 });

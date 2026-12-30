@@ -8,13 +8,16 @@ tasks:
       - go mod tidy
 
   go:mod:check:
-    summary: Verifies the scoped project module graph without mutating go.mod or go.sum
+    summary: Populate the pinned module cache and verify the scoped project graph
     internal: true
+    run: once
     cmds:
+      # The notice generator reads the host and Windows targets offline.
+      - go mod download
       - go mod verify
-      # Scope package discovery so installed frontend dependencies containing
-      # incidental Go fixtures cannot enter the module check.
-      - go list -mod=readonly . ./internal/...
+      # The main package embeds frontend/dist. Check it after Vite writes
+      # the assets so a clean checkout does not race the renderer build.
+      - go list -mod=readonly ./internal/...
 
   install:frontend:deps:
     summary: Install frontend dependencies
@@ -33,16 +36,16 @@ tasks:
   build:frontend:
     label: build:frontend (DEV={{.DEV}})
     summary: Build the frontend project
+    # Dev and production overwrite the same dist directory. Every invocation
+    # must build its own mode, but universal builds can share it across slices.
+    run: once
     dir: frontend
-    sources:
-      - "**/*"
-      - exclude: node_modules/**/*
-    generates:
-      - dist/**/*
     deps:
+      - task: go:mod:check
       - task: install:frontend:deps
     cmds:
       - npm run {{.BUILD_COMMAND}} -q
+      - go -C .. list -mod=readonly .
     env:
       PRODUCTION: '{{if eq .DEV "true"}}false{{else}}true{{end}}'
     vars:

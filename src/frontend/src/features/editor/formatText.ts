@@ -5,7 +5,7 @@ export async function formatText(content: string, language: string, tabSize: num
   // active tab, focus or the undo history of an editor the user can open.
   const model = monaco.editor.createModel(content, language);
   try {
-    model.updateOptions({ tabSize, insertSpaces: true });
+    model.detectIndentation(true, tabSize);
     model.setEOL(ending === "CRLF" ? monaco.editor.EndOfLineSequence.CRLF : monaco.editor.EndOfLineSequence.LF);
     const editor = monaco.editor.create(document.createElement("div"), {
       model,

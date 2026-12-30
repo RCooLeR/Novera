@@ -59,11 +59,13 @@ func ReplaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 // SQLReplaceReport counts regions, not matches, outside the supported scope.
 // No part of the original text is retained for reporting.
 type SQLReplaceReport struct {
-	Matches        int64
-	TextLiterals   int64
-	QuotedRegions  int64
-	BinaryLiterals int64
-	Comments       int64
+	Matches                    int64
+	TextLiterals               int64
+	QuotedRegions              int64
+	BinaryLiterals             int64
+	Comments                   int64
+	ExecutableComments         int64
+	MatchingExecutableComments int64
 }
 
 // ReplaceSQLPlainWithReport runs ReplaceSQLPlain and reports its coverage.
@@ -129,6 +131,8 @@ func replaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 	state := sqlLexNormal
 	blockDepth := 0
 	executable := false
+	var executableBody []byte
+	var binary sqlBinaryToken
 	var processed int64
 	var regionStart int64
 	var matches int64
@@ -201,6 +205,9 @@ func replaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 			if err := flushCode(); err != nil {
 				return matches, err
 			}
+			if binary.finish() {
+				report.BinaryLiterals++
+			}
 			if total != processed {
 				return matches, fmt.Errorf("SQL source size changed while reading: processed %d of %d bytes", processed, total)
 			}
@@ -211,6 +218,9 @@ func replaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 			return matches, nil
 		}
 		processed++
+		if state == sqlLexNormal && binary.step(b) {
+			report.BinaryLiterals++
+		}
 
 		switch state {
 		case sqlLexLineComment:
@@ -228,6 +238,10 @@ func replaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 			// Versioned comments can change SQL_MODE. Include their contents
 			// in the bounded directive scan before accepting another literal.
 			if executable {
+				if len(executableBody) >= MaxSQLSerializedLiteralBytes {
+					return matches, fmt.Errorf("executable SQL comment at byte %d exceeds %d bytes: %w", regionStart, MaxSQLSerializedLiteralBytes, ErrSQLReplaceResourceLimit)
+				}
+				executableBody = append(executableBody, b)
 				if err := appendCode(b); err != nil {
 					return matches, err
 				}
@@ -237,6 +251,9 @@ func replaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 			}
 			if b == '/' {
 				if next, peekErr := reader.Peek(1); peekErr == nil && next[0] == '*' {
+					if executable {
+						return matches, fmt.Errorf("nested executable SQL comment at byte %d: %w", regionStart, ErrUnsupportedSQLReplaceContext)
+					}
 					nested, _ := reader.ReadByte()
 					processed++
 					if err := writeByte(nested); err != nil {
@@ -256,6 +273,9 @@ func replaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 					}
 					blockDepth--
 					if blockDepth == 0 {
+						if executable && hasSQLPlainMatch(executableBody[:len(executableBody)-1], find, opts) {
+							report.MatchingExecutableComments++
+						}
 						state = sqlLexNormal
 						if err := appendCode(' '); err != nil {
 							return matches, err
@@ -265,6 +285,9 @@ func replaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 			}
 
 		case sqlLexBacktickIdentifier, sqlLexDoubleQuotedIdentifier, sqlLexBracketIdentifier:
+			if state == sqlLexDoubleQuotedIdentifier && !detector.dataStatement() && startsNoBackslashMode(b, reader) {
+				return matches, fmt.Errorf("NO_BACKSLASH_ESCAPES at byte %d: %w", regionStart, ErrUnsupportedSQLReplaceContext)
+			}
 			if err := writeByte(b); err != nil {
 				return matches, err
 			}
@@ -347,7 +370,6 @@ func replaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 
 			case '/':
 				if next, peekErr := reader.Peek(1); peekErr == nil && next[0] == '*' {
-					report.Comments++
 					regionStart = processed - 1
 					if err := writeByte(b); err != nil {
 						return matches, err
@@ -364,6 +386,12 @@ func replaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 					blockDepth = 1
 					marker, _ := reader.Peek(2)
 					executable = bytes.HasPrefix(marker, []byte("!")) || bytes.EqualFold(marker, []byte("M!"))
+					if executable {
+						report.ExecutableComments++
+						executableBody = executableBody[:0]
+					} else {
+						report.Comments++
+					}
 					break
 				}
 				if err := writeByte(b); err != nil {
@@ -386,6 +414,9 @@ func replaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 
 			case '"':
 				report.QuotedRegions++
+				if err := flushCode(); err != nil {
+					return matches, err
+				}
 				regionStart = processed - 1
 				if err := writeByte(b); err != nil {
 					return matches, err
@@ -445,6 +476,9 @@ func replaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 					break
 				}
 				report.TextLiterals++
+				if hasBackslash && !mysql && ambiguousLiteralMatch(raw, decoded, find, opts) {
+					return matches, fmt.Errorf("escaped literal at byte %d requires a MySQL or MariaDB dump header: %w", start, ErrUnsupportedSQLReplaceContext)
+				}
 				next, count, replaceErr := replaceSQLLiteralDecoded(decoded, find, replacement, opts)
 				if replaceErr != nil {
 					return matches, fmt.Errorf("SQL literal at byte %d: %w", start, replaceErr)
@@ -454,9 +488,6 @@ func replaceSQLPlain(ctx context.Context, src io.Reader, dst io.Writer, total in
 						return matches, err
 					}
 				} else {
-					if hasBackslash && !mysql {
-						return matches, fmt.Errorf("escaped literal at byte %d requires a MySQL or MariaDB dump header: %w", start, ErrUnsupportedSQLReplaceContext)
-					}
 					encoded, encodeErr := appendSQLSingleQuotedLiteral(nil, next, mysql)
 					if encodeErr != nil {
 						return matches, fmt.Errorf("encode SQL literal at byte %d: %w", start, encodeErr)

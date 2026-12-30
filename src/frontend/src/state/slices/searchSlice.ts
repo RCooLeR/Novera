@@ -1,6 +1,6 @@
 import type { StateCreator } from "zustand";
 import { Workspace, errMessage, type SearchResult } from "../../api/services";
-import { workspaceFileStateGeneration, workspaceSearchRequests } from "../operations";
+import { workspaceFileStateGeneration, workspacePathStateGeneration, workspaceSearchRequests } from "../operations";
 import { baseName, canReportWorkspaceDiagnostic } from "../reconcile";
 import type { State } from "../storeTypes";
 import { LatestRequest } from "../../lib/async/latestRequest";
@@ -13,6 +13,7 @@ export interface SearchSlice {
   searchResults: SearchResult | null;
   searchError: string | null;
   searchStale: boolean;
+  searchContentStale: boolean;
   searchCaseSensitive: boolean;
   searching: boolean;
   pendingReveal: { path: string; line: number; column: number } | null;
@@ -30,6 +31,7 @@ export const createSearchSlice: StateCreator<State, [], [], SearchSlice> = (set,
   searchResults: null,
   searchError: null,
   searchStale: false,
+  searchContentStale: false,
   searchCaseSensitive: false,
   searching: false,
   pendingReveal: null,
@@ -39,12 +41,12 @@ export const createSearchSlice: StateCreator<State, [], [], SearchSlice> = (set,
     // Clear the old snapshot so an A -> B -> A edit cannot expose or revive a
     // result produced by the first A request.
     workspaceSearchRequests.invalidate();
-    set({ searchQuery: query, searchResults: null, searchError: null, searchStale: false, searching: false });
+    set({ searchQuery: query, searchResults: null, searchError: null, searchStale: false, searchContentStale: false, searching: false });
   },
 
   cancelSearch: () => {
     workspaceSearchRequests.invalidate();
-    set({ searching: false, searchResults: null, searchError: null, searchStale: false });
+    set({ searching: false, searchResults: null, searchError: null, searchStale: false, searchContentStale: false });
   },
 
   toggleSearchCase: () => {
@@ -58,13 +60,14 @@ export const createSearchSlice: StateCreator<State, [], [], SearchSlice> = (set,
     const q = query.trim();
     if (!q) {
       workspaceSearchRequests.invalidate();
-      set({ searchResults: null, searchError: null, searchStale: false, searching: false });
+      set({ searchResults: null, searchError: null, searchStale: false, searchContentStale: false, searching: false });
       return;
     }
     const requested = get();
     if (!requested.isOpen || requested.workspaceTransitioning) return;
     const workspaceInstanceId = requested.workspaceInstanceId;
-    const fileGeneration = workspaceFileStateGeneration;
+    const fileGeneration = workspacePathStateGeneration;
+    const contentGeneration = workspaceFileStateGeneration;
     const requestGeneration = workspaceSearchRequests.begin();
     const isCurrentSearch = () => {
       const current = get();
@@ -75,18 +78,19 @@ export const createSearchSlice: StateCreator<State, [], [], SearchSlice> = (set,
         current.searchQuery === query
       );
     };
-    set({ searching: true, searchError: null, searchStale: false });
+    set({ searching: true, searchError: null, searchStale: false, searchContentStale: false });
     try {
       const r = await workspaceSearchRequests.track(requestGeneration, Workspace.Search(q, requested.searchCaseSensitive));
       // A path mutation locally remaps the previous snapshot. Never replace it
       // with a pre-mutation backend result that still contains old paths.
-      if (isCurrentSearch() && workspaceFileStateGeneration === fileGeneration) set({ searchResults: r });
+      if (isCurrentSearch() && workspacePathStateGeneration === fileGeneration) set({ searchResults: r });
     } catch (e) {
-      if (isCurrentSearch() && workspaceFileStateGeneration === fileGeneration) {
+      if (isCurrentSearch() && workspacePathStateGeneration === fileGeneration) {
         set({ searchError: errMessage(e), searchResults: null });
       }
     } finally {
-      if (isCurrentSearch()) set({ searching: false, searchStale: workspaceFileStateGeneration !== fileGeneration });
+      if (isCurrentSearch()) set({ searching: false, searchStale: workspacePathStateGeneration !== fileGeneration,
+        searchContentStale: workspacePathStateGeneration === fileGeneration && workspaceFileStateGeneration !== contentGeneration });
     }
   },
 

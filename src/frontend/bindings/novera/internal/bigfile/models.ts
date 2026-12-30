@@ -908,6 +908,42 @@ export class MatchWindow {
 }
 
 /**
+ * RetainedEdit exposes only the locator and revision of an in-memory edit.
+ */
+export class RetainedEdit {
+    "fileId": string;
+    "path": string;
+    "revision": string;
+    "savedCopy": boolean;
+
+    /** Creates a new RetainedEdit instance. */
+    constructor($$source: Partial<RetainedEdit> = {}) {
+        if (!("fileId" in $$source)) {
+            this["fileId"] = "";
+        }
+        if (!("path" in $$source)) {
+            this["path"] = "";
+        }
+        if (!("revision" in $$source)) {
+            this["revision"] = "";
+        }
+        if (!("savedCopy" in $$source)) {
+            this["savedCopy"] = false;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new RetainedEdit instance from a string or object.
+     */
+    static createFrom($$source: any = {}): RetainedEdit {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new RetainedEdit($$parsedSource as Partial<RetainedEdit>);
+    }
+}
+
+/**
  * SaveResult describes a completed save.
  */
 export class SaveResult {
@@ -1336,6 +1372,7 @@ export class StagedEdit {
  * StagingState summarizes pending edits and which save modes are available.
  */
 export class StagingState {
+    "revision": string;
     "editCount": number;
     "savedCopy": boolean;
     "resumeByte": number;
@@ -1347,6 +1384,9 @@ export class StagingState {
 
     /** Creates a new StagingState instance. */
     constructor($$source: Partial<StagingState> = {}) {
+        if (!("revision" in $$source)) {
+            this["revision"] = "";
+        }
         if (!("editCount" in $$source)) {
             this["editCount"] = 0;
         }
@@ -1422,6 +1462,7 @@ export class TransformResult {
  * the per-line global coordinates the editor gutter needs.
  */
 export class Window {
+    "revision": string;
     "continuesLine": boolean;
     "fileId": string;
 
@@ -1459,6 +1500,9 @@ export class Window {
 
     /** Creates a new Window instance. */
     constructor($$source: Partial<Window> = {}) {
+        if (!("revision" in $$source)) {
+            this["revision"] = "";
+        }
         if (!("continuesLine" in $$source)) {
             this["continuesLine"] = false;
         }
@@ -1497,14 +1541,14 @@ export class Window {
      * Creates a new Window instance from a string or object.
      */
     static createFrom($$source: any = {}): Window {
-        const $$createField5_0 = $$createType22;
         const $$createField6_0 = $$createType22;
+        const $$createField7_0 = $$createType22;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("lineOffsets" in $$parsedSource) {
-            $$parsedSource["lineOffsets"] = $$createField5_0($$parsedSource["lineOffsets"]);
+            $$parsedSource["lineOffsets"] = $$createField6_0($$parsedSource["lineOffsets"]);
         }
         if ("lineNumbers" in $$parsedSource) {
-            $$parsedSource["lineNumbers"] = $$createField6_0($$parsedSource["lineNumbers"]);
+            $$parsedSource["lineNumbers"] = $$createField7_0($$parsedSource["lineNumbers"]);
         }
         return new Window($$parsedSource as Partial<Window>);
     }

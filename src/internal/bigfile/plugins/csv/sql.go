@@ -11,6 +11,7 @@ import (
 const DefaultSQLInsertBatchSize = 500
 const MaxSQLInsertBatchSize = 10_000
 const MaxSQLInsertBatchBytes int64 = 64 * 1024 * 1024
+const DefaultSQLInsertBatchTargetBytes int64 = 1 << 20
 const DefaultSQLMaxFieldBytes = 16 * 1024 * 1024
 
 const (
@@ -41,7 +42,7 @@ const (
 )
 
 // InvalidValuePolicy controls what happens when a field contains a byte that
-// can't be emitted safely (a control char or invalid UTF-8).
+// can't be emitted safely (invalid UTF-8).
 type InvalidValuePolicy string
 
 const (
@@ -66,7 +67,10 @@ type SQLConvertOptions struct {
 	InsertBatchSize int
 	// MaxBatchBytes bounds one complete buffered INSERT statement, including
 	// identifiers, separators, and terminator. Zero uses the hard maximum.
-	MaxBatchBytes      int64
+	MaxBatchBytes int64
+	// TargetBatchBytes flushes batches near this soft target. A larger complete
+	// row is emitted alone, provided it still fits MaxBatchBytes.
+	TargetBatchBytes   int64
 	IncludeCreateTable bool
 	ColumnTypes        []string
 	MaxFieldBytes      int64
@@ -101,8 +105,9 @@ type SQLConvertSummary struct {
 	CreateTableWritten bool
 	// SkippedRows / SanitizedRows count records dropped or repaired under a
 	// non-fail OnInvalidValue policy.
-	SkippedRows   int64
-	SanitizedRows int64
+	SkippedRows       int64
+	SanitizedRows     int64
+	MaxStatementBytes int64
 }
 
 type SQLPreviewOptions struct {
@@ -142,7 +147,7 @@ func ConvertToSQL(ctx context.Context, r io.Reader, w io.Writer, opts SQLConvert
 	counting := &countingReader{r: br}
 	reader, err := newBoundedCSVReader(ctx, counting, csvReaderConfig{
 		Delimiter: opts.Delimiter, MaxRecordBytes: opts.MaxRecordBytes,
-		FieldsPerRecord: -1, LazyQuotes: false, StrictLines: true,
+		FieldsPerRecord: -1, LazyQuotes: false, StrictLines: true, PreserveQuotedCRLF: true,
 	})
 	if err != nil {
 		return SQLConvertSummary{}, err
@@ -179,10 +184,20 @@ func ConvertToSQL(ctx context.Context, r io.Reader, w io.Writer, opts SQLConvert
 			if err := validateTransformColumnMappingCount("CSV-to-SQL inferred header", len(header), true); err != nil {
 				return summary, err
 			}
-			if opts.TextByDefault {
-				shortenMySQLHeaders(header)
+			selected := header
+			if len(opts.SourceColumns) > 0 {
+				if err := validateSQLSourceColumnRange(opts.SourceColumns, len(header)); err != nil {
+					return summary, err
+				}
+				selected = make([]string, len(opts.SourceColumns))
+				for i, source := range opts.SourceColumns {
+					selected[i] = header[source]
+				}
 			}
-			columns = normalizeSQLColumnNames(header)
+			if opts.TextByDefault {
+				shortenMySQLHeaders(selected)
+			}
+			columns = normalizeSQLColumnNames(selected)
 		}
 	}
 	if !opts.HasHeader && opts.TextByDefault && len(columns) == 0 {
@@ -193,8 +208,17 @@ func ConvertToSQL(ctx context.Context, r io.Reader, w io.Writer, opts SQLConvert
 		if err != nil {
 			return summary, err
 		}
-		for i := range pendingRecord {
-			columns = append(columns, fmt.Sprintf("column_%d", i+1))
+		if len(opts.SourceColumns) > 0 {
+			if err := validateSQLSourceColumnRange(opts.SourceColumns, len(pendingRecord)); err != nil {
+				return summary, err
+			}
+			for _, source := range opts.SourceColumns {
+				columns = append(columns, fmt.Sprintf("column_%d", source+1))
+			}
+		} else {
+			for i := range pendingRecord {
+				columns = append(columns, fmt.Sprintf("column_%d", i+1))
+			}
 		}
 	}
 	if len(columns) == 0 {
@@ -220,7 +244,9 @@ func ConvertToSQL(ctx context.Context, r io.Reader, w io.Writer, opts SQLConvert
 		}
 	}
 	if !opts.HasHeader && len(opts.SourceColumns) > 0 {
-		pendingRecord, err = reader.Read()
+		if pendingRecord == nil {
+			pendingRecord, err = reader.Read()
+		}
 		if errors.Is(err, io.EOF) {
 			return summary, errors.New("cannot validate source-column mapping because input has no data records")
 		}
@@ -271,6 +297,7 @@ func ConvertToSQL(ctx context.Context, r io.Reader, w io.Writer, opts SQLConvert
 			return err
 		}
 		summary.RowsWritten += int64(len(batch))
+		summary.MaxStatementBytes = max(summary.MaxStatementBytes, batchBytes)
 		batch = batch[:0]
 		batchBytes = batchFramingBytes
 		summary.BytesRead = counting.n
@@ -348,7 +375,7 @@ func ConvertToSQL(ctx context.Context, r io.Reader, w io.Writer, opts SQLConvert
 		}
 		if len(batch) > 0 {
 			separatorBytes := int64(len(sqlInsertTupleSeparator))
-			remaining := opts.MaxBatchBytes - batchBytes
+			remaining := min(opts.MaxBatchBytes, opts.TargetBatchBytes) - batchBytes
 			if remaining < separatorBytes || tupleBytes > remaining-separatorBytes {
 				if err := flushBatch(true); err != nil {
 					summary.BytesRead = counting.n

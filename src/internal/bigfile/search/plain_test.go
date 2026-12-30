@@ -29,6 +29,23 @@ func (m memReaderAt) Size() int64 {
 	return int64(len(m.data))
 }
 
+func TestInteractivePlainSearchStartsSmallAndKeepsBoundary(t *testing.T) {
+	content := strings.Repeat(".", firstFindChunk-1) + "XYZ" + strings.Repeat(".", firstFindChunk-1)
+	for _, backward := range []bool{false, true} {
+		var progress []int64
+		hits, err := CollectPlain(t.Context(), memReaderAt{data: []byte(content)}, []byte("XYZ"), PlainOptions{
+			MaxHits: 1, Backward: backward,
+			Progress: func(p Progress) { progress = append(progress, p.BytesProcessed) },
+		}, 0)
+		if err != nil || len(hits) != 1 || hits[0].Offset != firstFindChunk-1 {
+			t.Fatalf("backward=%t: hits %v, error %v", backward, hits, err)
+		}
+		if len(progress) == 0 || progress[0] != firstFindChunk {
+			t.Fatalf("backward=%t: progress %v", backward, progress)
+		}
+	}
+}
+
 func TestFindPlainRetainsOverlapsAcrossSeveralReads(t *testing.T) {
 	for chunk := 1; chunk <= 8; chunk++ {
 		source := memReaderAt{data: []byte("ababaBABababa")}

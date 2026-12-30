@@ -3,8 +3,18 @@ package gitsvc
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestCompletedIndexChangeReportsRefreshFailureSeparately(t *testing.T) {
+	svc := testGitService(t)
+	t.Setenv("NOVERA_GIT_STATUS_MODE", "fail")
+	status := svc.statusAfterIndexChange(svc.root())
+	if status.Available || !strings.Contains(status.Message, "index updated") || !strings.Contains(status.Message, "read git status") {
+		t.Fatalf("unexpected post-mutation status: %+v", status)
+	}
+}
 
 func TestStageUsesLiteralNamesOnUnbornBranch(t *testing.T) {
 	svc, git := reviewedGitFixture(t)

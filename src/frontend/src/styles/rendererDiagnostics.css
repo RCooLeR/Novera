@@ -1,0 +1,4 @@
+.renderer-diagnostic-notice { position: fixed; z-index: 10000; inset: auto 16px 16px; padding: 16px; border: 1px solid var(--border, #888); border-radius: 6px; background: var(--bg-panel, #fff); color: var(--text, #222); font: 14px sans-serif; }
+.renderer-diagnostic-notice p { margin: 8px 0; }
+.renderer-diagnostic-notice button { cursor: pointer; }
+.renderer-startup-failure { padding: 32px; font: 16px sans-serif; }

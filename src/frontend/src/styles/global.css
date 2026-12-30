@@ -296,7 +296,8 @@ input, textarea { font-family: inherit; color: inherit; }
 @media (prefers-reduced-motion: reduce) {
   *:not(.monaco-editor *), *::before, *::after {
     animation-duration: 0.01ms !important; animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important; scroll-behavior: auto !important;
+    /* A nonzero duration makes even virtual row heights animate for a frame. */
+    transition: none !important; scroll-behavior: auto !important;
   }
 }
 @media (forced-colors: active) {

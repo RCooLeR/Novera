@@ -42,8 +42,8 @@ func parseUnifiedHunks(diff string) ([]patchHunk, error) {
 			inHunk = true
 		case inHunk && (strings.HasPrefix(ln, "diff ") || strings.HasPrefix(ln, "index ")):
 			return nil, fmt.Errorf("apply one file per patch")
-		case strings.HasPrefix(ln, "\\"):
-			// "\ No newline at end of file" — ignore
+		case inHunk && strings.HasPrefix(ln, "\\"):
+			return nil, fmt.Errorf("unsupported patch marker; use apply_edit for final newline changes")
 		case !inHunk:
 			// preamble before the first hunk — ignore
 		case strings.HasPrefix(ln, "+"):
@@ -77,6 +77,7 @@ func parseUnifiedHunks(diff string) ([]patchHunk, error) {
 // numbers); it is replaced by `after`. Later hunks see the result of earlier
 // ones, so overlapping edits still resolve in order.
 func applyHunks(content string, hunks []patchHunk) (string, error) {
+	original := content
 	for i, h := range hunks {
 		if h.before == "" {
 			return "", fmt.Errorf("hunk %d needs surrounding context", i+1)
@@ -118,6 +119,9 @@ func applyHunks(content string, hunks []patchHunk) (string, error) {
 			}
 		}
 		content = content[:match] + after + content[end:]
+	}
+	if content == original {
+		return "", fmt.Errorf("patch would leave the file unchanged")
 	}
 	return content, nil
 }

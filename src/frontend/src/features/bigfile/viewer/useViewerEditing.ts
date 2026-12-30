@@ -8,7 +8,7 @@ import {
 } from "./bigFileEditLifecycle";
 import { normalizeBigFileTextWindow, type BigFileTextWindow } from "./bigFileNavigation";
 import { useStore } from "../../../state/store";
-import type { useViewerPaging } from "./useViewerPaging";
+import type { useViewerPaging, ViewerNote } from "./useViewerPaging";
 
 const editEnc = new TextEncoder();
 const byteLen = (s: string) => editEnc.encode(s).length; // UTF-8 byte length (StageEdit origLen)
@@ -22,7 +22,7 @@ interface EditOptions {
   staleOnDisk: boolean;
   setEditMode: (editing: boolean) => void;
   setFollow: (following: boolean) => void;
-  setNote: (message: string) => void;
+  setNote: ViewerNote;
   cancelActiveSearch: () => void;
   paging: ReturnType<typeof useViewerPaging>;
 }
@@ -40,6 +40,7 @@ export function useViewerEditing({
   const hasStagedEdits = (staging?.editCount ?? 0) > 0;
   const setLargeFileState = useStore((state) => state.setLargeFileState);
   const reloadTab = useStore((state) => state.reloadTab);
+  const refreshTree = useStore((state) => state.refreshTree);
   const closeRequested = useStore((state) => state.pendingTabClose === tabPath);
 
   const savedScrollRef = useRef(0);
@@ -48,6 +49,7 @@ export function useViewerEditing({
   const [stageFailed, setStageFailed] = useState(false);
   const pendingEdits = localChanges || (hasStagedEdits && !staging?.savedCopy);
   const editOrigLenRef = useRef(0); // byte length of the currently-staged window text
+  const editRevisionRef = useRef("");
   const editTextRef = useRef(""); // latest textarea value (for debounced staging)
   const stagingRef = useRef<StagingState | null>(null);
   const stageTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -56,6 +58,7 @@ export function useViewerEditing({
   const restoreEditing = useCallback((state: StagingState | null) => {
     clearTimeout(stageTimerRef.current);
     stagingRef.current = state?.editCount ? state : null;
+    editRevisionRef.current = state?.revision ?? "";
     setStaging(stagingRef.current);
     setEditStart(state?.resumeByte ?? 0);
     setEditMode(false);
@@ -70,23 +73,23 @@ export function useViewerEditing({
     if (!fid) return;
     setLargeFileState(tabPath, {
       sessionId: fid,
+      revision: staging?.revision ?? "",
       dirty: pendingEdits,
     });
-  }, [fid, pendingEdits, setLargeFileState, tabPath]);
+  }, [fid, pendingEdits, setLargeFileState, staging?.revision, tabPath]);
 
   const fetchEditWindow = useCallback(
-    async (start: number) => {
+    async (start: number, revision: string) => {
       if (!fid) throw new Error("Large-file edit session is unavailable.");
-      return normalizeBigFileTextWindow(
-        await BigFile.GetEditWindow(fid, start, EDIT_WINDOW_BYTES),
-        fid,
-        EDIT_WINDOW_BYTES + 1,
-      );
+      const page = await BigFile.GetEditWindow(fid, start, EDIT_WINDOW_BYTES);
+      if (!revision || page.revision !== revision) throw new Error("The staged edits changed. Reopen the edit window.");
+      return { ...normalizeBigFileTextWindow(page, fid, EDIT_WINDOW_BYTES + 1), revision };
     },
     [fid],
   );
 
-  const applyEditWindow = useCallback((w: BigFileTextWindow) => {
+  const applyEditWindow = useCallback((w: BigFileTextWindow & { revision: string }) => {
+    editRevisionRef.current = w.revision;
     setEditStart(w.startByte);
     setEditAtEnd(w.atEof);
     editOrigLenRef.current = w.nextByte - w.startByte;
@@ -113,17 +116,18 @@ export function useViewerEditing({
           setLocalChanges(editTextRef.current !== txt);
           return true;
         }
-        const st = await BigFile.StageEdit(fid, start, editOrigLenRef.current, txt);
+        const st = await BigFile.StageEdit(fid, start, editOrigLenRef.current, txt, editRevisionRef.current);
+        editRevisionRef.current = st.revision;
         stagedTextRef.current = txt;
         setLocalChanges(editTextRef.current !== txt);
         editOrigLenRef.current = byteLen(txt);
         stagingRef.current = st;
         setStaging(st);
-        setLargeFileState(tabPath, { dirty: (st.editCount > 0 && !st.savedCopy) || editTextRef.current !== txt });
+        setLargeFileState(tabPath, { revision: st.revision, dirty: (st.editCount > 0 && !st.savedCopy) || editTextRef.current !== txt });
         outcome = true;
       } catch (error) {
         setStageFailed(true);
-        setNote(errMessage(error));
+        setNote(errMessage(error), "error");
       }
       return outcome;
     });
@@ -142,7 +146,7 @@ export function useViewerEditing({
     [setLargeFileState, stageNow, tabPath],
   );
 
-  const enterEdit = useCallback(async () => {
+  const enterEdit = useCallback(async (resume = false) => {
     if (!editable || !fid || saving) return;
     cancelActiveSearch();
     setFollow(false);
@@ -152,7 +156,13 @@ export function useViewerEditing({
       const anchor = viewportAnchor();
       await prepareBigFileEditEntry(
         () => BigFile.PrepareEditSession(fid),
-        (prepared) => fetchEditWindow(prepared.editCount ? prepared.resumeByte : anchor),
+        async (prepared) => {
+          let target = anchor;
+          if (prepared.editCount) {
+            target = resume ? prepared.resumeByte : await BigFile.MapOriginalOffset(fid, anchor, prepared.revision);
+          }
+          return fetchEditWindow(target, prepared.revision);
+        },
         (prepared, window) => {
           stagingRef.current = prepared;
           setStaging(prepared);
@@ -162,7 +172,7 @@ export function useViewerEditing({
         () => BigFile.ReleaseCleanEditSession(fid),
       );
     } catch (error) {
-      setNote(errMessage(error));
+      setNote(errMessage(error), "error");
     } finally {
       setSaving(false);
     }
@@ -178,7 +188,7 @@ export function useViewerEditing({
       // stays in edited byte coordinates, including after inserts and deletes.
       const end = editStart + editOrigLenRef.current;
       const target = backward ? Math.max(0, editStart - EDIT_WINDOW_BYTES / 2) : end;
-      const page = await fetchEditWindow(target);
+      const page = await fetchEditWindow(target, editRevisionRef.current);
       if (backward ? page.startByte >= editStart : page.nextByte <= end) {
         setNote(backward ? "Start of edited file." : "End of edited file.");
         return;
@@ -186,7 +196,7 @@ export function useViewerEditing({
       applyEditWindow(page);
       setNote("");
     } catch (error) {
-      setNote(errMessage(error));
+      setNote(errMessage(error), "error");
     } finally {
       setSaving(false);
     }
@@ -209,7 +219,7 @@ export function useViewerEditing({
       scrollOpRef.current = { kind: "top", value: savedScrollRef.current };
       setEditMode(false);
     } catch (error) {
-      setNote(errMessage(error));
+      setNote(errMessage(error), "error");
     } finally {
       setSaving(false);
     }
@@ -221,7 +231,8 @@ export function useViewerEditing({
     setSaving(true);
     try {
       await stageQueueRef.current.drain();
-      const st = await BigFile.DiscardEdits(fid);
+      const st = await BigFile.DiscardEdits(fid, editRevisionRef.current);
+      editRevisionRef.current = st.revision;
       stagingRef.current = st;
       setStaging(st);
       setLargeFileState(tabPath, { dirty: false });
@@ -235,7 +246,7 @@ export function useViewerEditing({
       else await reset(fid, anchor, "top", null);
       setNote("Discarded staged edits.");
     } catch (e) {
-      setNote(errMessage(e));
+      setNote(errMessage(e), "error");
     } finally {
       setSaving(false);
     }
@@ -253,6 +264,7 @@ export function useViewerEditing({
       } else if (!(await stageNow())) return;
       const result = await BigFile.SaveCopyViaDialog(fid);
       if (result.mode !== "copy") return;
+      void refreshTree();
       const state = await BigFile.GetStagingState(fid);
       stagingRef.current = state;
       setStaging(state);
@@ -260,16 +272,21 @@ export function useViewerEditing({
         ? `Saved staged edits to ${result.outputPath}. The current draft is still unsaved.`
         : `Saved edited copy to ${result.outputPath}`);
     } catch (error) {
-      setNote(errMessage(error));
+      setNote(errMessage(error), "error");
     } finally {
       setSaving(false);
     }
-  }, [fid, saving, setNote, stageNow, staleOnDisk]);
+  }, [fid, refreshTree, saving, setNote, stageNow, staleOnDisk]);
 
   useEffect(() => () => clearTimeout(stageTimerRef.current), []);
+  const wasClosing = useRef(false);
   useEffect(() => {
     if (closeRequested) clearTimeout(stageTimerRef.current);
-  }, [closeRequested]);
+    else if (wasClosing.current && localChanges && !saving && !staleOnDisk) {
+      stageTimerRef.current = setTimeout(() => void stageNow(), 700);
+    }
+    wasClosing.current = closeRequested;
+  }, [closeRequested, localChanges, saving, stageNow, staleOnDisk]);
 
   // Following performs a document refresh when the file grows. A staged edit
   // owns the current document generation, so stop follow immediately and make

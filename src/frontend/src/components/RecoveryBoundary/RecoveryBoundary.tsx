@@ -1,4 +1,5 @@
 import { Component, type ReactNode } from "react";
+import { recordRendererDiagnostic, rendererDiagnosticLocation } from "../../app/rendererDiagnostics";
 import { RefreshCw } from "lucide-react";
 
 interface Props {
@@ -20,6 +21,10 @@ export default class RecoveryBoundary extends Component<Props, State> {
     return { failed: true };
   }
 
+  componentDidCatch() {
+    recordRendererDiagnostic("NVR-RENDER");
+  }
+
   componentDidUpdate(previous: Props, previousState: State) {
     if (previousState.failed && previous.resetKey !== this.props.resetKey) {
       this.setState({ failed: false });
@@ -31,6 +36,7 @@ export default class RecoveryBoundary extends Component<Props, State> {
     return (
       <div className="recovery" role="alert">
         <strong>Couldn’t display the {this.props.label}.</strong>
+        <span>Error code: NVR-RENDER. {rendererDiagnosticLocation}</span>
         <button className="btn" onClick={() => this.setState({ failed: false })}>
           <RefreshCw size={14} aria-hidden="true" /> Try again
         </button>

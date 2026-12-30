@@ -132,6 +132,9 @@ func (s *Service) tableBrowse(ctx context.Context, root string, generation uint6
 				out.Delimiter = it.delim
 				out.Columns = clampCols(header)
 				out.ColumnsTruncated = len(header) > len(out.Columns)
+				if len(out.Columns) == 0 {
+					out.Message = "No columns found in the leading rows."
+				}
 				it.close()
 				if err := s.validateWorkspaceSnapshot(root, generation); err != nil {
 					return TablePage{}, err
@@ -199,8 +202,11 @@ func (s *Service) tableBrowse(ctx context.Context, root string, generation uint6
 	}
 	cur.offset += len(out.Rows)
 	out.HasMore = out.HasMore || len(out.Rows) == limit
-	if offset == 0 && len(out.Rows) == 0 && ncols == 0 {
-		out.Message = "Empty file."
+	if ncols == 0 {
+		out.Message = "No columns found in the leading rows."
+		if len(out.Rows) == 0 {
+			out.Message = "Empty file."
+		}
 	}
 	s.tableMu.Lock()
 	defer s.tableMu.Unlock()

@@ -39,6 +39,11 @@ export default function SaveCopyModal() {
     event.preventDefault();
     if (busy || validation) return;
     const error = await save(path);
+    const state = useStore.getState();
+    if (state.pendingSaveCopy !== request) {
+      if (error && state.workspaceInstanceId === workspaceInstanceId) state.setStatus(error, "error");
+      return;
+    }
     if (error) setWriteError(error);
     else useStore.getState().cancelSaveCopy();
   };
@@ -68,7 +73,7 @@ export default function SaveCopyModal() {
           {error ? <div id="save-copy-error" className="modal__error" role="alert">{error}</div>
             : <div id="save-copy-destination" className="modal__text"><code><bdi>{displayPath(root, path)}</bdi></code></div>}
           <div className="modal__actions">
-            <button type="button" className="btn" disabled={busy} onClick={cancel}>Cancel</button>
+            <button type="button" className="btn" onClick={cancel}>{busy ? "Continue in background" : "Cancel"}</button>
             <button type="submit" className="btn btn--primary" disabled={busy || Boolean(validation)}>{busy ? "Saving…" : title}</button>
           </div>
         </form>

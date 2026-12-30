@@ -40,11 +40,7 @@ func hasOpenPlanStep(steps []planStep) bool {
 }
 
 func shouldFinishAfterToolTurnContent(content string, calls []wireToolCall, plan []planStep) bool {
-	text := strings.TrimSpace(content)
-	if text == "" || len(plan) == 0 || !toolCallsOnlyUpdatePlan(calls) {
-		return false
-	}
-	return len([]rune(text)) >= 240 || !hasOpenPlanStep(plan)
+	return strings.TrimSpace(content) != "" && completedPlanTurn(calls, plan)
 }
 
 // Only an accepted plan from this turn can retire the tools. A rejected

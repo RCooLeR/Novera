@@ -238,6 +238,9 @@ func (s *regionBoundaryState) normalizeTableReference(window []byte, ref parsedT
 	if err != nil {
 		return "", "", err
 	}
+	if name == "" {
+		return "", "", fmt.Errorf("%w: empty table identifier cannot be selected", ErrAmbiguousStatement)
+	}
 	database := ""
 	if ref.qualified {
 		if ref.databaseStart < 0 || ref.databaseEnd < ref.databaseStart || ref.databaseEnd > len(window) {
@@ -246,6 +249,9 @@ func (s *regionBoundaryState) normalizeTableReference(window []byte, ref parsedT
 		database, err = s.identifier(window[ref.databaseStart:ref.databaseEnd])
 		if err != nil {
 			return "", "", err
+		}
+		if database == "" {
+			return "", "", fmt.Errorf("%w: empty database qualifier cannot be distinguished from an unqualified table", ErrAmbiguousStatement)
 		}
 	}
 	return database, name, nil

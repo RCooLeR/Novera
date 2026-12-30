@@ -61,14 +61,14 @@ func (s *FileService) CsvToSQLViaDialog(fileID string, sourceGeneration uint64, 
 	}
 	return s.withCSVTransformJob(fileID, sourceGeneration, "Convert CSV to SQL", func(ctx context.Context, file *session.File, progress func(int64, string)) (TransformResult, error) {
 		jobOpts := opts
-		jobOpts.Progress = func(p csv.SQLConvertProgress) { progress(p.RecordsRead, "rows read") }
+		jobOpts.Progress = func(p csv.SQLConvertProgress) { progress(csvDataRows(p.RecordsRead, jobOpts.HasHeader), "rows read") }
 		sum, err := convertCSVToSQLVerified(ctx, file.Doc, file.Path, dst, jobOpts, func(completed int64, phase string) {
 			progress(completed, phase)
 		})
 		if err != nil {
 			return TransformResult{}, err
 		}
-		return TransformResult{OutputPath: dst, RecordsRead: sum.RecordsRead, RecordsWritten: sum.RowsWritten, Note: fmt.Sprintf("table %q", sum.TableName)}, nil
+		return TransformResult{OutputPath: dst, RecordsRead: csvDataRows(sum.RecordsRead, jobOpts.HasHeader), RecordsWritten: sum.RowsWritten, Note: csvSQLStatementNote(fmt.Sprintf("table %q", sum.TableName), sum)}, nil
 	})
 }
 
@@ -91,6 +91,13 @@ func csvSimpleSQLOptions(delimiter, tableName string, hasHeader, includeCreate b
 		return csv.SQLConvertOptions{}, err
 	}
 	return opts, nil
+}
+
+func csvSQLStatementNote(note string, summary csv.SQLConvertSummary) string {
+	if summary.MaxStatementBytes > 4<<20 {
+		return note + fmt.Sprintf("; largest INSERT is %d bytes; check the importer's packet limit", summary.MaxStatementBytes)
+	}
+	return note
 }
 
 func csvSQLDelimiter(value string) (rune, error) {
@@ -316,7 +323,7 @@ func (s *FileService) CsvToSQLConfigViaDialog(fileID string, sourceGeneration ui
 	}
 	return s.withCSVTransformJob(fileID, sourceGeneration, "Convert CSV to SQL", func(ctx context.Context, file *session.File, progress func(int64, string)) (TransformResult, error) {
 		jobOpts := opts
-		jobOpts.Progress = func(p csv.SQLConvertProgress) { progress(p.RecordsRead, "rows read") }
+		jobOpts.Progress = func(p csv.SQLConvertProgress) { progress(csvDataRows(p.RecordsRead, jobOpts.HasHeader), "rows read") }
 		sum, err := convertCSVToSQLVerified(ctx, file.Doc, file.Path, dst, jobOpts, func(completed int64, phase string) {
 			progress(completed, phase)
 		})
@@ -327,6 +334,7 @@ func (s *FileService) CsvToSQLConfigViaDialog(fileID string, sourceGeneration ui
 		if sum.SkippedRows > 0 || sum.SanitizedRows > 0 {
 			note += fmt.Sprintf(" (%d skipped, %d sanitized)", sum.SkippedRows, sum.SanitizedRows)
 		}
-		return TransformResult{OutputPath: dst, RecordsRead: sum.RecordsRead, RecordsWritten: sum.RowsWritten, Note: note}, nil
+		note = csvSQLStatementNote(note, sum)
+		return TransformResult{OutputPath: dst, RecordsRead: csvDataRows(sum.RecordsRead, jobOpts.HasHeader), RecordsWritten: sum.RowsWritten, Note: note}, nil
 	})
 }

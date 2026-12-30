@@ -14,6 +14,17 @@ import (
 	"novera/internal/providerhttp"
 )
 
+func TestCompleteRejectsIncompleteToolCalls(t *testing.T) {
+	for _, reason := range []string{"length", "content_filter", "max_tokens"} {
+		srv := completionTestServer(t, `{"choices":[{"finish_reason":"`+reason+`","message":{"tool_calls":[{"function":{"name":"read_file","arguments":"{}"}}]}}]}`)
+		s := &Service{http: srv.Client()}
+		got, err := s.complete(t.Context(), "partial", srv.URL, "model", "", []wireMsg{{Role: "user", Content: "inspect"}}, nil)
+		if err == nil || !strings.Contains(err.Error(), "incomplete") || len(got.ToolCalls) != 0 {
+			t.Fatalf("finish reason %q returned %+v, %v", reason, got, err)
+		}
+	}
+}
+
 func TestCompleteRejectsOversizedProviderResponse(t *testing.T) {
 	srv := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

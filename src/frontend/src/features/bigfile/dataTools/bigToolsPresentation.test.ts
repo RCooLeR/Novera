@@ -4,7 +4,7 @@ import {
   BIG_TOOLS_VALUE_INPUT_LIMIT,
   BigToolsPayloadError,
   bigToolsSqlTableCapabilities,
-  boundedBigToolsInteger,
+  sqlRowCount,
   boundedBigToolsText,
   isValidBigToolsCsvDelimiter,
   normalizeBigToolsCsvProfile,
@@ -12,7 +12,19 @@ import {
   normalizeBigToolsSqlLint,
   normalizeBigToolsSqlTables,
   pageMatchingStrings,
+  transformCountUnit,
 } from "./bigToolsPresentation";
+
+describe("transform receipts", () => {
+  it("distinguishes all CSV records from data rows and non-CSV counts", () => {
+    expect(transformCountUnit("Keep columns", true)).toBe("records written");
+    expect(transformCountUnit("Add column", true)).toBe("records written");
+    expect(transformCountUnit("Filter", true)).toBe("data rows written");
+    expect(transformCountUnit("Harvest", true)).toBe("matches");
+    expect(transformCountUnit("Extract data", false)).toBe("statement regions");
+    expect(transformCountUnit("Fixture", false)).toBe("");
+  });
+});
 
 describe("Big Tools bridge presentation", () => {
   it("normalizes nullable Go slices before React renders them", () => {
@@ -147,8 +159,8 @@ describe("Big Tools bridge presentation", () => {
     expect(
       boundedBigToolsText("x".repeat(BIG_TOOLS_VALUE_INPUT_LIMIT + 1), BIG_TOOLS_VALUE_INPUT_LIMIT),
     ).toHaveLength(BIG_TOOLS_VALUE_INPUT_LIMIT);
-    expect(boundedBigToolsInteger("99999", 1, 10_000, 100)).toBe(10_000);
-    expect(boundedBigToolsInteger("not-a-number", 1, 10_000, 100)).toBe(100);
+    for (const value of ["", "0", "1e2", "2.5", "-3", "1000000000000"]) expect(sqlRowCount(value)).toBeNull();
+    expect(sqlRowCount("250")).toBe(250);
   });
 
   it("accepts exactly one representable CSV delimiter rune", () => {

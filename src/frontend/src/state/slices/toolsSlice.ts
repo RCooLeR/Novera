@@ -11,6 +11,12 @@ import type { ToolResult, State } from "../storeTypes";
 import { toolOperation } from "../operations";
 import { canReportWorkspaceDiagnostic, dirOf, isUnsavedResourceTab, tabResourcePath } from "../reconcile";
 
+type CsvOutput = { rel: string; outRel: string } & (
+  | { kind: "sql"; table: string }
+  | { kind: "columns"; columns: string[] }
+  | { kind: "add"; name: string; value: string }
+);
+
 type DumpOutput = { rel: string; outRel: string } & (
   | { kind: "sql" | "csv"; table: string }
   | { kind: "split" }
@@ -80,10 +86,8 @@ export interface ToolsSlice extends BigFileJobState {
   runCsvSchema: () => Promise<void>;
   runDumpAnalyze: () => Promise<void>;
   runCsvToSql: () => Promise<void>;
-  saveCsvToSql: (rel: string, outRel: string, table: string) => Promise<void>;
+  writeCsvOutput: (output: CsvOutput) => Promise<DumpOutputFeedback | null>;
   writeDumpOutput: (output: DumpOutput) => Promise<DumpOutputFeedback | null>;
-  exportCsvColumns: (rel: string, columns: string[]) => Promise<void>;
-  addCsvColumn: (rel: string, name: string, value: string) => Promise<void>;
   openCleanDump: () => void;
   openDataTools: () => void;
   closeDataTools: () => void;
@@ -188,24 +192,40 @@ export const createToolsSlice: StateCreator<State, [], [], ToolsSlice> = (set, g
     }
   },
 
-  saveCsvToSql: async (rel, outRel, table) => {
-    const operation = toolOperation.tryAcquire("CSV to SQL export");
-    if (!operation) {
-      get().setStatus(`Wait for ${toolOperation.activeLabel() ?? "the current data tool"} to finish.`, "error");
-      return;
-    }
+  writeCsvOutput: async (output) => {
+    const { rel, outRel } = output;
+    if (!outRel.trim()) return { kind: "error", message: "Enter an output path." };
+    if (output.kind === "columns" && !output.columns.length) return { kind: "error", message: "Select at least one column." };
+    if (output.kind === "add" && !output.name.trim()) return { kind: "error", message: "Enter a column name." };
+    const operation = toolOperation.tryAcquire("CSV export");
+    if (!operation) return { kind: "error", message: "Wait for the current data tool to finish." };
     const source = dataToolSource(get, rel);
+    const result = get().toolResult;
     set({ toolBusy: true });
     try {
       await source.check();
-      const sum = await Workspace.ConvertCsvToSql(rel, outRel, table || "data", true);
-      if (!source.current()) return;
-      set({ toolResult: null });
-      get().setStatus(`Wrote ${outRel} (${sum.rows.toLocaleString()} rows)`, "success");
+      if (get().toolResult !== result) return null;
+      let rows: number;
+      switch (output.kind) {
+        case "sql":
+          rows = (await Workspace.ConvertCsvToSql(rel, outRel, output.table, true)).rows;
+          break;
+        case "columns":
+          rows = await Workspace.ProjectCsv(rel, outRel, output.columns);
+          break;
+        case "add":
+          rows = await Workspace.AddCsvColumn(rel, outRel, output.name.trim(), output.value);
+          break;
+      }
+      if (!source.current()) return null;
+      if (get().toolResult === result) set({ toolResult: null });
+      const message = `Wrote ${outRel} (${rows.toLocaleString()} rows)`;
+      get().setStatus(message, "success");
       void get().refreshTree();
+      return { kind: "success", message };
     } catch (e) {
-      if (!source.current()) return;
-      get().setStatus(errMessage(e), "error");
+      if (!source.current()) return null;
+      return { kind: "error", message: errMessage(e) };
     } finally {
       if (toolOperation.release(operation)) set({ toolBusy: false });
     }
@@ -266,68 +286,6 @@ export const createToolsSlice: StateCreator<State, [], [], ToolsSlice> = (set, g
       }
       get().setStatus(message, "error");
       return { kind: "error", message };
-    } finally {
-      if (toolOperation.release(operation)) set({ toolBusy: false });
-    }
-  },
-
-  addCsvColumn: async (rel, name, value) => {
-    if (!name.trim()) {
-      get().setStatus("Enter a column name.", "error");
-      return;
-    }
-    const base = (rel.split("/").pop() ?? rel).replace(/\.[^.]+$/, "");
-    const dir = dirOf(rel);
-    const ext = /\.tsv$/i.test(rel) ? "tsv" : "csv";
-    const out = (dir ? dir + "/" : "") + base + "-plus." + ext;
-    const operation = toolOperation.tryAcquire("CSV column export");
-    if (!operation) {
-      get().setStatus(`Wait for ${toolOperation.activeLabel() ?? "the current data tool"} to finish.`, "error");
-      return;
-    }
-    const source = dataToolSource(get, rel);
-    set({ toolBusy: true });
-    try {
-      await source.check();
-      const rows = await Workspace.AddCsvColumn(rel, out, name.trim(), value);
-      if (!source.current()) return;
-      set({ toolResult: null });
-      get().setStatus(`Wrote ${out} (added "${name.trim()}", ${rows.toLocaleString()} rows)`, "success");
-      void get().refreshTree();
-    } catch (e) {
-      if (!source.current()) return;
-      get().setStatus(errMessage(e), "error");
-    } finally {
-      if (toolOperation.release(operation)) set({ toolBusy: false });
-    }
-  },
-
-  exportCsvColumns: async (rel, columns) => {
-    if (columns.length === 0) {
-      get().setStatus("Select at least one column to export.", "error");
-      return;
-    }
-    const name = (rel.split("/").pop() ?? rel).replace(/\.[^.]+$/, "");
-    const dir = dirOf(rel);
-    const ext = /\.tsv$/i.test(rel) ? "tsv" : "csv";
-    const out = (dir ? dir + "/" : "") + name + "-cols." + ext;
-    const operation = toolOperation.tryAcquire("CSV column projection");
-    if (!operation) {
-      get().setStatus(`Wait for ${toolOperation.activeLabel() ?? "the current data tool"} to finish.`, "error");
-      return;
-    }
-    const source = dataToolSource(get, rel);
-    set({ toolBusy: true });
-    try {
-      await source.check();
-      const rows = await Workspace.ProjectCsv(rel, out, columns);
-      if (!source.current()) return;
-      set({ toolResult: null });
-      get().setStatus(`Wrote ${out} (${columns.length} cols, ${rows.toLocaleString()} rows)`, "success");
-      void get().refreshTree();
-    } catch (e) {
-      if (!source.current()) return;
-      get().setStatus(errMessage(e), "error");
     } finally {
       if (toolOperation.release(operation)) set({ toolBusy: false });
     }

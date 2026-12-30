@@ -156,3 +156,23 @@ func TestCreateArtifactRequiresExactApproval(t *testing.T) {
 		t.Fatal("create_artifact can mutate persistent metadata without approval")
 	}
 }
+
+func TestSplitDumpApprovalNormalizesTrailingDirectorySeparator(t *testing.T) {
+	ws, root := openApprovalWorkspace(t)
+	if err := os.WriteFile(filepath.Join(root, "dump.sql"), []byte("CREATE TABLE one (id INT);"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &Service{ws: ws}
+	expires := time.Unix(1_900_000_000, 0).UTC()
+	plain, err := s.buildApprovalIntent("run", "call", "split_dump", `{"path":"dump.sql","outDir":"out"}`, expires)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trailing, err := s.buildApprovalIntent("run", "call", "split_dump", `{"path":"dump.sql","outDir":"out/"}`, expires)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.canonical != trailing.canonical || plain.digest != trailing.digest {
+		t.Fatal("approval did not bind the normalized output directory")
+	}
+}

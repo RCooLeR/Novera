@@ -60,6 +60,9 @@ func maskValueString(raw, masked []byte, start int) int {
 		masked[i] = ' '
 		i++
 		if c == '\\' || (c == '\'' && i < len(raw) && raw[i] == '\'') {
+			if c == '\\' && i < len(raw) && raw[i] == '\'' {
+				break // the full lexer checks ambiguous escapes using the banner
+			}
 			if i == len(raw) || raw[i] == '\r' || raw[i] == '\n' {
 				break
 			}

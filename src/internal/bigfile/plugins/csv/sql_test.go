@@ -3,6 +3,7 @@ package csv
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,14 +45,23 @@ func TestQuoteSQLStringEscapesMySQLSpecials(t *testing.T) {
 	}
 }
 
-func TestQuoteSQLStringRejectsUnsafeControlCharacters(t *testing.T) {
-	_, err := quoteSQLString("unsafe" + string(rune(0x01)))
-	if err == nil {
-		t.Fatal("expected control-character error")
+func TestQuoteSQLStringPreservesAllControlCharacters(t *testing.T) {
+	for _, control := range append([]byte{0x7f}, bytesRange(0, 0x20)...) {
+		value := "value" + string(control)
+		got, sanitized, err := quoteSQLValue(value, InvalidValueReplace)
+		want := fmt.Sprintf("CONVERT(X'%X' USING utf8mb4)", []byte(value))
+		if err != nil || sanitized || got != want {
+			t.Fatalf("control %x: output=%q sanitized=%v error=%v", control, got, sanitized, err)
+		}
 	}
-	if !strings.Contains(err.Error(), "control character") {
-		t.Fatalf("error = %q, want control character context", err)
+}
+
+func bytesRange(start, end byte) []byte {
+	var out []byte
+	for b := start; b < end; b++ {
+		out = append(out, b)
 	}
+	return out
 }
 
 func TestConvertToSQLUsesExplicitColumnsAndTSV(t *testing.T) {
@@ -83,6 +93,33 @@ func TestConvertToSQLBatchesRows(t *testing.T) {
 	want := "INSERT INTO `people` (`id`, `name`) VALUES\n  ('1', 'Ada'),\n  ('2', 'Grace');\nINSERT INTO `people` (`id`, `name`) VALUES\n  ('3', 'Linus');\n"
 	if got := out.String(); got != want {
 		t.Fatalf("output = %q, want %q", got, want)
+	}
+}
+
+func TestConvertToSQLFlushesSoftByteTargetAndRetainsLargeRows(t *testing.T) {
+	var out strings.Builder
+	large := strings.Repeat("x", 150)
+	summary, err := ConvertToSQL(t.Context(), strings.NewReader("one\ntwo\n"+large+"\nthree\n"), &out, SQLConvertOptions{
+		TableName: "t", Columns: []string{"value"}, TargetBatchBytes: 96, MaxBatchBytes: 512,
+	})
+	if err != nil || summary.RowsWritten != 4 {
+		t.Fatalf("soft target: %+v %v", summary, err)
+	}
+	if strings.Count(out.String(), "INSERT INTO") != 3 || !strings.Contains(out.String(), large) {
+		t.Fatalf("soft target lost or merged oversized row: %q", out.String())
+	}
+	var largest int64
+	for _, statement := range strings.SplitAfter(out.String(), ";\n") {
+		largest = max(largest, int64(len(statement)))
+	}
+	if summary.MaxStatementBytes != largest {
+		t.Fatalf("largest INSERT=%d, measured=%d", summary.MaxStatementBytes, largest)
+	}
+	// The public default also flushes by encoded bytes before its 500-row cap.
+	out.Reset()
+	summary, err = ConvertToSQL(t.Context(), strings.NewReader(strings.Repeat(strings.Repeat("a", 4096)+"\n", 300)), &out, SQLConvertOptions{TableName: "t", Columns: []string{"value"}})
+	if err != nil || summary.RowsWritten != 300 || strings.Count(out.String(), "INSERT INTO") != 2 || summary.MaxStatementBytes > DefaultSQLInsertBatchTargetBytes {
+		t.Fatalf("default target: %+v error=%v", summary, err)
 	}
 }
 
@@ -404,7 +441,7 @@ func TestConvertToSQLKeepsQuotedLeadingSpace(t *testing.T) {
 
 func TestConvertToSQLReplacePolicySanitizes(t *testing.T) {
 	var out strings.Builder
-	summary, err := ConvertToSQL(context.Background(), strings.NewReader("1,bad\x01value\n"), &out, SQLConvertOptions{
+	summary, err := ConvertToSQL(context.Background(), strings.NewReader("1,bad\xffvalue\n"), &out, SQLConvertOptions{
 		TableName:      "t",
 		Columns:        []string{"id", "note"},
 		OnInvalidValue: InvalidValueReplace,
@@ -425,7 +462,7 @@ func TestConvertToSQLReplacePolicySanitizes(t *testing.T) {
 
 func TestConvertToSQLSkipRowPolicyDropsBadRecord(t *testing.T) {
 	var out strings.Builder
-	summary, err := ConvertToSQL(context.Background(), strings.NewReader("1,ok\n2,bad\x01value\n3,fine\n"), &out, SQLConvertOptions{
+	summary, err := ConvertToSQL(context.Background(), strings.NewReader("1,ok\n2,bad\xffvalue\n3,fine\n"), &out, SQLConvertOptions{
 		TableName:      "t",
 		Columns:        []string{"id", "note"},
 		OnInvalidValue: InvalidValueSkipRow,
@@ -445,9 +482,9 @@ func TestConvertToSQLFileDoesNotPublishPartialOutputOnDataError(t *testing.T) {
 	dir := t.TempDir()
 	input := filepath.Join(dir, "input.csv")
 	output := filepath.Join(dir, "output.sql")
-	// Rows 1-2 are clean; row 3 has a control byte. Default policy (fail) aborts
+	// Rows 1-2 are clean; row 3 has invalid UTF-8. Default policy (fail) aborts
 	// at row 3 and the staged partial file must never reach the final path.
-	if err := os.WriteFile(input, []byte("1,ok\n2,fine\n3,bad\x01value\n"), 0o666); err != nil {
+	if err := os.WriteFile(input, []byte("1,ok\n2,fine\n3,bad\xffvalue\n"), 0o666); err != nil {
 		t.Fatal(err)
 	}
 	_, err := ConvertToSQLFile(context.Background(), input, output, SQLConvertOptions{
@@ -463,9 +500,9 @@ func TestConvertToSQLFileDoesNotPublishPartialOutputOnDataError(t *testing.T) {
 	}
 }
 
-func TestConvertToSQLRejectsUnsafeFieldControlCharacters(t *testing.T) {
+func TestConvertToSQLRejectsInvalidFieldUTF8(t *testing.T) {
 	var out strings.Builder
-	_, err := ConvertToSQL(context.Background(), strings.NewReader("1,bad\x01value\n"), &out, SQLConvertOptions{
+	_, err := ConvertToSQL(context.Background(), strings.NewReader("1,bad\xffvalue\n"), &out, SQLConvertOptions{
 		TableName: "people",
 		Columns:   []string{"id", "note"},
 	})

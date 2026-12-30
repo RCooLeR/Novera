@@ -417,6 +417,8 @@ func TestGitHelperProcess(t *testing.T) {
 	}
 	args := helperProcessArgs(os.Args)
 	switch {
+	case containsArg(args, "config"):
+		os.Exit(1)
 	case containsArg(args, "emit-stderr-utf8"):
 		writeRepeated(os.Stderr, maxGitStderr-1)
 		_, _ = os.Stderr.Write([]byte{0xE2, 0x80, 0xA6, 'x'})
@@ -442,6 +444,11 @@ func TestGitHelperProcess(t *testing.T) {
 				os.Exit(8)
 			}
 			fmt.Fprint(os.Stdout, "file.txt | 1 +")
+			os.Exit(0)
+		}
+		if os.Getenv("NOVERA_GIT_DIFF_MODE") == "legacy-boundary" {
+			writeRepeated(os.Stdout, maxDiffBytes-1)
+			_, _ = os.Stdout.Write([]byte{0xe9, '\n', 'x', 'x', 'x', 'x'})
 			os.Exit(0)
 		}
 		if os.Getenv("NOVERA_GIT_DIFF_MODE") == "huge" {

@@ -10,6 +10,11 @@ import (
 	"unicode/utf8"
 )
 
+func editRevisionForTest(service *FileService, id string) string {
+	state, _ := service.GetStagingState(id)
+	return state.Revision
+}
+
 func TestCopyRevisionAndResumeSurviveReopen(t *testing.T) {
 	s := NewFileService()
 	t.Cleanup(func() { _ = s.ServiceShutdown() })
@@ -20,7 +25,7 @@ func TestCopyRevisionAndResumeSurviveReopen(t *testing.T) {
 	}
 	id := meta.FileID
 	prepareEditSessionForTest(t, s, id)
-	if _, err := s.StageEdit(id, 4, 3, "abXYZ"); err != nil {
+	if _, err := s.StageEdit(id, 4, 3, "abXYZ", editRevisionForTest(s, id)); err != nil {
 		t.Fatal(err)
 	}
 	check := func(saved bool, resume int64) {
@@ -54,7 +59,7 @@ func TestCopyRevisionAndResumeSurviveReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(true, 6)
-	if _, err := s.StageEdit(id, 0, 1, "A"); err != nil {
+	if _, err := s.StageEdit(id, 0, 1, "A", editRevisionForTest(s, id)); err != nil {
 		t.Fatal(err)
 	}
 	check(false, 0)
@@ -79,7 +84,7 @@ func TestCancelSaveDuringFinalVerificationPreservesEdits(t *testing.T) {
 	}
 	id := meta.FileID
 	prepareEditSessionForTest(t, s, id)
-	if _, err := s.StageEdit(id, 0, 3, "second"); err != nil {
+	if _, err := s.StageEdit(id, 0, 3, "second", editRevisionForTest(s, id)); err != nil {
 		t.Fatal(err)
 	}
 	dest := filepath.Join(t.TempDir(), "copy.txt")
@@ -121,7 +126,7 @@ func TestStagedPreviewPreservesRuneBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	prepareEditSessionForTest(t, s, meta.FileID)
-	if _, err := s.StageEdit(meta.FileID, 0, 2, "è"+strings.Repeat("x", stagedPreviewBytes-3)+"😀"); err != nil {
+	if _, err := s.StageEdit(meta.FileID, 0, 2, "è"+strings.Repeat("x", stagedPreviewBytes-3)+"😀", editRevisionForTest(s, meta.FileID)); err != nil {
 		t.Fatal(err)
 	}
 	edits, err := s.GetStagedEdits(meta.FileID)
@@ -140,7 +145,7 @@ func TestStagedEditAndDiffWindowsAdvanceAcrossSplitRunes(t *testing.T) {
 	}
 	id := meta.FileID
 	prepareEditSessionForTest(t, s, id)
-	if _, err := s.StageEdit(id, 0, 1, "O"); err != nil {
+	if _, err := s.StageEdit(id, 0, 1, "O", editRevisionForTest(s, id)); err != nil {
 		t.Fatal(err)
 	}
 	for _, size := range []int{4, 5, 6, 7} {
@@ -181,7 +186,7 @@ func TestDiffWindowRetainsDeletionsAtPageEdges(t *testing.T) {
 				t.Fatal(err)
 			}
 			prepareEditSessionForTest(t, s, meta.FileID)
-			if _, err := s.StageEdit(meta.FileID, int64(test.start), int64(test.end-test.start), ""); err != nil {
+			if _, err := s.StageEdit(meta.FileID, int64(test.start), int64(test.end-test.start), "", editRevisionForTest(s, meta.FileID)); err != nil {
 				t.Fatal(err)
 			}
 			var before, after strings.Builder

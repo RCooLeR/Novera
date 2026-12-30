@@ -62,7 +62,7 @@ func (d *FileDocument) ScanLineIndex(ctx context.Context, report func(int64), co
 	}
 	defer f.Close()
 	reader := &indexProgressReader{reader: io.NewSectionReader(f, 0, d.size), report: report}
-	index := lineindex.New(d.idx.EveryLines)
+	index := lineindex.NewForSize(d.size)
 	if err := index.BuildWithEncoding(ctx, reader, d.meta.Encoding); err != nil {
 		return err
 	}

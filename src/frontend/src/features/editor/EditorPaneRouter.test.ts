@@ -25,6 +25,7 @@ interface Model {
   text: string;
   language: string;
   getEOL: () => string;
+  getLineCount: () => number;
   pushEOL: (sequence: number) => void;
   getFullModelRange: () => object;
   dispose: () => void;
@@ -57,7 +58,7 @@ function createEditor(container: HTMLElement, { model, readOnly }: { model: Mode
     restoreViewState: (view?: { position: number }) => {
       if (view) input.setSelectionRange(view.position, view.position);
     },
-    addCommand: vi.fn(),
+    addAction: vi.fn(() => ({ dispose: vi.fn() })),
     updateOptions: vi.fn((options: { readOnly?: boolean }) => { input.readOnly = Boolean(options.readOnly); }),
     pushUndoStop: vi.fn(),
     executeEdits: (_source: string, edits: { text: string }[]) => edit(edits[0].text),
@@ -96,6 +97,7 @@ const monaco = {
       const model = {
         uri, text: text.replace(/\r\n|\r|\n/g, eol), language,
         getEOL: () => eol,
+        getLineCount: () => model.text.split("\n").length,
         pushEOL: (sequence: number) => {
           eol = sequence ? "\r\n" : "\n";
           model.text = model.text.replace(/\r\n|\r|\n/g, eol);
@@ -319,4 +321,43 @@ describe("Monaco tab models", () => {
     expect(useStore.getState().tabs[0].savedContent).toBe("Saved");
     expect(model.dispose).toHaveBeenCalledOnce();
   });
+});
+
+it("replaces the undo baseline for clean external refreshes while retaining the visible caret", async () => {
+  const tab = file(1, "growing.log", "original text", "plaintext");
+  await updateTabs(1, [tab], tab);
+  input().setSelectionRange(3, 3);
+  const reset = vi.spyOn(activeEditor!, "setValue");
+  const execute = vi.spyOn(activeEditor!, "executeEdits");
+  const refreshed = { ...tab, content: "replacement text", savedContent: "replacement text", revision: "2", sourceVersion: 1 };
+  await updateTabs(1, [refreshed], refreshed);
+  expect(reset).toHaveBeenCalledWith("replacement text");
+  expect(execute).not.toHaveBeenCalled();
+  expect(input().selectionStart).toBe(3);
+});
+
+it("shows a missing-file recovery action without losing the only editor copy", async () => {
+  const recreateMissingTab = vi.fn(async () => ({ ok: true as const, outcome: "saved" as const, submittedContent: "preserved" }));
+  useStore.setState({ recreateMissingTab });
+  const missing = { ...file(1, "notes.txt", "preserved"), missingOnDisk: true, staleOnDisk: true };
+  await updateTabs(1, [missing], missing);
+  expect(host.textContent).toContain("unsaved until it is recreated");
+  const recreate = Array.from(host.querySelectorAll("button")).find((button) => button.textContent === "Recreate file")!;
+  await act(async () => recreate.click());
+  expect(recreateMissingTab).toHaveBeenCalledExactlyOnceWith("notes.txt");
+  expect(input().value).toBe("preserved");
+});
+
+it("releases the save action on each editor remount", async () => {
+  const first = file(900, "first.txt", "first");
+  const second = file(901, "second.txt", "second");
+  await updateTabs(1, [first, second], first);
+  const action = activeEditor!.addAction;
+  const disposable = action.mock.results[0].value;
+  expect(action).toHaveBeenCalledOnce();
+  await updateTabs(1, [first, second], second);
+  expect(disposable.dispose).toHaveBeenCalledOnce();
+  const next = activeEditor!.addAction.mock.results[0].value;
+  await updateTabs(1, [], second);
+  expect(next.dispose).toHaveBeenCalledOnce();
 });

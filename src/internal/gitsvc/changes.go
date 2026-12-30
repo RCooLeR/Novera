@@ -1,6 +1,9 @@
 package gitsvc
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // Stage adds a path to the index.
 func (s *Service) Stage(rel string) (Status, error) { return s.fileAction(rel, "stage") }
@@ -15,10 +18,13 @@ func (s *Service) StageAll() (Status, error) {
 	if err := s.requireRepositoryRoot(root); err != nil {
 		return Status{}, err
 	}
+	if err := s.checkIndexChange(root, ""); err != nil {
+		return Status{}, err
+	}
 	if err := s.gitRunAt(root, mutationTimeout, "add", "-A", "--", ".", ":(top,exclude).novera"); err != nil {
 		return Status{}, err
 	}
-	return s.statusAt(root)
+	return s.statusAfterIndexChange(root), nil
 }
 
 func (s *Service) fileAction(rel, action string) (Status, error) {
@@ -28,6 +34,9 @@ func (s *Service) fileAction(rel, action string) (Status, error) {
 	}
 	clean, err := cleanRelPath(rel)
 	if err != nil {
+		return Status{}, err
+	}
+	if err := s.checkIndexChange(root, clean); err != nil {
 		return Status{}, err
 	}
 	switch action {
@@ -41,7 +50,41 @@ func (s *Service) fileAction(rel, action string) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	return s.statusAt(root)
+	return s.statusAfterIndexChange(root), nil
+}
+
+// The index write already succeeded. A failed follow-up read invalidates
+// the snapshot and must not suggest repeating the mutation.
+func (s *Service) statusAfterIndexChange(root gitWorkspace) Status {
+	status, err := s.statusAt(root)
+	if err != nil {
+		return Status{Message: "Git index updated. Could not refresh status: " + err.Error()}
+	}
+	return status
+}
+
+func (s *Service) checkIndexChange(root gitWorkspace, path string) error {
+	// Use Git's literal path matching for directories too. Adding a directory
+	// would otherwise resolve all conflicts below it without a review.
+	args := []string{"ls-files", "--unmerged", "-z", "--"}
+	if path != "" {
+		args = append(args, path)
+	}
+	unmerged, err := s.gitAt(root, statusTimeout, args...)
+	if err != nil {
+		return fmt.Errorf("check for Git conflicts: %w", err)
+	}
+	if unmerged != "" {
+		return errors.New("Resolve Git conflicts in Terminal before changing these staged files.")
+	}
+	hooked, err := s.hasHooks(root, "post-index-change")
+	if err != nil {
+		return err
+	}
+	if hooked {
+		return errors.New("This repository uses Git index hooks. Stage or unstage in Terminal to run them.")
+	}
+	return nil
 }
 
 func (s *Service) unstageAt(root gitWorkspace, path string) error {

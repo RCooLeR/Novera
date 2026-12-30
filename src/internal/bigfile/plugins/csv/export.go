@@ -79,7 +79,7 @@ func ExportJSONL(ctx context.Context, r io.Reader, w io.Writer, opts JSONLOption
 	}
 	reader, err := newBoundedCSVReader(ctx, br, csvReaderConfig{
 		Delimiter: opts.Delimiter, MaxRecordBytes: opts.MaxRecordBytes,
-		FieldsPerRecord: 0, LazyQuotes: false, StrictLines: true,
+		FieldsPerRecord: 0, LazyQuotes: false, StrictLines: true, PreserveQuotedCRLF: true,
 	})
 	if err != nil {
 		return ExportSummary{}, err
@@ -217,6 +217,12 @@ func ExportJSONLFile(ctx context.Context, srcPath, dstPath string, opts JSONLOpt
 func jsonlColumnKeys(header []string, unique bool) ([]string, error) {
 	keys := make([]string, len(header))
 	seen := make(map[string]int, len(header))
+	reserved := make(map[string]bool, len(header))
+	for _, key := range header {
+		if strings.TrimSpace(key) != "" {
+			reserved[key] = true
+		}
+	}
 	next := make(map[string]int)
 	for i := range header {
 		key := header[i]
@@ -228,12 +234,14 @@ func jsonlColumnKeys(header []string, unique bool) ([]string, error) {
 		}
 		if unique {
 			base := key
+			generated := strings.TrimSpace(header[i]) == ""
 			for {
-				if _, exists := seen[key]; !exists {
+				if _, exists := seen[key]; !exists && (!generated || !reserved[key]) {
 					break
 				}
 				next[base]++
 				key = fmt.Sprintf("%s_%d", base, next[base]+1)
+				generated = true
 			}
 		}
 		if previous, exists := seen[key]; exists {

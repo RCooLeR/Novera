@@ -55,6 +55,9 @@ ManifestDPIAware true
 !ifndef NOVERA_ICON
     !define NOVERA_ICON "..\..\..\..\bin\desktop\icon.ico"
 !endif
+!ifndef NOVERA_NOTICES_DIR
+    !define NOVERA_NOTICES_DIR "${__FILEDIR__}\..\..\..\frontend\dist"
+!endif
 !define MUI_ICON "${NOVERA_ICON}"
 !define MUI_UNICON "${NOVERA_ICON}"
 # !define MUI_WELCOMEFINISHPAGE_BITMAP "resources\leftimage.bmp" #Include this to add a bitmap on the left side of the Welcome Page. Must be a size of 164x314
@@ -216,6 +219,15 @@ Section
     ${EndIf}
 
     Call PublishExecutable
+    SetOutPath "$INSTDIR"
+    ClearErrors
+    File "/oname=THIRD-PARTY-NOTICES.txt" "${NOVERA_NOTICES_DIR}\THIRD-PARTY-NOTICES.txt"
+    File "/oname=THIRD-PARTY-INVENTORY.json" "${NOVERA_NOTICES_DIR}\THIRD-PARTY-INVENTORY.json"
+    ${If} ${Errors}
+        MessageBox MB_OK|MB_ICONSTOP "Setup could not write the dependency notices. Check access and run setup again." /SD IDOK
+        SetErrorLevel 68
+        Abort
+    ${EndIf}
     ClearErrors
     !insertmacro wails.writeUninstaller
     ${If} ${Errors}
@@ -280,6 +292,8 @@ Section "uninstall"
         Abort
     ${EndIf}
 
+    Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
+    Delete "$INSTDIR\THIRD-PARTY-INVENTORY.json"
     Delete "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk"
     Delete "$DESKTOP\${INFO_PRODUCTNAME}.lnk"
 

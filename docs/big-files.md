@@ -7,12 +7,12 @@ bridge rather than whole-file content. Practical limits still depend on the
 operation, record and line structure, filesystem, address space, available
 memory, and free disk space; Novera does not promise support for every file size.
 
-The engine was historically ported from a project named Quarry and lives under
-[src/internal/bigfile/](../src/internal/bigfile/). The reviewed tree does not
-identify a verifiable upstream repository, revision, or license for that port.
-That provenance must be added
-before public distribution; this document intentionally does not substitute a
-generic or guessed link.
+The engine in [src/internal/bigfile/](../src/internal/bigfile/) and parts of
+the renderer were ported from Quarry. Novera commit `5485a49fc22a` introduced
+the port and `70e34eafc59f` synchronized further changes. These commits
+identify the code in Novera. The original Quarry revisions, redistribution
+rights and applicable notices still need confirmation before distribution.
+The Go and npm dependency inventory does not cover this source port.
 
 ## How files are routed
 
@@ -39,8 +39,9 @@ Features:
   files. The gutter marks estimates with `≈`. Jumping to a distant line can
   take several bounded scans. Resume the lookup to continue from its last
   position. If indexing fails, use the retry control in the viewer.
-- **In-file search** — find next/previous with regex and match-case, encoding
-  aware, time-bounded.
+- **In-file search** supports case-insensitive Unicode literals in UTF-8
+  within the bounded regex limits. Other encodings may require Match case
+  for non-ASCII searches.
 - **Go to** line number, `0x` byte offset, or percent.
 - **Viewer encoding** shows the automatic guess and confidence. Choose
   UTF-8, UTF-16LE, UTF-16BE, Windows-1251 or Windows-1252 for reading and
@@ -70,10 +71,9 @@ boundaries, and dense searches observe cancellation between matches.
 
 Backward regex search still evaluates non-overlapping matches within each read
 window. Repeated overlapping candidates can therefore produce different
-offsets when chunk alignment changes; reverse results are not guaranteed to be
-the exact reverse of a complete forward scan. The
-[2026-09-20 analysis](project-analysis-2026-09-20.md#remaining-findings-and-prioritized-follow-up)
-contains a reproduction and the required semantic/performance follow-up.
+offsets when chunk alignment changes. For example, searching for `aa` in a
+long run of `a` characters can pair the same characters differently at a
+window boundary. Use a forward scan for a consistent non-overlapping sequence.
 
 ### Text-window contract
 
@@ -100,19 +100,19 @@ followed by a sliced long line.
 
 ### Retained-source and index-cache checks
 
-Primary window rendering validates the retained document before and after the
-window is built. Bounded document reads also validate the retained descriptor
-and current pathname identity, size, and modification time before and after I/O.
-If either check detects a source change, the document clears its chunk cache and
-returns `ErrSourceChanged` instead of returning a mixed cached/fresh window.
+Window reads check the open file and pathname before and after I/O. When
+a log grows, the viewer can retry a read within the original size after
+checking the same file identity and a sample of up to 64 KiB at the start.
+That retry bypasses cached chunks and line anchors. The sample cannot rule
+out edits elsewhere in the file. Search, editing and exports still require
+the original source version. Follow retries a transient change on the next
+poll and stops after four consecutive source-change failures.
 
-Persistent sparse line-index anchors are restored only when path, size,
-modification time, stride, completion state, snapshot bounds, and a full-source
-SHA-256 digest match. The full-digest computation is synchronized. For sources
-above the synchronous-open threshold, digesting and cache hydration are deferred
-to `StartIndexing` rather than blocking `OpenFile`; the retained source is
-revalidated before the owned snapshot is installed. This rejects a same-size
-middle rewrite with restored modification time for index-cache reuse.
+Files up to 16 MiB can reuse saved line indexes after the path, size,
+modification time, stride, completion state, bounds and full SHA-256 digest
+match. Larger files build their indexes in memory as the scan progresses
+and skip persistent index reads and writes. Long lines get additional byte
+anchors within the same limit of 250,000 anchors.
 
 External-modification inspection does more than compare path metadata. It opens
 the current path as a regular file, reads the bounded metadata sample, and then
@@ -143,7 +143,10 @@ the current text before moving through the edited file. **Done** returns
 to the original file. Use **Compare the last edited window** to inspect
 both versions, or **Resume** to return to the most recent edit.
 
-Edits are **staged** in a bounded piece table. The editor exposes **Save as
+Edits are **staged** in a bounded piece table. The limit is 4,096 changed
+regions. Repeatedly editing the same region no longer consumes a history
+entry for every typing pause. Each change must match the revision shown in
+the editor. The editor exposes **Save as
 copy** (`SaveCopyViaDialog`), which asks the native save dialog for the
 destination and streams the edited file to a new atomic output while leaving
 the source untouched. The dialog approval binds the exact file generation,
@@ -153,6 +156,9 @@ A saved copy marks its revision clean. The viewer keeps staged edits
 available until discard or release.
 
 If another program changes the source, saving a complete copy is blocked.
+After a window reload, the recovered edits banner is available even on
+Welcome. Reopen an unchanged source to resume, or copy the edits from the
+banner if the file is missing or changed. Quitting Novera loses these edits.
 Use **Recover staged edits** to copy surviving replacements in UTF-8 pages
 of up to 64 KiB. **Copy with offsets** includes the original half-open byte
 range and replacement text as JSON. A deletion has an empty replacement.
@@ -191,11 +197,42 @@ The panel limits the number of columns, warnings, profiles and tables shown
 at once. Check the delimiter and header before exporting. A mask can leave
 identifying information, including email domains or repeated values.
 
+CSV profiles and header-aware exports count data rows. **Keep columns** and
+**Add column** count every record, including the header. A plus sign beside
+a distinct count marks a lower bound. The schema keeps leading-zero
+identifiers as text. Review inferred types before importing.
+
+JSONL and MySQL exports preserve embedded CRLF in quoted cells. MySQL uses
+UTF-8 hex literals for text so backslash handling does not change the value.
+CSV rewrites can normalize embedded CRLF to LF.
+
+### Choosing a tool for a dump
+
+| Source | Supported operation | Limits |
+| --- | --- | --- |
+| MySQL | The large-file analyzer recognizes the standard three-comment `CREATE ALGORITHM`, `DEFINER`, `VIEW` sequence. Lint counts the definer. | The sequence must fit in 16 KiB. A view is excluded from table slices. The separate workspace splitter can reject executable view definitions. |
+| MariaDB | The large-file analyzer recognizes supported sandbox headers and table statements. | Custom delimiters, procedures and other executable directives may stop analysis. |
+| PostgreSQL | Workspace extraction and splitting recognize matching `\restrict` and `\unrestrict` lines, text `COPY` blocks and supported table indexes. Use qualified names when schemas share a table name. | The large-file analyzer recognizes paired restriction lines but does not parse arbitrary client commands or `COPY` data. Use the workspace tools for text `COPY`. |
+| SQLite | Open the database through the read-only database panel. FTS5 and R*Tree tables can be queried. | A database in WAL mode needs its complete file set or a consistent standalone backup. The dump tools do not run SQLite shell scripts. |
+
+The large-file fixture tool takes the first requested rows per table from
+`INSERT … VALUES` and `REPLACE … VALUES` statements. It checks each sampled
+statement through its end, even when the statement exceeds 8 MiB. The prefix
+through the last requested row must fit within 8 MiB. If it does not fit,
+export smaller batches and retry. Unsupported forms such as an upsert suffix
+stop the export. Statements after the quota are not sampled.
+
+Fixtures may omit parent rows. They preserve `REPLACE`, which can overwrite
+existing rows. Review the SQL and test it against a disposable database.
+
 SQL analysis accepts up to 10,000 tables and 1,000,000 statement regions.
 Use a single UTF-8 database dump. Client scripts, stored routines, custom
 delimiters and unsupported executable comments can stop the whole analysis.
 Extracts, splits and fixtures carry a warning in SQL comments. They omit
 session state, later indexes, ALTER statements, triggers and routines.
+Inspect warnings about skipped UPDATE, DELETE and TRUNCATE statements.
+Use the exact table name and qualifier shown in the analysis. Ambiguous
+selection labels stop the export.
 Restore the original client encoding, time zone, SQL mode and constraint
 settings before importing. Table character sets alone cannot tell you the
 encoding of the statements. Fixtures contain real rows.
@@ -212,12 +249,12 @@ crash on another platform can still leave a file beside the destination as
 in all instances before inspecting these files. Their contents may be
 incomplete and can include sensitive source data.
 
-"Streaming" describes source acquisition, not a universal constant-memory
-guarantee. Exact deduplication uses a bounded in-memory key set: the default
-ceiling is 250,000 distinct records and 128 MiB of retained key data, callers
-cannot raise it above 1,000,000 records or 256 MiB, and the transform fails
-without publishing an output if either limit is reached. There is currently no
-disk-spill mode. Other transforms can retain record- or batch-sized state and
+The viewer streams the input. Deduplication keeps up to 1,000,000 distinct
+keys or 256 MiB of key data in memory. Exceeding either limit stops the
+export before publication. CSV to MySQL aims for INSERT statements of
+about 1 MiB. A larger row can use its own statement within the hard size
+limit. Check the destination server's packet limit before importing.
+Other transforms can retain record- or batch-sized state and
 all output operations need free space for an operation-owned temporary file
 plus the final artifact.
 
@@ -276,25 +313,20 @@ hit still requires reading the source to verify its contents.
 
 ## State location and legacy migration
 
-New large-file settings, diagnostic logs, and central line-index caches live in
+When enabled, persistent line-index caches live in
 the OS user configuration directory under `Novera/bigfile`. Set
 `NOVERA_BIGFILE_HOME` only when an explicit portable/test location is required.
 That override is the sole destination for new state. To keep an explicit
 location isolated, setting it disables implicit `~/.quarry` discovery; set
 `QUARRY_HOME` as well when a specific legacy directory should be imported.
 
-Older builds used `QUARRY_HOME` or `~/.quarry`. If canonical Novera state is
-missing, the engine treats those locations as read-only migration input:
-
-- parseable settings are sanitized and atomically copied forward once;
-- at most the bounded recent portion of the legacy log is imported;
-- a legacy line-index cache is republished only when its cache version, source
-  path/size/mtime, bounded sample hash, and completed flag match;
-- an already-present canonical file wins, and Novera serializes migration with
-  its own in-process settings/log writers; and
-- malformed settings/caches are preserved and not imported, symlinked or other
-  non-regular settings/log inputs are rejected, and malformed log lines are
-  skipped when diagnostics are read.
+Older builds used `QUARRY_HOME` or `~/.quarry`. The desktop app can read
+eligible legacy indexes from those locations. It does not migrate settings
+from an earlier standalone large-file engine.
+A legacy line-index cache is reused only when its version, source path,
+size, modification time, bounded sample hash and completed flag match.
+The desktop viewer does not produce a separate large-file diagnostic log
+or import an old log.
 
 Novera leaves legacy `.quarry.*` recovery files untouched. The application
 does not discover or open them for recovery and has no controls to resume,

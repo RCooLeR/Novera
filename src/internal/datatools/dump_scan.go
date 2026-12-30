@@ -17,16 +17,20 @@ import (
 // Analysis, SQL extraction and CSV export must agree about statement ownership.
 // Retain only a prefix in analysis mode. COPY payloads stay opaque to the lexer.
 type dumpScanner struct {
-	ctx        context.Context
-	br         *bufio.Reader
-	offset     int64
-	prefixOnly bool
-	seenTable  bool
-	seenUse    bool
+	ctx          context.Context
+	br           *bufio.Reader
+	offset       int64
+	prefixOnly   bool
+	seenTable    bool
+	seenUse      bool
+	lineStart    bool
+	seenSQL      bool
+	restriction  string
+	unrestricted bool
 }
 
 func newDumpScanner(ctx context.Context, r io.Reader, prefixOnly bool) *dumpScanner {
-	return &dumpScanner{ctx: ctx, br: bufio.NewReaderSize(transform.NewReader(r, encoding.UTF8Validator), 64<<10), prefixOnly: prefixOnly}
+	return &dumpScanner{ctx: ctx, br: bufio.NewReaderSize(transform.NewReader(r, encoding.UTF8Validator), 64<<10), prefixOnly: prefixOnly, lineStart: true}
 }
 
 type dumpStatement struct {
@@ -38,8 +42,15 @@ func (d *dumpScanner) next() (dumpStatement, error) {
 	var stmt dumpStatement
 	text, start, err := d.readStatement()
 	if text == "" {
+		if err == io.EOF && d.restriction != "" && !d.unrestricted {
+			return stmt, errors.New("missing pg_dump unrestrict command")
+		}
 		return stmt, err
 	}
+	if d.unrestricted {
+		return stmt, fmt.Errorf("SQL after pg_dump unrestrict at byte %d", start)
+	}
+	d.seenSQL = true
 	stmt.text, stmt.start = text, start
 	if e := stmt.classify(); e != nil {
 		return stmt, fmt.Errorf("at byte %d: %w", start, e)
@@ -59,7 +70,7 @@ func (d *dumpScanner) next() (dumpStatement, error) {
 func (d *dumpScanner) readStatement() (string, int64, error) {
 	var statement strings.Builder
 	var quote byte
-	var block, line, escape bool
+	var block, line, escape, mysqlIdentifier, escapedQuote bool
 	var start int64
 	for {
 		if d.offset%4096 == 0 {
@@ -75,6 +86,8 @@ func (d *dumpScanner) readStatement() (string, int64, error) {
 			return "", 0, err
 		}
 		d.offset++
+		lineStart := d.lineStart
+		d.lineStart = c == '\n'
 		if c == 0 {
 			return "", 0, errors.New("SQL tools require UTF-8 text without NUL bytes")
 		}
@@ -88,6 +101,7 @@ func (d *dumpScanner) readStatement() (string, int64, error) {
 			if tail, _ := d.br.Peek(2); string(tail) == "\xbb\xbf" {
 				d.br.Discard(2)
 				d.offset += 2
+				d.lineStart = true
 				continue
 			}
 		}
@@ -124,12 +138,22 @@ func (d *dumpScanner) readStatement() (string, int64, error) {
 				continue
 			}
 		} else if quote != 0 {
+			if escapedQuote && c == ';' {
+				return "", 0, fmt.Errorf("ambiguous statement boundary after escaped quote at byte %d", d.offset-1)
+			}
 			if escape {
+				escapedQuote = escapedQuote || c == quote
 				escape = false
 			} else if c == '\\' && quote == '\'' {
+				// A backslash may be literal in SQLite and PostgreSQL. Never
+				// guess whether the following quote ends this statement.
+				if !mysqlIdentifier || d.restriction != "" {
+					return "", 0, fmt.Errorf("ambiguous string escape at byte %d; use a backtick-quoted MySQL dump or PostgreSQL text COPY", d.offset-1)
+				}
 				escape = true
 			} else if c == quote {
 				quote = 0
+				escapedQuote = false
 			}
 		} else {
 			switch {
@@ -165,6 +189,14 @@ func (d *dumpScanner) readStatement() (string, int64, error) {
 				c = '*'
 			case c == '\'' || c == '"' || c == '`':
 				quote = c
+				if c == '`' {
+					mysqlIdentifier = true
+				}
+			case c == '\\' && lineStart && statement.Len() == 0:
+				if err := d.readRestriction(); err != nil {
+					return "", 0, err
+				}
+				continue
 			case c == '\\' || c == '$' && (next == '$' || d.dollarQuote()):
 				return "", 0, fmt.Errorf("unsupported SQL client command or dollar quote at byte %d", d.offset-1)
 			case statement.Len() == 0 && (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';'):
@@ -184,6 +216,41 @@ func (d *dumpScanner) readStatement() (string, int64, error) {
 			return statement.String(), start, nil
 		}
 	}
+}
+
+var restrictionLine = regexp.MustCompile("^(restrict|unrestrict)[ \\t]+([A-Za-z0-9]{1,512})[ \\t]*(?:\\r?\\n)?$")
+
+func writeRestriction(w io.Writer, command, key string) error {
+	if key == "" {
+		return nil
+	}
+	return writeAll(w, []byte("\\"+command+" "+key+"\n"))
+}
+
+// Only recognize one matched pair around the whole dump. Extract and split
+// restore these guards around each table, never copying arbitrary commands.
+func (d *dumpScanner) readRestriction() error {
+	start := d.offset - 1
+	line, err := readBoundedSQLLine(d.ctx, d.br, 1024)
+	d.offset += int64(len(line))
+	if err != nil && err != io.EOF {
+		return err
+	}
+	d.lineStart = true
+	match := restrictionLine.FindSubmatch(line)
+	if match != nil && !d.unrestricted {
+		key := string(match[2])
+		if string(match[1]) == "restrict" {
+			if !d.seenSQL && d.restriction == "" {
+				d.restriction = key
+				return nil
+			}
+		} else if key == d.restriction {
+			d.unrestricted = true
+			return nil
+		}
+	}
+	return fmt.Errorf("unsupported SQL client command or invalid pg_dump restriction at byte %d", start)
 }
 
 func (d *dumpScanner) dollarQuote() bool {
@@ -206,14 +273,14 @@ func (d *dumpScanner) checkDirective() error {
 	end := strings.Index(string(peek), "*/")
 	if end >= 0 {
 		directive := strings.ToUpper(string(peek[:end]))
-		if safeDumpDirective.MatchString(directive) && !strings.Contains(directive, "NO_BACKSLASH_ESCAPES") && !strings.Contains(directive, ";") {
+		if (safeDumpDirective.MatchString(directive) || cleanupKeys.MatchString("/"+directive+"*/;")) && !strings.Contains(directive, "NO_BACKSLASH_ESCAPES") && !strings.Contains(directive, ";") {
 			return nil
 		}
 	}
-	return errors.New("unsupported executable SQL comment")
+	return fmt.Errorf("unsupported executable SQL comment at byte %d", d.offset-1)
 }
 
-var safeDumpDirective = regexp.MustCompile("^(?:\\*![0-9]*\\s+(?:SET\\s+|ALTER\\s+TABLE\\s+)|\\*(?:M)?!999999\\\\- ENABLE THE SANDBOX MODE\\s*$)")
+var safeDumpDirective = regexp.MustCompile("^(?:\\*![0-9]*\\s+SET\\s+|\\*(?:M)?!999999\\\\- ENABLE THE SANDBOX MODE\\s*$)")
 
 func (d *dumpScanner) copyRows(table string, visit func([]byte, bool) error) error {
 	for header := true; ; header = false {
@@ -238,6 +305,7 @@ func (d *dumpScanner) copyRows(table string, visit func([]byte, bool) error) err
 				}
 			}
 			if end {
+				d.lineStart = true
 				return nil
 			}
 		}
@@ -249,8 +317,9 @@ func (d *dumpScanner) copyRows(table string, visit func([]byte, bool) error) err
 
 var (
 	dumpSessionChange    = regexp.MustCompile("(?i)^(?:USE\\b|SET\\s+(?:(?:LOCAL|SESSION)\\s+)?SEARCH_PATH\\b)")
-	dumpPrefix           = regexp.MustCompile("(?is)^(CREATE\\s+(?:TEMPORARY\\s+)?TABLE(?:\\s+IF\\s+NOT\\s+EXISTS)?|INSERT\\s+(?:IGNORE\\s+)?INTO|COPY|ALTER\\s+TABLE(?:\\s+ONLY)?|CREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+(?:\\w+|\"[^\"]+\"|\x60[^\x60]+\x60)\\s+ON)\\s+")
-	unsupportedPrefix    = regexp.MustCompile("(?is)^(?:INSERT|REPLACE|COPY|DELIMITER|DO|WITH|CREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:TABLE|TRIGGER|PROCEDURE|FUNCTION|DEFINER|RULE|EVENT)|ALTER\\s+TABLE)\\b")
+	dumpPrefix           = regexp.MustCompile("(?is)^(CREATE\\s+(?:(?:UNLOGGED|TEMP|(?:(?:LOCAL|GLOBAL)\\s+)?TEMPORARY)\\s+)?TABLE(?:\\s+IF\\s+NOT\\s+EXISTS)?|INSERT\\s+(?:IGNORE\\s+)?INTO|COPY|ALTER\\s+TABLE(?:\\s+IF\\s+EXISTS)?(?:\\s+ONLY)?|CREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+(?:\\w+|\"[^\"]+\"|\x60[^\x60]+\x60)\\s+ON(?:\\s+ONLY)?)\\s+")
+	unsupportedPrefix    = regexp.MustCompile("(?is)^(?:INSERT|REPLACE|COPY|DELIMITER|DO|WITH|CREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:(?:\\w+\\s+)*(?:TABLE|INDEX)|TRIGGER|PROCEDURE|FUNCTION|DEFINER|RULE|EVENT)|ALTER\\s+TABLE)\\b")
+	indexMethod          = regexp.MustCompile("(?i)^USING\\s+[a-z_][a-z_0-9]*\\s*\\(")
 	dumpIdentifier       = regexp.MustCompile("^(?:[\\pL\\pN_$]+|\"(?:[^\"]|\"\")+\"|\x60(?:[^\x60]|\x60\x60)+\x60)")
 	simpleDumpIdentifier = regexp.MustCompile("^[\\pL\\pN_$]+$")
 )
@@ -328,6 +397,9 @@ func (s *dumpStatement) classify() error {
 	case "CREATE":
 		if strings.Contains(strings.ToUpper(prefix), "INDEX") {
 			s.kind = "index"
+			if indexMethod.MatchString(s.suffix) {
+				break
+			}
 		} else {
 			s.kind = "create"
 		}

@@ -124,6 +124,7 @@ type compoundPrefixDetector struct {
 	definerHazard bool
 	useDatabase   bool
 	externalDDL   bool
+	changes       DataChanges
 }
 
 func (d *compoundPrefixDetector) Step(c byte) bool {
@@ -169,6 +170,16 @@ func (d *compoundPrefixDetector) finishToken() bool {
 			d.stage = 2
 		case "use":
 			d.useDatabase = true
+			d.stage = 3
+		case "update", "delete", "truncate":
+			switch token {
+			case "update":
+				d.changes = updateRows
+			case "delete":
+				d.changes = deleteRows
+			case "truncate":
+				d.changes = truncateTable
+			}
 			d.stage = 3
 		case "declare", "copy", "do", "if", "loop", "while", "for", "repeat":
 			return true

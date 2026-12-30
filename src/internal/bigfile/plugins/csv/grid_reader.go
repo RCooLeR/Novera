@@ -36,6 +36,7 @@ func NewGridReader(source io.Reader, delimiter rune, offset int64) (*GridReader,
 	}
 	r, err := newBoundedCSVReader(context.Background(), br, csvReaderConfig{
 		Delimiter: delimiter, FieldsPerRecord: -1, LazyQuotes: true, ReuseRecord: true,
+		RejectBareCR: true, RejectQuoteSuffix: true,
 	})
 	if err != nil {
 		return nil, err

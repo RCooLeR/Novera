@@ -20,6 +20,8 @@ type Session struct {
 	savedRevision uint64
 	table         *PieceTable
 	binding       *sourceBinding
+	liveChanges   int
+	resumeByte    int64
 }
 
 func NewSession(size int64, maxInsertedBytes int64) *Session {
@@ -53,6 +55,9 @@ func NewSessionWithLimits(size int64, limits Limits) (*Session, error) {
 func (s *Session) ApplyEdit(edit Edit) error {
 	if s == nil {
 		return errors.New("session is required")
+	}
+	if s.liveChanges != 0 {
+		return errors.New("cannot append undo history to a compacted viewer session")
 	}
 	if s.revision == ^uint64(0) {
 		return ErrSessionRevisionExhausted
@@ -173,7 +178,7 @@ func (s *Session) EditCount() int {
 	if s == nil {
 		return 0
 	}
-	return s.cursor
+	return s.cursor + s.liveChanges
 }
 
 // Revision is a monotonic identity for staged state. It changes after every
@@ -193,6 +198,16 @@ func (s *Session) ModifiedRanges() []Range {
 }
 
 func (s *Session) ActiveEdits() []Edit {
+	if s != nil && s.liveChanges > 0 {
+		edits := s.SourceMappedActiveEdits()
+		var delta int64
+		for i, e := range edits {
+			edits[i].Start += delta
+			edits[i].End += delta
+			delta += int64(len(e.Text)) - (e.End - e.Start)
+		}
+		return edits
+	}
 	if s == nil || s.cursor == 0 {
 		return nil
 	}
@@ -205,6 +220,13 @@ func (s *Session) ActiveEdits() []Edit {
 
 // SourceMappedActiveEdits returns active edits anchored to original source offsets for viewport rendering.
 func (s *Session) SourceMappedActiveEdits() []Edit {
+	if s != nil && s.liveChanges > 0 {
+		edits := make([]Edit, 0, s.liveChanges)
+		s.table.visitChanges(func(e Edit, _ int64) {
+			edits = append(edits, cloneEdit(e))
+		})
+		return edits
+	}
 	if s == nil || s.cursor == 0 {
 		return nil
 	}
@@ -314,7 +336,7 @@ func (s *Session) ReadRange(src document.ReaderAtSize, start int64, end int64) (
 }
 
 func (s *Session) HasEdits() bool {
-	return s != nil && s.cursor > 0
+	return s.EditCount() > 0
 }
 
 // MarkCopySaved records the exact revision published by the edit lease owner.
@@ -333,6 +355,9 @@ func (s *Session) ResumeByte() int64 {
 	if !s.HasEdits() {
 		return 0
 	}
+	if s.liveChanges > 0 {
+		return s.resumeByte
+	}
 	return s.history[s.cursor-1].Start
 }
 
@@ -347,6 +372,8 @@ func (s *Session) DiscardEdits() error {
 	}
 	s.history = nil
 	s.cursor = 0
+	s.liveChanges = 0
+	s.resumeByte = 0
 	s.table = NewPieceTable(s.originalSize)
 	s.table.setLimits(s.limits)
 	s.revision++

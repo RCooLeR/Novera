@@ -44,3 +44,25 @@ describe("verified action details", () => {
     expect(approvalIntentPages("a🚀x", 2)).toEqual(["a🚀", "x"]);
   });
 });
+
+it("marks default-ignorable characters, Hangul fillers, braille blank and nonstandard spaces", () => {
+  const points = [0xFE01, 0xE0101, 0x3164, 0x115F, 0x1160, 0xFFA0, 0x034F, 0x180B, 0x2800, 0x00A0, 0x3000];
+  for (const point of points) {
+    expect(visibleApprovalText(`a${String.fromCodePoint(point)}b`)).toBe(`a⟦U+${point.toString(16).toUpperCase().padStart(4, "0")}⟧b`);
+  }
+  expect(visibleApprovalText("ordinary space\n\ttab")).toBe("ordinary space\n\ttab");
+});
+
+it("shows the bound database identity and effective row limit while ignoring args.limit", () => {
+  const expiresAt = "2033-01-01T10:00:00Z";
+  const identity = { runId: "run", callId: "db", tool: "db_query", expiresAt };
+  const envelope = { version: 1, ...identity, workspaceRoot: "root", args: { connectionId: "id", sql: "SELECT 1", limit: 5 },
+    database: { name: "Test data", kind: "sqlite", rowLimit: 200 } };
+  const msg = { ...identity, id: "message", role: "tool" as const, content: "", intentDigest: "a".repeat(64), intent: JSON.stringify(envelope) };
+  expect(approvalReview(msg)?.fields).toEqual(expect.arrayContaining([
+    { label: "Database", value: "Test data" }, { label: "Database type", value: "sqlite" },
+    { label: "Connection", value: "id" }, { label: "SQL", value: "SELECT 1" }, { label: "Row limit", value: "200" },
+  ]));
+  expect(approvalReview(msg)?.fields).not.toContainEqual({ label: "Row limit", value: "5" });
+  expect(approvalReview({ ...msg, intent: JSON.stringify({ ...envelope, database: { name: "Test", kind: "sqlite", rowLimit: "5" } }) })).toBeNull();
+});

@@ -2,6 +2,7 @@ package csv
 
 import (
 	"context"
+	stdcsv "encoding/csv"
 	"errors"
 	"io"
 	"os"
@@ -9,6 +10,124 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestGridRejectsQuoteSuffixBeforeItCanMergeRows(t *testing.T) {
+	for _, input := range []string{
+		"id,name,qty\n1,\"Foo\" Inc,5\n2,plain,6\n3,\"Bar\",7\n",
+		"id,name,qty\r\n1,\"Foo\" Inc,5\r\n2,plain,6\r\n3,\"Bar\",7\r\n",
+	} {
+		for _, chunk := range []int{1, 7, len(input)} {
+			r, err := NewGridReader(&csvChunkReader{data: []byte(input), chunk: chunk}, ',', 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Read(); err != nil {
+				t.Fatal(err)
+			}
+			if row, err := r.Read(); !errors.Is(err, stdcsv.ErrQuote) || row != nil || !strings.Contains(err.Error(), "record 2") {
+				t.Fatalf("chunk %d: merged malformed row = %v, error = %v", chunk, row, err)
+			}
+		}
+	}
+	// Retain the intentional grid tolerance for quotes in unquoted fields,
+	// as well as valid escaped quotes and newlines in quoted fields.
+	r, err := NewGridReader(strings.NewReader("id,note\n1,bare\"quote\n2,\"line\nwith \"\"quotes\"\"\"\n"), ',', 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"note", "bare\"quote", "line\nwith \"quotes\""} {
+		row, err := r.Read()
+		if err != nil || len(row) != 2 || row[1] != want {
+			t.Fatalf("valid grid row = %v, error = %v, want %q", row, err, want)
+		}
+	}
+}
+
+type csvChunkReader struct {
+	data  []byte
+	chunk int
+}
+
+func (r *csvChunkReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[:min(len(r.data), r.chunk)])
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestGridRejectsBareCRSeparatorsAndPreservesQuotedCR(t *testing.T) {
+	for _, input := range []string{"a,b\r1,2\r3,4\r", "a,b\r1,2\n", "a,b\n1,2\r"} {
+		r, err := NewGridReader(strings.NewReader(input), ',', 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 4 {
+			_, err = r.Read()
+			if err != nil {
+				break
+			}
+		}
+		if err == nil || !strings.Contains(err.Error(), "bare carriage return") {
+			t.Fatalf("CR-only input error = %v", err)
+		}
+	}
+	r, err := NewGridReader(strings.NewReader("a,b\r\n1,\"two\rthree\"\r\n"), ',', 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Read(); err != nil {
+		t.Fatal(err)
+	}
+	row, err := r.Read()
+	if err != nil || row[1] != "two\rthree" {
+		t.Fatalf("quoted CR row=%v error=%v", row, err)
+	}
+}
+
+func TestStrictCSVReadersIgnoreOnlyTrailingMultiColumnBlankLines(t *testing.T) {
+	for _, ending := range []string{"\n", "\n\n\n", "\r\n\r\n"} {
+		input := "id,name\n1,Ada\n" + ending
+		r, err := NewTableReader(strings.NewReader(input), ',')
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if _, err := r.Read(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := r.Read(); !errors.Is(err, io.EOF) {
+			t.Fatalf("trailing lines error = %v", err)
+		}
+		if _, err := InferSchema(strings.NewReader(input), SchemaOptions{HasHeader: true}); err != nil {
+			t.Fatal(err)
+		}
+		var output strings.Builder
+		if _, err := ExportJSONL(t.Context(), strings.NewReader(input), &output, JSONLOptions{HasHeader: true}); err != nil || output.String() != "{\"id\":\"1\",\"name\":\"Ada\"}\n" {
+			t.Fatalf("JSONL = %q error=%v", output.String(), err)
+		}
+		if _, err := FilterRows(t.Context(), strings.NewReader(input), io.Discard, FilterOptions{HasHeader: true, Op: "nonempty"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, input := range []string{"a,b\n1,2\n\n3,4\n", "a,b\n\r\n1,2\n", "a,b\n1,2\n\n \n"} {
+		r, err := NewTableReader(strings.NewReader(input), ',')
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 5 {
+			_, err = r.Read()
+			if err != nil {
+				break
+			}
+		}
+		if err == nil || errors.Is(err, io.EOF) || !strings.Contains(err.Error(), "blank before another record") {
+			t.Fatalf("interior blank error = %v", err)
+		}
+	}
+}
 
 const malformedBareQuoteCSV = "id,name\n1,bad\"quote\n"
 

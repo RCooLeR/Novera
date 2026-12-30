@@ -481,7 +481,7 @@ func TestOpenFileContextCanceledDuringProgressClosesFile(t *testing.T) {
 	}
 }
 
-func TestOpenFileDefersHugeIndexCacheHydrationUntilExplicitIndexing(t *testing.T) {
+func TestOpenFileRebuildsHugeIndexInsteadOfWaitingForCacheValidation(t *testing.T) {
 	oldPersist := persistentIndexCacheEnabled()
 	SetPersistentIndexCache(true)
 	defer SetPersistentIndexCache(oldPersist)
@@ -527,6 +527,10 @@ func TestOpenFileDefersHugeIndexCacheHydrationUntilExplicitIndexing(t *testing.T
 		t.Fatal(err)
 	}
 
+	before, err := os.ReadFile(indexCachePath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
 	var stages []OpenStage
 	doc, err := OpenFileWithOptions(path, OpenOptions{
 		Progress: func(progress OpenProgress) {
@@ -552,11 +556,14 @@ func TestOpenFileDefersHugeIndexCacheHydrationUntilExplicitIndexing(t *testing.T
 	if err := doc.StartIndexing(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if progress := doc.IndexProgress(); !progress.Done || progress.Lines != 42 {
-		t.Fatalf("progress = %#v, want explicit indexing to hydrate cached done index", progress)
+	if progress := doc.IndexProgress(); !progress.Done || progress.Lines != 2 {
+		t.Fatalf("progress = %#v, want the actual scanned line count", progress)
 	}
-	if doc.indexSampleHash == "" {
-		t.Fatal("explicit indexing did not compute the deferred index-cache sample hash")
+	if doc.indexSampleHash != "" {
+		t.Fatal("large live scan computed an unusable cache fingerprint")
+	}
+	if after, err := os.ReadFile(indexCachePath(path)); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("large live scan disturbed existing cache: %v", err)
 	}
 }
 

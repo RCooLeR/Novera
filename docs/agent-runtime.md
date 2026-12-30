@@ -43,13 +43,35 @@ A decision expires and applies only to the matching call. A changed resource
 can invalidate the review. Expanding a tool outcome shows the bounded reply.
 An empty reply can be a successful result.
 
-Read-only workspace inspection runs automatically. The following actions are
-approval-gated:
+After you trust a folder, the Agent can read and search workspace files
+and send matching text to your provider without another prompt. File tools
+check each path component case-insensitively and reject links and protected
+names. The checks cover these groups.
+
+- Repository and configuration directories include `.git`, `.hg`, `.svn`,
+  `.ssh`, `.aws`, `.gnupg`, `.kube` and `.docker`.
+- Protected names include `.netrc`, `_netrc`, `.npmrc`, `.pypirc`,
+  `.git-credentials`, `.htpasswd`, `kubeconfig`, `wp-config.php`, `id_rsa`,
+  `id_dsa`, `id_ed25519` and `id_ecdsa`.
+- The checks also cover names starting with `.env`, `service-account.`
+  or `service-account-` and the names `credentials`, `secret` and
+  `secrets` with or without a dot extension.
+- Protected suffixes include `.env`, `.pem`, `.key`, `.p8`, `.p12`, `.pfx`,
+  `.ppk`, `.jks`, `.kdbx`, `.keystore`, `.tfstate`, `.tfvars` and
+  `.tfvars.json`. The checks also cover `.tfstate.` backups.
+
+These checks do not inspect file contents. Other files may contain secrets.
+Review the folder before trusting it. An approved shell command can access
+files outside these rules, and its output can go to the provider.
+
+The following actions need approval.
 
 - File mutations
 - Rollbacks
 - Shell commands
-- Sensitive database reads
+- Database connection listings, table and view listings, and queries. The
+  review identifies the selected SQLite profile and the result limit for
+  table listings and queries. Editing the profile invalidates that approval.
 - Outbound HTTP requests
 
 The HTTP request tool does not send cookies or stored credentials

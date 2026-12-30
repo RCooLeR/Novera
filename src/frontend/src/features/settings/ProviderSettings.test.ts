@@ -94,6 +94,27 @@ function chooseProvider(value: string) {
   });
 }
 
+it("trims pasted API keys before storing them", async () => {
+  mocks.setKey.mockResolvedValue(undefined);
+  await act(async () => root.render(createElement(SettingsView)));
+  await type("API key for saved destination", "  fixture-key  ");
+  await act(async () => input("API key for saved destination").closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+  expect(mocks.setKey.mock.calls[0]).toContain("fixture-key");
+});
+
+it.each(["Enter", "Escape", "backdrop"])("commits a focused number on %s", async (action) => {
+  useStore.setState({ settingsOpen: true });
+  await act(async () => root.render(createElement(SettingsModal)));
+  const field = input("Command timeout");
+  await act(async () => { field.focus(); field.value = "600"; });
+  await act(async () => {
+    if (action === "backdrop") host.querySelector(".modal-overlay")!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    else field.dispatchEvent(new KeyboardEvent("keydown", { key: action, bubbles: true }));
+  });
+  expect(mocks.save).toHaveBeenCalled();
+  expect(persisted.agent?.commandTimeoutSec).toBe(600);
+});
+
 it("uses a fresh provider draft and starts model discovery only against the saved endpoint", async () => {
   await act(async () => root.render(createElement(SettingsView)));
   expect(input("Model").list?.options[0].value).toBe("prior-model");
@@ -144,6 +165,24 @@ it("allows the draft to survive explicit removal of the current provider credent
   expect(button("Save AI settings").disabled).toBe(false);
 });
 
+it("explains an unavailable key's provider-switch block without deleting or detaching it", async () => {
+  persisted = { ...persisted, llm: { ...persisted.llm, apiKeyRef: "fixture-handle" } };
+  useStore.setState({ settings: persisted, llmAPIKeyStatus: "unavailable", llmAPIKeyAvailable: false, llmAPIKeyStatusMessage: "Temporary credential access failure." });
+  await act(async () => root.render(createElement(SettingsView)));
+  await chooseProvider("ollama");
+  await type("Model", "synthetic-model");
+  expect(button("Save AI settings").disabled).toBe(true);
+  expect(host.textContent).toContain("Restore access and retry loading settings");
+  expect(host.textContent).toContain("No key was deleted or detached.");
+  expect(Array.from(host.querySelectorAll("button")).some((item) => item.textContent?.trim() === "Remove stored key")).toBe(false);
+  await act(async () => button("Save AI settings").click());
+  expect(mocks.save).not.toHaveBeenCalled();
+  expect(mocks.deleteKey).not.toHaveBeenCalled();
+  expect(mocks.setKey).not.toHaveBeenCalled();
+  expect(useStore.getState().settings?.llm.apiKeyRef).toBe("fixture-handle");
+  expect(persisted.llm.baseURL).toBe("https://prior.example/v1");
+});
+
 it("protects typed credentials and provider edits from X, Escape and backdrop dismissal", async () => {
   useStore.getState().openSettings();
   await act(async () => root.render(createElement(SettingsModal)));
@@ -160,6 +199,8 @@ it("protects typed credentials and provider edits from X, Escape and backdrop di
   await type("Model", "draft-model");
   await act(async () => { escape(); });
   expect(host.textContent).toContain("Discard unsaved AI settings?");
+  // The nested dialog owns Escape only after its focus lifecycle has run.
+  await vi.waitFor(() => expect(document.activeElement).toBe(button("Cancel")));
   await act(async () => { escape(); });
   expect(host.textContent).not.toContain("Discard unsaved AI settings?");
   expect(input("Model").value).toBe("draft-model");
@@ -219,6 +260,19 @@ it("recovers the saved settings and drops stale models only after retry succeeds
   expect(mocks.save).not.toHaveBeenCalled();
 });
 
+it("keeps the conversation on settings retry unless the saved endpoint changed", async () => {
+  const chat = [{ id: "msg", role: "user" as const, content: "continue" }];
+  useStore.setState({ settingsError: "Locked", chat });
+  await useStore.getState().retrySettings();
+  expect(useStore.getState()).toMatchObject({ settingsError: null, chat });
+  useStore.setState({ settingsError: "Locked" });
+  persisted = { ...persisted, llm: { ...persisted.llm, baseURL: "https://other.example/v1" } };
+  await useStore.getState().retrySettings();
+  expect(useStore.getState().settingsError).toContain("Clear the assistant conversation");
+  expect(useStore.getState().settings?.llm.baseURL).toBe("https://prior.example/v1");
+  expect(useStore.getState().chat).toEqual(chat);
+});
+
 it("normalizes numeric fields without writing unchanged settings", async () => {
   persisted = { ...persisted, uiFontSize: 20, editor: { ...persisted.editor, fontSize: 28 } };
   useStore.setState({ settings: persisted });
@@ -247,4 +301,38 @@ it("confirms the full scope before backing up unreadable credentials and refresh
   expect(loadDbProfiles).toHaveBeenCalledOnce();
   expect(useStore.getState().credentialResetAvailable).toBe(false);
   expect(host.textContent).toContain("credentials-unreadable-fixture");
+});
+
+it("preserves a typed API key until it is explicitly saved or cleared before saving AI settings", async () => {
+  await act(async () => root.render(createElement(SettingsView)));
+  await type("Model", "new-model");
+  await type("API key for saved destination", "unsaved-input-fixture");
+  expect(button("Save AI settings").disabled).toBe(true);
+  expect(host.textContent).toContain("Save or clear the API key entry");
+  await act(async () => input("Model").closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+  expect(mocks.save).not.toHaveBeenCalled();
+  expect(input("API key for saved destination").value).toBe("unsaved-input-fixture");
+  expect(input("Model").value).toBe("new-model");
+  await act(async () => button("Clear API key entry").click());
+  expect(input("API key for saved destination").value).toBe("");
+  expect(button("Save AI settings").disabled).toBe(false);
+  await act(async () => button("Save AI settings").click());
+  expect(persisted.llm.model).toBe("new-model");
+});
+
+it("allows saving a model draft after explicitly saving its typed key", async () => {
+  mocks.setKey.mockImplementation(async () => {
+    persisted = { ...persisted, llm: { ...persisted.llm, apiKeyRef: "fixture-handle" } };
+  });
+  await act(async () => root.render(createElement(SettingsView)));
+  await type("Model", "new-model");
+  await type("API key for saved destination", "unsaved-input-fixture");
+  await act(async () => button("Save API key").click());
+  expect(mocks.setKey).toHaveBeenCalledExactlyOnceWith(expect.any(String), "unsaved-input-fixture");
+  expect(input("API key for saved destination").value).toBe("");
+  expect(input("Model").value).toBe("new-model");
+  expect(button("Save AI settings").disabled).toBe(false);
+  await act(async () => button("Save AI settings").click());
+  expect(persisted.llm.model).toBe("new-model");
+  expect(persisted.llm.apiKeyRef).toBe("fixture-handle");
 });

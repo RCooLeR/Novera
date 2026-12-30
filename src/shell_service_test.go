@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -265,5 +266,56 @@ func TestSafeMailtoUsesEscapedSpacesAndDropsAttachments(t *testing.T) {
 	}
 	if got := safeMailto(link); got != "mailto:support@example.test?subject=A%20%2B%20B" {
 		t.Fatalf("unexpected mail link %q", got)
+	}
+}
+
+func TestTextExportRetriesOnlyAfterExplicitNewDestinationSelection(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "query-results.csv")
+	fresh := filepath.Join(dir, "query-results-2.csv")
+	if err := os.WriteFile(existing, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	choices := 0
+	path, err := saveNewTextExport("query-results.csv", []byte("new export"), func(name, directory, message string) (string, error) {
+		choices++
+		if choices == 1 {
+			return existing, nil
+		}
+		if name != "query-results-2.csv" || directory != dir || !strings.Contains(message, "was not replaced") {
+			t.Fatalf("retry did not explain the new-file decision: %q, %q, %q", name, directory, message)
+		}
+		return fresh, nil
+	})
+	if err != nil || path != fresh || choices != 2 {
+		t.Fatalf("export = %q, %v after %d choices", path, err, choices)
+	}
+	for file, expected := range map[string]string{existing: "original", fresh: "new export"} {
+		data, err := os.ReadFile(file)
+		if err != nil || string(data) != expected {
+			t.Fatalf("%s = %q, %v", file, data, err)
+		}
+	}
+}
+
+func TestTextExportRetryCanBeCanceledWithoutReplacingAnything(t *testing.T) {
+	existing := filepath.Join(t.TempDir(), "existing.csv")
+	if err := os.WriteFile(existing, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	choices := 0
+	path, err := saveNewTextExport("existing.csv", []byte("new"), func(string, string, string) (string, error) {
+		choices++
+		if choices == 1 {
+			return existing, nil
+		}
+		return "", errors.New("cancelled by user")
+	})
+	if err != nil || path != "" || choices != 2 {
+		t.Fatalf("cancel = %q, %v after %d choices", path, err, choices)
+	}
+	data, readErr := os.ReadFile(existing)
+	if readErr != nil || string(data) != "original" {
+		t.Fatalf("existing export changed: %q, %v", data, readErr)
 	}
 }

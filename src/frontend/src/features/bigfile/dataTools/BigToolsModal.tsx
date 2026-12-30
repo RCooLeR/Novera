@@ -14,6 +14,7 @@ import {
   normalizeBigToolsCsvInspect,
   normalizeBigToolsCsvSchema,
   normalizeBigToolsSqlTables,
+  transformCountUnit,
   type BigToolsCsvInspect,
   type BigToolsSqlTable,
 } from "./bigToolsPresentation";
@@ -110,8 +111,8 @@ export default function BigToolsModal() {
   const activeTargetJob =
     targetStateCurrent && activeJob && fileId && activeJob.fileId === fileId ? activeJob : null;
   const jobBusy = (targetStateCurrent && (busy || analysisLoading)) || activeJob !== null;
-  const closeBusy =
-    (targetStateCurrent && (busy || analysisLoading)) || activeTargetJob !== null;
+  const closeBusy = !canceling &&
+    ((targetStateCurrent && (busy || analysisLoading)) || activeTargetJob !== null);
   const csvWarnings = useMemo(
     () => Array.from(new Set([...(csvInspect?.warnings ?? []), ...schemaWarnings])),
     [csvInspect, schemaWarnings],
@@ -393,9 +394,10 @@ export default function BigToolsModal() {
       const r = await fn();
       if (!ownsRequest()) return;
       if (r.outputPath) {
-        const unit = label === "Harvest" ? "matches" : isCsv ? "rows written"
-          : label.startsWith("Extract") ? "statement regions" : "";
-        const extra = [r.note, unit && `${Number(r.recordsWritten).toLocaleString()} ${unit}`].filter(Boolean);
+        const unit = transformCountUnit(label, isCsv);
+        const count = unit && `${Number(r.recordsWritten).toLocaleString()} ${unit}`;
+        const note = label === "Harvest" && r.note === `${r.recordsWritten} matches` ? "" : r.note;
+        const extra = [note, count].filter(Boolean);
         setResult(`${label} → ${r.outputPath}${extra.length ? " · " + extra.join(" · ") : ""}`);
         setStatus(`${label} → ${r.outputPath}`, "success");
         void refreshTree();
@@ -403,7 +405,10 @@ export default function BigToolsModal() {
         setResult(`${label}: cancelled`);
       }
     } catch (e) {
-      if (ownsRequest()) setErr(errMessage(e));
+      if (ownsRequest()) {
+        setErr(errMessage(e));
+        if (label === "Split by table") void refreshTree();
+      }
     } finally {
       if (ownsRequest()) {
         setBusy(false);
@@ -455,13 +460,9 @@ export default function BigToolsModal() {
       currentTargetRef.current === requestedTarget &&
       currentRootRef.current === requestedRoot;
     const jobID = activeTargetJob.id;
-    const jobTitle = activeTargetJob.title;
     setCanceling(true);
     try {
       await BigFile.CancelJob(jobID);
-      if (!ownsRequest()) return;
-      const currentJob = activeJobRef.current;
-      if (!currentJob || currentJob.id === jobID) setResult(`Cancelling ${jobTitle}...`);
     } catch (cancelError) {
       if (!ownsRequest()) return;
       const currentJob = activeJobRef.current;
@@ -471,7 +472,7 @@ export default function BigToolsModal() {
   };
 
   return (
-    <div className="modal-overlay" onClick={requestClose}>
+    <div className="modal-overlay" onMouseDown={requestClose}>
       <div
         ref={dialogRef}
         className="modal bigtools"
@@ -479,7 +480,7 @@ export default function BigToolsModal() {
         aria-modal="true"
         aria-labelledby="bigtools-title"
         aria-busy={loading || schemaLoading || analysisLoading || jobBusy}
-        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="bigtools__head">
           <div id="bigtools-title" className="modal__title" role="heading" aria-level={2}>
@@ -576,7 +577,7 @@ export default function BigToolsModal() {
             />
           ) : visibleFileKind === "sql" ? (
             <SqlTools
-              key={[fileId, analysisReady].join("/")}
+              key={fileId}
               fileId={fileId} tables={tables} unavailable={unavailable} analysisLoading={analysisLoading}
               analysisReady={analysisReady} analysisDependentUnavailable={analysisDependentUnavailable}
               analyzeSql={analyzeSql} sqlReplaceReason={sqlReplaceReason} run={run} runInspection={runInspection}

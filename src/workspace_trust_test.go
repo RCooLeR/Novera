@@ -1,10 +1,22 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"novera/internal/workspace"
 )
+
+func TestTrustPathLabel(t *testing.T) {
+	if got := trustPathLabel("folder/\u202eproject\u200b\nYes"); got != "\"folder/\\u202eproject\\u200b\\nYes\"" {
+		t.Fatalf("unescaped trust label %q", got)
+	}
+	end := strings.Repeat("界", 160)
+	got := trustPathLabel("/work/" + strings.Repeat("dir/", 250) + end)
+	if !strings.HasPrefix(got, "\"/work/") || !strings.HasSuffix(got, "\" … \""+end+"\"") {
+		t.Fatalf("ambiguous shortened label %q", got)
+	}
+}
 
 func TestWorkspaceTrustReview(t *testing.T) {
 	ws := workspace.New()

@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Application } from "@wailsio/runtime";
 import { useStore, type Tab } from "../state/store";
-import { blockNativeClose, confirmSessionClose } from "../state/sessionReview";
+import { blockNativeClose, confirmSessionClose, sessionWarnings } from "../state/sessionReview";
 import CloseTabModal from "../features/editor/CloseTabModal";
 import { reviewUnsavedChanges, runMenuAction } from "./menuActions";
 import QuitReviewModal from "./QuitReviewModal";
@@ -52,6 +52,64 @@ async function openReview() {
 }
 
 describe("review unsaved work", () => {
+  it("allows a pending folder change to be reviewed and quit once", async () => {
+    useStore.setState({ tabs: [], workspaceTransitioning: true });
+    expect(blockNativeClose(useStore.getState())).toBe(true);
+    await openReview();
+    expect(host.textContent).toContain("folder change");
+    await act(async () => button("Quit anyway")!.click());
+    expect(Application.Quit).toHaveBeenCalledOnce();
+    expect(blockNativeClose(useStore.getState())).toBe(false);
+    expect(blockNativeClose(useStore.getState())).toBe(true);
+  });
+
+  it("cancels a quit request without letting a slow save close the window later", async () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => { resolve = done; });
+    const saveTab = vi.fn(async () => {
+      await promise;
+      return { ok: true, outcome: "saved", submittedContent: "draft" } as const;
+    });
+    useStore.setState({ saveTab });
+    await openReview();
+    await act(async () => button("Save All & Quit")!.click());
+    await act(async () => button("Cancel")!.click());
+    expect(useStore.getState().quitReviewOpen).toBe(false);
+    await act(async () => resolve());
+    expect(saveTab).toHaveBeenCalledOnce();
+    expect(Application.Quit).not.toHaveBeenCalled();
+  });
+
+  it("does not dismiss a cleanup warning after the last write committed", async () => {
+    useStore.setState({ tabs: [draft(1)], saveTab: async () => {
+      useStore.setState({ tabs: [] });
+      return { ok: true, outcome: "saved", submittedContent: "draft", warning: "Backup retained" };
+    } });
+    await openReview();
+    await act(async () => button("Save All & Quit")!.click());
+    expect(Application.Quit).not.toHaveBeenCalled();
+    expect(useStore.getState().quitReviewOpen).toBe(true);
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Backup retained");
+    await act(async () => button("End session & quit")!.click());
+    expect(Application.Quit).toHaveBeenCalledOnce();
+  });
+
+  it("reviews edited SQL on switch and all commit drafts only on quit", async () => {
+    useStore.setState({ tabs: [], dbGeneratedSql: { db: "SELECT 1" }, dbSql: { db: "SELECT 1" } });
+    expect(blockNativeClose(useStore.getState())).toBe(false);
+    useStore.getState().setGitCommitDraft("other folder", "subject");
+    expect(sessionWarnings(useStore.getState())).toEqual([]);
+    expect(blockNativeClose(useStore.getState())).toBe(true);
+    useStore.getState().setDbSql("db", "SELECT 2");
+    expect(sessionWarnings(useStore.getState()).join(" ")).toContain("SQL");
+    await openReview();
+    expect(host.textContent).toContain("SQL");
+    expect(host.textContent).toContain("Commit message");
+    confirmSessionClose(useStore.getState());
+    await act(async () => useStore.getState().setDbSql("db", "SELECT 3"));
+    expect(blockNativeClose(useStore.getState())).toBe(true);
+  });
+
   it("lists only unsaved paths, opens the selected draft and keeps staged edits out of bulk save", async () => {
     useStore.setState({ tabs: [
       draft(1, { staleOnDisk: true }),

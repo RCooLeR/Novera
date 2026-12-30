@@ -14,6 +14,7 @@ function providerOrigin(baseURL: string) {
 }
 
 export default function ConversationComposer({ pending, onSend }: { pending: boolean; onSend: () => void }) {
+  const stopping = useStore((s) => s.agentStopping);
   const chatStreaming = useStore((s) => s.chatStreaming);
   const models = useStore((s) => s.models);
   const modelsLoading = useStore((s) => s.modelsLoading);
@@ -128,8 +129,8 @@ export default function ConversationComposer({ pending, onSend }: { pending: boo
             </button>
           )}
           {chatStreaming ? (
-            <button className="btn btn--primary assistant__send" onClick={cancelChat} title="Stop" aria-label="Stop">
-              <Square size={14} />
+            <button className="btn btn--primary assistant__send" onClick={cancelChat} title={stopping ? "Stopping…" : "Stop"} aria-label={stopping ? "Stopping…" : "Stop"} disabled={stopping}>
+              <Square size={14} /> {stopping && <span>Stopping…</span>}
             </button>
           ) : (
             <button

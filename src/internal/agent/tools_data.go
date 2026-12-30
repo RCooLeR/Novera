@@ -103,11 +103,12 @@ func (s *Service) registerDataTools(m map[string]tool) {
 		parameters:  strSchema(map[string]any{"path": prop("Workspace-relative dump path"), "outDir": prop("Workspace-relative output directory")}, "path", "outDir"),
 		mutating:    true,
 		runContext: func(ctx context.Context, args map[string]any) (string, error) {
-			res, err := s.ws.SplitDump(ctx, getStr(args, "path"), getStr(args, "outDir"))
+			outDir := directoryArgument(getStr(args, "outDir"))
+			res, err := s.ws.SplitDump(ctx, getStr(args, "path"), outDir)
 			if err != nil {
 				return "", err
 			}
-			return fmt.Sprintf("wrote %d table files (%d bytes) under %s", res.Tables, res.Bytes, getStr(args, "outDir")), nil
+			return fmt.Sprintf("wrote %d table files (%d bytes) under %s", res.Tables, res.Bytes, outDir), nil
 		},
 	}
 

@@ -1,14 +1,18 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"novera/internal/bigfile/regularfile"
 
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
@@ -42,6 +46,28 @@ func sqliteReadOnlyDSN(file string) (string, error) {
 	// A connection must target an existing database with a real header.
 	if info.Size() < 100 {
 		return "", errors.New("the file does not have a complete SQLite database header")
+	}
+	f, err := regularfile.OpenNoFollow(file)
+	if err != nil {
+		return "", err
+	}
+	var header [100]byte
+	_, readErr := io.ReadFull(f, header[:])
+	opened, statErr := f.Stat()
+	_ = f.Close()
+	if readErr != nil || statErr != nil || !os.SameFile(info, opened) || !bytes.Equal(header[:16], []byte("SQLite format 3\x00")) {
+		return "", errors.New("the file does not have a valid SQLite database header")
+	}
+	if header[18] == 2 || header[19] == 2 {
+		// mode=ro does not stop SQLite creating missing WAL/SHM sidecars. Do
+		// not use immutable=1 for potentially live databases or delete files
+		// that another process may own; refuse an incomplete WAL file set.
+		for _, suffix := range []string{"-wal", "-shm"} {
+			sidecar, err := os.Lstat(file + suffix)
+			if err != nil || !sidecar.Mode().IsRegular() {
+				return "", errors.New("this WAL-mode database requires its existing WAL and SHM sidecar files; open a copy saved without WAL mode or keep the complete database file set together")
+			}
+		}
 	}
 
 	// SQLite only applies mode=ro to file URIs. Encode the path separately
@@ -107,12 +133,16 @@ func verifySQLiteConnection(ctx context.Context, conn *sql.Conn, expected os.Fil
 
 // Read-only file mode protects the main database. Limit compiled operations
 // as well so user queries cannot change pragmas or attach other files.
-func authorizeSQLiteRead(action sqlite.AuthorizerActionCode, _, name, _, _ string) sqlite.AuthorizerReturnCode {
+func authorizeSQLiteRead(action sqlite.AuthorizerActionCode, object, name, _, _ string) sqlite.AuthorizerReturnCode {
 	switch action {
 	case sqlite.AuthSelect, sqlite.AuthRead, sqlite.AuthRecursive:
 		return sqlite.AuthorizerOK
 	case sqlite.AuthFunction:
 		if !strings.EqualFold(name, "load_extension") && !strings.EqualFold(name, rowFunction) {
+			return sqlite.AuthorizerOK
+		}
+	case sqlite.AuthPragma:
+		if strings.EqualFold(object, "data_version") && name == "" {
 			return sqlite.AuthorizerOK
 		}
 	}

@@ -36,6 +36,7 @@ type approvalIntentEnvelope struct {
 	WorkspaceGeneration uint64                               `json:"workspaceGeneration"`
 	Resources           []workspace.ApprovalResourceIdentity `json:"resources,omitempty"`
 	Rollback            string                               `json:"rollback,omitempty"`
+	Database            *databaseApproval                    `json:"database,omitempty"`
 	ExpiresAt           string                               `json:"expiresAt"`
 }
 
@@ -46,6 +47,7 @@ type approvalIntentState struct {
 	workspaceRoot       string
 	workspaceGeneration uint64
 	resources           []workspace.ApprovalResourceIdentity
+	database            *databaseApproval
 }
 
 func (s *Service) buildApprovalIntent(runID, callID, tool, rawArgs string, expiresAt time.Time) (approvalIntentState, error) {
@@ -67,12 +69,26 @@ func (s *Service) buildApprovalIntent(runID, callID, tool, rawArgs string, expir
 	if !ok {
 		return state, errors.New("approval intent arguments must be a JSON object")
 	}
+	if tool == "split_dump" {
+		if outDir, ok := args["outDir"].(string); ok {
+			args["outDir"] = directoryArgument(outDir)
+		}
+	}
 	canonicalArgs, err := json.Marshal(args)
 	if err != nil {
 		return state, fmt.Errorf("canonicalize approval arguments: %w", err)
 	}
 
 	root, generation := workspace.ApprovalWorkspaceIdentity(s.ws)
+	if tool == "run_command" {
+		if err := checkCommandDirectory(root); err != nil {
+			return state, err
+		}
+	}
+	database, err := s.reviewDatabase(tool, args)
+	if err != nil {
+		return state, err
+	}
 	paths := approvalResourcePaths(tool, args)
 	var undo RollbackEntry
 	var summary string
@@ -95,6 +111,16 @@ func (s *Service) buildApprovalIntent(runID, callID, tool, rawArgs string, expir
 	if err != nil {
 		return state, err
 	}
+	// Reversible mutations require a content hash and a bounded undo
+	// snapshot. Streaming tools may still review metadata for larger inputs.
+	switch tool {
+	case "write_file", "append_file", "apply_edit", "apply_patch", "copy_file", "move_file", "delete_file":
+		for _, resource := range resources {
+			if resource.State == "file-metadata" {
+				return state, fmt.Errorf("Agent file changes require files up to %d MiB: %q: %w", rollbackMaxFileBytes>>20, resource.Path, workspace.ErrRawTooLarge)
+			}
+		}
+	}
 	for _, snap := range undo.snaps {
 		if err := checkRevision(resources, snap.path, snap.after); err != nil {
 			return state, err
@@ -113,6 +139,7 @@ func (s *Service) buildApprovalIntent(runID, callID, tool, rawArgs string, expir
 		WorkspaceRoot:       root,
 		WorkspaceGeneration: generation,
 		Resources:           resources,
+		Database:            database,
 		Rollback:            summary,
 		ExpiresAt:           expiresAt.Format(time.RFC3339Nano),
 	}
@@ -133,6 +160,7 @@ func (s *Service) buildApprovalIntent(runID, callID, tool, rawArgs string, expir
 		workspaceRoot:       root,
 		workspaceGeneration: generation,
 		resources:           resources,
+		database:            database,
 	}, nil
 }
 

@@ -226,6 +226,11 @@ func (s *streamParseState) consume(data string, onDelta func(string)) (bool, err
 	if hasText && onDelta != nil {
 		onDelta(*choice.Delta.Content)
 	}
+	if finished {
+		if err := providerhttp.CheckFinishReason(*choice.FinishReason); err != nil {
+			return false, err
+		}
+	}
 	s.completed = finished
 	return false, nil
 }

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"novera/internal/bigfile/plugins/sql/analyze"
 )
 
 // ErrIncompleteStatement reports an unterminated SQL statement or literal in
@@ -16,18 +18,24 @@ var ErrIncompleteStatement = errors.New("incomplete SQL statement")
 // reshape and scans later materialized bytes for unsafe syntax even after the
 // requested output row count has been reached.
 func SampleInsertRows(input []byte, maxRows int) (sample []byte, rows int, satisfied bool, err error) {
+	return SampleInsertRowsWithMode(input, maxRows, analyze.DetectStringMode(input))
+}
+
+// SampleInsertRowsWithMode reads an isolated INSERT region using the
+// original dump's string rules, even when its banner is outside the region.
+func SampleInsertRowsWithMode(input []byte, maxRows int, mode analyze.StringMode) (sample []byte, rows int, satisfied bool, err error) {
 	if maxRows <= 0 {
 		return nil, 0, false, errors.New("sample row limit must be positive")
 	}
 
 	var output bytes.Buffer
 	statementStart := 0
-	lex := lexer{}
-	safety := reshapeSafetyGuard{}
+	lex := lexer{strings: mode}
+	safety := reshapeSafetyGuard{strings: mode}
 	limitReached := false
 	emit := func(end int) (bool, error) {
 		statement := input[statementStart:end]
-		parsed, isInsert, parseErr := parseInsert(statement)
+		parsed, isInsert, parseErr := parseInsert(statement, mode)
 		if parseErr != nil {
 			return false, parseErr
 		}
@@ -78,7 +86,7 @@ func SampleInsertRows(input []byte, maxRows int) (sample []byte, rows int, satis
 			return nil, rows, false, emitErr
 		}
 		statementStart = index + 1
-		lex = lexer{}
+		lex = lexer{strings: mode}
 		if done {
 			limitReached = true
 		}
@@ -93,7 +101,7 @@ func SampleInsertRows(input []byte, maxRows int) (sample []byte, rows int, satis
 	if statementStart < len(input) {
 		tail := input[statementStart:]
 		if skipLeadingTrivia(tail) != len(tail) {
-			_, isInsert, parseErr := parseInsert(tail)
+			_, isInsert, parseErr := parseInsert(tail, mode)
 			if parseErr != nil || isInsert {
 				return nil, rows, false, fmt.Errorf("%w: missing statement terminator", ErrIncompleteStatement)
 			}

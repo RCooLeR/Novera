@@ -114,12 +114,14 @@ func (s *Service) run(ctx context.Context, runID, jobID, prompt string, sessionI
 
 	totalSteps := 0
 	for {
-		batchEnd := totalSteps + agentCfg.StepBatch
+		batchEnd := min(totalSteps+agentCfg.StepBatch, agentCfg.MaxTotalSteps)
 		for totalSteps < batchEnd {
 			if s.runCanceled(runID, ctx) {
 				s.emitTerminal(runID, agentEvent{RunID: runID, Type: "error", Text: "Run cancelled."})
 				return
 			}
+			// Retries for malformed or empty responses also consume a step.
+			totalSteps++
 			// Bound each completion so a wedged provider can't hang a step. The
 			// completion is non-streaming, so this must cover the model's whole
 			// generation time (plus first-call model load) — hence the generous,
@@ -193,6 +195,19 @@ func (s *Service) run(ctx context.Context, runID, jobID, prompt string, sessionI
 				}
 				finishSuccessfully()
 				return
+			}
+			if !prepareToolCalls(comp.ToolCalls) {
+				if retriedNoProgressCompletion {
+					jobErr = "The model repeatedly returned a missing tool name or invalid JSON arguments. No action in that batch ran."
+					s.emitErrorOrCancellation(runID, jobErr)
+					return
+				}
+				retriedNoProgressCompletion = true
+				messages = appendRunMessages(messages, wireMsg{
+					Role:    "user",
+					Content: "No action in the last batch ran. Retry with a nonempty tool name and a JSON object of arguments for each call.",
+				})
+				continue
 			}
 			knownCalls := 0
 			var updatedPlan []planStep
@@ -326,7 +341,6 @@ func (s *Service) run(ctx context.Context, runID, jobID, prompt string, sessionI
 					Content: "The visible plan is complete. Do not call tools. Provide the final answer now in normal assistant text.",
 				})
 			}
-			totalSteps++
 		}
 		// Reached a checkpoint without finishing. Absolute backstop first…
 		if totalSteps >= agentCfg.MaxTotalSteps {

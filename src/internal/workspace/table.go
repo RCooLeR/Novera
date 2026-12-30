@@ -178,10 +178,13 @@ func (s *Service) QueryTable(ctx context.Context, rel string, q TableQuery) (Tab
 	}
 	out.HasMore = start+len(out.Rows) < total
 	if res.capped {
-		out.Message = "Filtered/sorted results were capped by the " + res.capReason + ". Narrow the filter to inspect omitted rows."
+		out.Message = "Only the first matching rows fit within the " + res.capReason + ". Narrow the filter to inspect omitted rows."
 	}
-	if total == 0 {
+	if total == 0 && !res.capped {
 		out.Message = "No rows match the filter."
+	}
+	if len(out.Columns) == 0 {
+		out.Message = "No columns found in the leading rows."
 	}
 	if err := s.validateWorkspaceSnapshot(root, generation); err != nil {
 		return TablePage{}, err

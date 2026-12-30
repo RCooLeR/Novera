@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BigFile, errMessage } from "../../../api/services";
 import { LatestRequest } from "../../../lib/async/latestRequest";
 import { BigFileSearchRequestOwner } from "./bigFileSearchRequest";
@@ -8,7 +8,7 @@ import {
   normalizeBigFileMatchWindow,
   parseBigFileLocation,
 } from "./bigFileNavigation";
-import { textRows, WINDOW_BYTES, type Mode, type useViewerPaging } from "./useViewerPaging";
+import { textRows, WINDOW_BYTES, type Mode, type useViewerPaging, type ViewerNote } from "./useViewerPaging";
 import { ROW_HEIGHT } from "./viewportRows";
 
 const MATCH_BYTES = 1 << 20;
@@ -20,7 +20,9 @@ export function useViewerSearch() {
     }),
   );
   const cancelActiveSearch = useCallback(() => {
+    const active = !!searchRequestOwnerRef.current.activeRequestId;
     searchRequestOwnerRef.current.cancel();
+    return active;
   }, []);
   return { searchRequestOwnerRef, cancelActiveSearch };
 }
@@ -30,7 +32,7 @@ export function useViewerNavigation(
   { applyPage, setHighlightOff, reset, viewRequestsRef, viewportAnchor }: ReturnType<typeof useViewerPaging>,
   { searchRequestOwnerRef, cancelActiveSearch }: ReturnType<typeof useViewerSearch>,
   setFollow: (follow: boolean) => void,
-  setNote: Dispatch<SetStateAction<string>>,
+  setNote: ViewerNote,
   indexChoice: "deferred" | "failed" | null,
   setIndexChoice: (value: "failed") => void,
 ) {
@@ -161,7 +163,8 @@ export function useViewerNavigation(
             const rowIndex = matchedRows.findIndex((row) => row.matchFrom !== undefined);
             if (rowIndex >= 0) {
               const row = matchedRows[rowIndex];
-              setNote(`${prefix}${row.approximate ? "≈ " : ""}Line ${row.gutter} · Byte ${off.toLocaleString()}`);
+              const location = row.gutter ? `${row.approximate ? "≈ " : ""}Line ${row.gutter} · ` : "";
+              setNote(`${prefix}${location}Byte ${off.toLocaleString()}`);
             }
             const scrollTop = Math.max(0, rowIndex - 2) * ROW_HEIGHT;
             applyPage({ ...match.window, rows: matchedRows }, "top", off, scrollTop);
@@ -169,7 +172,7 @@ export function useViewerNavigation(
         }
       } catch (e) {
         if (isCurrent()) {
-          setNote(errMessage(e));
+          setNote(errMessage(e), "error");
           searchSettled = true;
         }
       } finally {
@@ -236,7 +239,7 @@ export function useViewerNavigation(
       setNote(gotoMessage);
       await reset(fid, Math.max(0, byte), "top", null);
     } catch (e) {
-      if (isCurrent()) setNote(errMessage(e));
+      if (isCurrent()) setNote(errMessage(e), "error");
     }
   }, [cancelActiveSearch, fid, gotoVal, indexChoice, size, reset, setFollow, setIndexChoice, setNote, viewRequestsRef]);
 

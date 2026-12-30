@@ -36,6 +36,7 @@ export interface SettingsSlice {
   setUIFontSize: (n: number) => Promise<void>;
   savePreference: (patch: { theme: ThemePreference } | { uiFontSize: number } | { disableIndexCache: boolean }) => Promise<void>;
   retrySettings: () => Promise<void>;
+  checkSettingsError: () => Promise<void>;
   setApiKey: (value: string) => Promise<boolean>;
 }
 
@@ -72,13 +73,19 @@ export const createSettingsSlice: StateCreator<State, [], [], SettingsSlice> = (
   credentialResetAvailable: false,
   llmConfigSaving: false,
 
+  checkSettingsError: async () => {
+    const mutation = latestSettingsMutation;
+    try {
+      const diagnostic = (await Settings.LoadError()).trim();
+      if (diagnostic && mutation === latestSettingsMutation) set({ settingsError: diagnostic });
+    } catch {
+      // The original request error remains visible if diagnostics fail.
+    }
+  },
+
   retrySettings: async () => {
     const state = get();
     if (!state.settingsError || state.llmConfigSaving || llmConfigBusy(state)) return;
-    if (hasConversation(state)) {
-      state.setStatus("Clear the conversation before reloading provider settings.", "error");
-      return;
-    }
     const mutation = claimSettingsMutation();
     set({ llmConfigSaving: true });
     try {
@@ -87,6 +94,11 @@ export const createSettingsSlice: StateCreator<State, [], [], SettingsSlice> = (
         return loadAuthoritativeSettingsState();
       });
       if (mutation !== latestSettingsMutation) return;
+      if (hasConversation(get()) && (!state.settings || !sameLLMEndpoint(state.settings.llm, loaded.settings.llm))) {
+        set({ settingsError: CLEAR_CHAT_BEFORE_SWITCH });
+        get().setStatus(CLEAR_CHAT_BEFORE_SWITCH, "error");
+        return;
+      }
       get().invalidateModels();
       set({ ...loaded, recents: loaded.settings.recentWorkspaces ?? [] });
       applyUIFont(loaded.settings.uiFontSize);

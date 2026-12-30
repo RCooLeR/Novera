@@ -53,6 +53,8 @@ type Output struct {
 type session struct {
 	id       string
 	pty      pty.Pty
+	ptyMu    sync.Mutex // serializes Resize with the start of native handle shutdown
+	closing  bool
 	cmd      *pty.Cmd
 	tree     *terminalProcessTree
 	stopOnce sync.Once
@@ -335,6 +337,14 @@ func (s *Service) Write(id, data string) error {
 	if len(data) > maxTerminalInput {
 		return errors.New("terminal input exceeds 1 MiB")
 	}
+	sess.ptyMu.Lock()
+	closing := sess.closing
+	sess.ptyMu.Unlock()
+	if closing {
+		return nil
+	}
+	// Write uses the input pipe. Close must be able to interrupt a blocked
+	// write, so never hold the console handle lock across pipe I/O.
 	_, err := sess.pty.Write([]byte(data))
 	return err
 }
@@ -348,7 +358,19 @@ func (s *Service) Resize(id string, cols, rows int) error {
 	if cols <= 0 || rows <= 0 {
 		return nil
 	}
+	sess.ptyMu.Lock()
+	defer sess.ptyMu.Unlock()
+	if sess.closing {
+		return nil
+	}
 	return sess.pty.Resize(min(cols, maxTerminalDimension), min(rows, maxTerminalDimension))
+}
+
+func (sess *session) closePTY() {
+	sess.ptyMu.Lock()
+	sess.closing = true
+	sess.ptyMu.Unlock()
+	_ = sess.pty.Close()
 }
 
 // Close terminates a session (UI-initiated). The UI already knows it closed
@@ -393,7 +415,7 @@ func (s *Service) runSession(sess *session) {
 	ptyClosed := make(chan struct{})
 	go func(done chan<- struct{}) {
 		defer close(done)
-		_ = sess.pty.Close()
+		sess.closePTY()
 	}(ptyClosed)
 	if !waited {
 		select {

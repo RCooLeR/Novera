@@ -70,6 +70,9 @@ func querySQLiteReadOnly(ctx context.Context, db *sql.DB, file, query string, li
 		return QueryResult{}, err
 	}
 	defer conn.Close()
+	if err := prepareSQLiteVirtualTables(ctx, conn); err != nil {
+		return QueryResult{}, err
+	}
 	cols, err := sqliteQueryColumns(conn, query)
 	if err != nil {
 		return QueryResult{}, err
@@ -123,6 +126,50 @@ func querySQLiteReadOnly(ctx context.Context, db *sql.DB, file, query string, li
 		return QueryResult{}, err
 	}
 	return result, nil
+}
+
+// R*Tree prepares its shadow-table mutation statements while connecting, even
+// for a read-only SELECT. Initialize virtual tables through trusted metadata on
+// this read-only/query-only connection before denying mutation preparation for
+// user SQL. No write authorizer exception is granted to the user statement.
+func prepareSQLiteVirtualTables(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND sql LIKE 'CREATE VIRTUAL TABLE%'`)
+	if err != nil {
+		return err
+	}
+	var names []string
+	var used int64
+	for rows.Next() {
+		if len(names) >= maxMetadataObjects {
+			_ = rows.Close()
+			return errors.New("too many virtual tables to initialize safely")
+		}
+		name := boundedTextScanner{limit: maxMetadataFieldBytes, label: "virtual table name"}
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := consumeMetadataBudget(&used, name.value); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		names = append(names, name.value)
+	}
+	rowErr := rows.Err()
+	closeErr := rows.Close()
+	if rowErr != nil {
+		return rowErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	for _, name := range names {
+		var columns int
+		if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_xinfo(?, 'main')`, name).Scan(&columns); err != nil {
+			return fmt.Errorf("initialize virtual table metadata: %w", err)
+		}
+	}
+	return nil
 }
 
 func isSQLiteValueLimit(err error) bool {

@@ -14,6 +14,18 @@ import (
 	"novera/internal/settings"
 )
 
+func TestStreamReportsIncompleteFinalDelta(t *testing.T) {
+	for _, reason := range []string{"length", "content_filter", "max_tokens"} {
+		var state streamParseState
+		var text strings.Builder
+		frame := `{"choices":[{"delta":{"content":"partial"},"finish_reason":"` + reason + `"}]}`
+		done, err := state.consume(frame, func(delta string) { text.WriteString(delta) })
+		if done || state.completed || err == nil || !strings.Contains(err.Error(), "incomplete") || text.String() != "partial" {
+			t.Fatalf("finish reason %q returned %q, done=%v, %v", reason, text.String(), done, err)
+		}
+	}
+}
+
 type checkedTestSecrets struct {
 	value string
 	found bool

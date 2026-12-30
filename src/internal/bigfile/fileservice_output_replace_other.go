@@ -4,6 +4,13 @@ package bigfile
 
 import "os"
 
-func replaceServiceOutput(oldPath, newPath string) error {
-	return os.Rename(oldPath, newPath)
+func publishServiceOutput(oldPath, newPath string, replace bool) error {
+	if replace {
+		return os.Rename(oldPath, newPath)
+	}
+	if err := os.Link(oldPath, newPath); err != nil {
+		return err
+	}
+	_ = os.Remove(oldPath)
+	return nil
 }

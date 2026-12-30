@@ -8,7 +8,7 @@ import ToolsModal from "./ToolsModal";
 
 const mocks = vi.hoisted(() => ({
   extract: vi.fn(), csv: vi.fn(), split: vi.fn(), clean: vi.fn(),
-  staged: vi.fn(), preview: vi.fn(), convert: vi.fn(),
+  staged: vi.fn(), preview: vi.fn(), convert: vi.fn(), project: vi.fn(),
 }));
 vi.mock("../../api/services", () => ({
   Workspace: {
@@ -18,6 +18,7 @@ vi.mock("../../api/services", () => ({
     TransformDump: mocks.clean,
     PreviewCsvToSql: mocks.preview,
     ConvertCsvToSql: mocks.convert,
+    ProjectCsv: mocks.project,
   },
   Settings: {}, Git: {}, LLM: {}, Agent: {}, Db: {}, Watcher: {}, Jobs: {}, Artifacts: {},
   BigFile: { GetStagingState: mocks.staged }, SecretService: {}, Shell: {},
@@ -121,6 +122,23 @@ describe("small SQL dump outputs", () => {
     expect(mocks.preview).not.toHaveBeenCalled();
     expect(useStore.getState().dataTools).toBeNull();
     expect(useStore.getState().toolResult).toMatchObject({ kind: "error", message: expect.stringContaining("Save your edits") });
+  });
+
+  it("keeps CSV export errors inside the dialog and lets the user retry a different destination", async () => {
+    useStore.setState({ toolResult: { kind: "schema", title: "Schema", rel: "data/users.tsv", schema: {
+      rowsScanned: 1, truncated: false,
+      columns: [{ name: "id", type: "BIGINT", nonNull: 1, null: 0, samples: ["1"] }],
+    } } });
+    mocks.project.mockRejectedValueOnce(new Error("Destination exists")).mockResolvedValueOnce(1);
+    await act(async () => root.render(createElement(ToolsModal)));
+    await clickButton("Export 1 column →");
+    expect(host.textContent).toContain("users-cols.tsv");
+    await clickButton("Save selected columns");
+    expect(host.querySelector('[role="dialog"] [role="alert"]')?.textContent).toContain("Destination exists");
+    await updateOutput("data/other.tsv");
+    await clickButton("Save selected columns");
+    expect(mocks.project).toHaveBeenLastCalledWith("data/users.tsv", "data/other.tsv", ["id"]);
+    expect(useStore.getState().toolResult).toBeNull();
   });
 
   it("requires a fresh preview after editing the SQL table and keeps output whitespace", async () => {

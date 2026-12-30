@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Square, Wrench, X } from "lucide-react";
 import { useStore, type ChatMsg } from "../../state/store";
 import { approvalIntentPages, approvalReview, visibleApprovalText } from "./approvalIntent";
@@ -16,7 +16,7 @@ const outcomeLabels = {
 
 function ToolResult({ msg }: { msg: ChatMsg }) {
   if (msg.result === undefined && !msg.outcome) return null;
-  const label = msg.outcome ? outcomeLabels[msg.outcome] : "Result";
+  const label = msg.stoppedMayHaveCompleted ? "Stopped, may have completed" : msg.outcome ? outcomeLabels[msg.outcome] : "Result";
   return (
     <details className="toolcard__status" data-outcome={msg.outcome}>
       <summary>{label}</summary>
@@ -25,12 +25,33 @@ function ToolResult({ msg }: { msg: ChatMsg }) {
   );
 }
 
+function IntentPage({ text, onReached }: { text: string; onReached: () => void }) {
+  const end = useRef<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    if (!end.current || typeof IntersectionObserver !== "function") return;
+    // Observe the final line against the viewport and every clipping ancestor,
+    // including this page's own scroll box. Selecting a page alone is not review.
+    let active = true;
+    const observer = new IntersectionObserver((entries) => {
+      if (active && entries.some((entry) => entry.isIntersecting && entry.intersectionRatio === 1)) onReached();
+    }, { threshold: 1 });
+    observer.observe(end.current);
+    return () => { active = false; observer.disconnect(); };
+  }, [onReached]);
+  return <pre className="toolcard__detail" aria-label="Full approval request" tabIndex={0}>
+    {visibleApprovalText(text)}<span ref={end} className="toolcard__intentend" aria-hidden="true" />
+  </pre>;
+}
+
 function Approval({ msg }: { msg: ChatMsg }) {
   const approve = useStore((s) => s.approveAgent);
   const review = useMemo(() => approvalReview(msg), [msg]);
   const pages = useMemo(() => approvalIntentPages(msg.intent ?? ""), [msg.intent]);
   const [page, setPage] = useState(0);
   const [ready, setReady] = useState(false);
+  const [pageReached, setPageReached] = useState(false);
+  const reachedEnd = useCallback(() => setPageReached(true), []);
+  const decided = useRef(false);
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
   const [verified, setVerified] = useState<boolean | null>(null);
   const presentation = toolCardPresentation(msg.tool ?? "", review?.args);
@@ -56,15 +77,16 @@ function Approval({ msg }: { msg: ChatMsg }) {
   }, [page]);
   const changePage = (next: number) => {
     setReady(false);
+    setPageReached(false);
     setPage(next);
   };
   const invalid = !review || !presentation.approvalSafe || verified === false;
   const expired = secondsLeft === 0;
-  const allow = !invalid && verified && ready && !expired && page === pages.length - 1;
+  const allow = !invalid && verified && ready && pageReached && !expired && page === pages.length - 1;
   return (
     <div className="toolcard__approve">
       <span>{visibleApprovalText(presentation.prompt)}</span>
-      {presentation.detail && <pre className="toolcard__detail">{visibleApprovalText(presentation.detail)}</pre>}
+      {presentation.detail && <pre className="toolcard__detail toolcard__actiondetail">{visibleApprovalText(presentation.detail)}</pre>}
       {msg.tool && registryTools.has(msg.tool) && (
         <div className="toolcard__detail">
           Records output paths in <code>.novera/artifacts.json</code>. This workspace file may appear in source control.
@@ -87,21 +109,39 @@ function Approval({ msg }: { msg: ChatMsg }) {
             </span>
           )}
         </div>
-        <pre key={page} className="toolcard__detail" aria-label="Full approval request">{visibleApprovalText(pages[page])}</pre>
+        <p>Exact approval JSON: Unicode escapes represent characters shown in the readable fields above.</p>
+        <IntentPage key={page} text={pages[page]} onReached={reachedEnd} />
+        {!pageReached && <div role="status">
+          {typeof IntersectionObserver === "function"
+            ? "Scroll to the last line of this page to continue."
+            : "This window cannot verify the full request. Deny the request and update your webview."}
+        </div>}
         {pages.length > 1 && (
           <div className="toolcard__intentpages">
             <button type="button" className="btn" disabled={page === 0} onClick={() => changePage(page - 1)}>Previous</button>
-            <button type="button" className="btn" disabled={page === pages.length - 1} onClick={() => changePage(page + 1)}>Next</button>
+            <button type="button" className="btn" disabled={page === pages.length - 1 || !pageReached || !ready} onClick={(event) => {
+              if (event.detail < 2 && pageReached && ready) changePage(page + 1);
+            }}>Next</button>
           </div>
         )}
         <div className="toolcard__digest">SHA-256 <code>{msg.intentDigest}</code></div>
       </div>
       <div className="toolcard__approvebtns">
         <button type="button" className="btn btn--primary" disabled={!allow}
-          onClick={(event) => { if (event.detail < 2) void approve(msg.callId!, true, msg.intentDigest); }}>
+          onClick={(event) => {
+            if (event.detail < 2 && allow && !decided.current) {
+              decided.current = true;
+              void approve(msg.callId!, true, msg.intentDigest);
+            }
+          }}>
           <Check size={13} /> Allow
         </button>
-        <button type="button" className="btn" disabled={expired || !msg.intentDigest} onClick={() => void approve(msg.callId!, false, msg.intentDigest)}>
+        <button type="button" className="btn" disabled={expired || !msg.intentDigest} onClick={() => {
+          if (!decided.current) {
+            decided.current = true;
+            void approve(msg.callId!, false, msg.intentDigest);
+          }
+        }}>
           <X size={13} /> Deny
         </button>
       </div>
@@ -121,7 +161,7 @@ export function ToolCard({ msg }: { msg: ChatMsg }) {
         <span className="toolcard__name">{visibleApprovalText(tool)}</span>
         <span className="toolcard__arg">{visibleApprovalText(summary)}</span>
       </div>
-      {pending && msg.callId && <Approval key={msg.intentDigest} msg={msg} />}
+      {pending && msg.callId && <Approval key={JSON.stringify([msg.callId, msg.intentDigest, msg.intent, msg.expiresAt])} msg={msg} />}
       <ToolResult msg={msg} />
     </div>
   );

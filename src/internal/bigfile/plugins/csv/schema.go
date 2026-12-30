@@ -291,6 +291,10 @@ func classifySchemaValue(value string) schemaKind {
 	if _, ok := parseDecimal(value); !ok {
 		return schemaText
 	}
+	integer, _, _ := strings.Cut(strings.TrimPrefix(value, "-"), ".")
+	if looksLikeLeadingZeroInt(integer) {
+		return schemaText
+	}
 	if parsed, err := strconv.ParseFloat(value, 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
 		return schemaFloat
 	}

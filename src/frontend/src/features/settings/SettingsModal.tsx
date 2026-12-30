@@ -16,6 +16,7 @@ export default function SettingsModal() {
   const noteDraft = useCallback((dirty: boolean) => { dirtyDraft.current = dirty; }, []);
   const requestClose = () => {
     if (useStore.getState().llmConfigSaving) return;
+    if (document.activeElement instanceof HTMLInputElement && document.activeElement.type === "number") document.activeElement.blur();
     if (dirtyDraft.current) setConfirmDiscard(true);
     else close();
   };

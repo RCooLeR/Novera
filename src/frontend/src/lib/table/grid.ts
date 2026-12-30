@@ -1,16 +1,21 @@
 // Shared helpers for the result/table grids: CSV export and numeric-aware sort.
 
-const csvField = (v: string) => {
-  // Neutralise spreadsheet formula injection: a cell starting with = + - @ (or
-  // a tab/CR) can execute as a formula when the CSV is opened in Excel/Sheets,
-  // so prefix it with an apostrophe to force text.
+function needsApostrophe(v: string): boolean {
   const formula = /^[\t\r\n]|^\s*[=+\-@]/.test(v);
   const number = /^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(v);
-  const cell = formula && !number ? `'${v}` : v;
-  return /[",\n\r]/.test(cell) ? `"${cell.replace(/"/g, '""')}"` : cell;
-};
+  return formula && !number;
+}
 
-export function toCsv(columns: string[], rows: string[][], nulls?: boolean[][]): string {
+export function toCsv(columns: string[], rows: string[][], nulls?: boolean[][]) {
+  let prefixed = 0;
+  const csvField = (value: string) => {
+    // Count changes while encoding so both actions describe the exact output,
+    // including any formula-like headings.
+    const protect = needsApostrophe(value);
+    if (protect) prefixed++;
+    const cell = protect ? "'" + value : value;
+    return /[",\n\r]/.test(cell) ? `"${cell.replace(/"/g, '""')}"` : cell;
+  };
   const lines = [columns.map(csvField).join(",")];
   rows.forEach((row, i) => {
     lines.push(row.map((value, col) => {
@@ -19,7 +24,10 @@ export function toCsv(columns: string[], rows: string[][], nulls?: boolean[][]):
       return csvField(value);
     }).join(","));
   });
-  return lines.join("\n");
+  const notice = prefixed
+    ? `Added an apostrophe to ${prefixed.toLocaleString()} ${prefixed === 1 ? "cell" : "cells"} for spreadsheet safety. `
+    : "";
+  return { text: lines.join("\n"), notice };
 }
 
 export type Sort = { col: number; dir: 1 | -1 } | null;

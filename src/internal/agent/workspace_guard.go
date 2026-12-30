@@ -28,17 +28,21 @@ func protectedName(path string) bool {
 	for _, part := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }) {
 		name := strings.ToLower(strings.TrimRight(part, ". "))
 		switch name {
-		case ".git", ".hg", ".svn", ".ssh", ".aws", ".gnupg", ".kube",
-			".netrc", "_netrc", ".npmrc", ".pypirc", ".git-credentials", ".envrc",
+		case ".git", ".hg", ".svn", ".ssh", ".aws", ".gnupg", ".kube", ".docker",
+			".netrc", "_netrc", ".npmrc", ".pypirc", ".git-credentials", ".htpasswd",
+			"kubeconfig", "wp-config.php", "secret",
 			"credentials", "secrets", "id_rsa", "id_dsa", "id_ed25519", "id_ecdsa":
 			return true
 		}
 		switch filepath.Ext(name) {
-		case ".env", ".pem", ".key", ".p12", ".pfx", ".ppk", ".jks", ".kdbx":
+		case ".env", ".pem", ".key", ".p8", ".p12", ".pfx", ".ppk", ".jks", ".kdbx",
+			".keystore", ".tfstate", ".tfvars":
 			return true
 		}
-		if strings.HasPrefix(name, ".env.") || strings.HasPrefix(name, "credentials.") ||
-			strings.HasPrefix(name, "secrets.") || strings.HasPrefix(name, "service-account.") {
+		if strings.HasPrefix(name, ".env") || strings.HasPrefix(name, "credentials.") ||
+			strings.HasPrefix(name, "secret.") || strings.HasPrefix(name, "secrets.") ||
+			strings.HasPrefix(name, "service-account.") || strings.HasPrefix(name, "service-account-") ||
+			strings.Contains(name, ".tfstate.") || strings.HasSuffix(name, ".tfvars.json") {
 			return true
 		}
 		// DOS short names can hide the long spelling of a protected entry.

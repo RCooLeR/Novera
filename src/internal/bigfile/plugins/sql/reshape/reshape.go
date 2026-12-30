@@ -16,6 +16,7 @@ import (
 	"os"
 	"strings"
 
+	"novera/internal/bigfile/plugins/sql/analyze"
 	sqldelimiter "novera/internal/bigfile/plugins/sql/delimiter"
 	"novera/internal/bigfile/regularfile"
 )
@@ -253,8 +254,16 @@ func reshapeStream(ctx context.Context, r *bufio.Reader, w *bufio.Writer, opts O
 	o := &out{w: w, last: '\n'}
 	bat := &batcher{o: o, batchSize: opts.BatchSize, sum: &sum}
 	var stmt bytes.Buffer
-	lex := lexer{}
-	safety := reshapeSafetyGuard{}
+	if err := ctxErr(ctx); err != nil {
+		return sum, err
+	}
+	header, err := r.Peek(analyze.StringProbeBytes)
+	if err != nil && err != io.EOF {
+		return sum, err
+	}
+	mode := analyze.DetectStringMode(header)
+	lex := lexer{strings: mode}
+	safety := reshapeSafetyGuard{strings: mode}
 	overflow := false // current statement exceeded the buffer cap; pass through
 
 	emitVerbatim := func(p []byte) error {
@@ -272,7 +281,7 @@ func reshapeStream(ctx context.Context, r *bufio.Reader, w *bufio.Writer, opts O
 			return nil
 		}
 		sum.StatementsRead++
-		parsed, isInsert, err := parseInsert(stmt.Bytes())
+		parsed, isInsert, err := parseInsert(stmt.Bytes(), mode)
 		if err != nil {
 			return fmt.Errorf("statement %d: %w", sum.StatementsRead, err)
 		}
@@ -387,6 +396,7 @@ func reshapeStream(ctx context.Context, r *bufio.Reader, w *bufio.Writer, opts O
 // consuming c, the lexer is back at normal (non-string, non-comment) state — i.e.
 // c was a structural byte that counts toward statement/tuple parsing.
 type lexer struct {
+	strings    analyze.StringMode
 	inSingle   bool
 	inDouble   bool
 	inBacktick bool
@@ -420,7 +430,7 @@ func (l *lexer) step(c byte) bool {
 	case l.inSingle:
 		if l.esc {
 			l.esc = false
-		} else if c == '\\' {
+		} else if c == '\\' && l.strings != analyze.StandardStrings {
 			l.esc = true
 		} else if c == '\'' {
 			l.inSingle = false
@@ -429,7 +439,7 @@ func (l *lexer) step(c byte) bool {
 	case l.inDouble:
 		if l.esc {
 			l.esc = false
-		} else if c == '\\' {
+		} else if c == '\\' && l.strings != analyze.StandardStrings {
 			l.esc = true
 		} else if c == '"' {
 			l.inDouble = false
@@ -529,7 +539,7 @@ type parsedInsert struct {
 	tuples  []string
 }
 
-func parseInsert(stmt []byte) (parsed parsedInsert, isInsert bool, err error) {
+func parseInsert(stmt []byte, mode analyze.StringMode) (parsed parsedInsert, isInsert bool, err error) {
 	// mysqldump provenance comments are buffered with the following INSERT
 	// because they have no semicolon. Preserve that leading trivia exactly once.
 	triviaEnd := skipLeadingTrivia(stmt)
@@ -537,44 +547,47 @@ func parseInsert(stmt []byte) (parsed parsedInsert, isInsert bool, err error) {
 	if !matchKeyword(rest, 0, "insert") {
 		return parsedInsert{}, false, nil
 	}
-	if containsExecutableSQLComment(stmt) {
+	if containsExecutableSQLComment(stmt, mode) {
 		return parsedInsert{}, true, fmt.Errorf("%w: executable or optimizer comment in target INSERT", ErrUnsupportedInsert)
 	}
-	vi := findValues(rest)
+	vi := findValues(rest, mode)
 	if vi < 0 {
 		return parsedInsert{}, true, fmt.Errorf("%w: expected a top-level VALUES tuple list", ErrUnsupportedInsert)
 	}
-	if containsTopLevelKeyword(rest[:vi], "overwrite") {
+	if containsTopLevelKeyword(rest[:vi], "overwrite", mode) {
 		return parsedInsert{}, true, fmt.Errorf("%w: INSERT OVERWRITE is not row-additive", ErrUnsupportedInsert)
 	}
 	pre := string(rest[:vi])
 	pre = strings.TrimRight(pre, " \t\r\n")
 	parsed.prefix = pre + " "
 	parsed.leading = append([]byte(nil), stmt[:triviaEnd]...)
-	parsed.tuples, err = splitTuplesStrict(rest[vi:])
+	parsed.tuples, err = splitTuplesStrict(rest[vi:], mode)
 	if err != nil {
 		return parsedInsert{}, true, fmt.Errorf("%w: %v", ErrUnsupportedInsert, err)
 	}
 	return parsed, true, nil
 }
 
-func containsExecutableSQLComment(statement []byte) bool {
-	lex := lexer{}
+func containsExecutableSQLComment(statement []byte, mode analyze.StringMode) bool {
+	lex := lexer{strings: mode}
 	for index := 0; index+2 < len(statement); index++ {
-		if !lex.inLiteral() && statement[index] == '/' && statement[index+1] == '*' {
-			marker := statement[index+2]
-			if marker == '!' || marker == '+' ||
-				((marker == 'm' || marker == 'M') && index+3 < len(statement) && statement[index+3] == '!') {
-				return true
-			}
+		if !lex.inLiteral() && executableCommentStart(statement[index:]) {
+			return true
 		}
 		lex.step(statement[index])
 	}
 	return false
 }
 
-func containsTopLevelKeyword(statement []byte, keyword string) bool {
-	lex := lexer{}
+func executableCommentStart(b []byte) bool {
+	if len(b) < 3 || b[0] != '/' || b[1] != '*' {
+		return false
+	}
+	return b[2] == '!' || b[2] == '+' || (len(b) >= 4 && lower(b[2]) == 'm' && b[3] == '!')
+}
+
+func containsTopLevelKeyword(statement []byte, keyword string, mode analyze.StringMode) bool {
+	lex := lexer{strings: mode}
 	for index := 0; index < len(statement); index++ {
 		top := lex.step(statement[index])
 		if top && !lex.inLiteral() && matchKeyword(statement, index, keyword) {
@@ -687,9 +700,9 @@ func lower(c byte) byte {
 // findValues returns the index just AFTER the top-level VALUES (or VALUE)
 // keyword in an INSERT statement, or -1. It uses a lexer so a column named
 // `values` (backtick-quoted) or the word inside a string isn't matched.
-func findValues(b []byte) int {
+func findValues(b []byte, mode analyze.StringMode) int {
 	depth := 0
-	lex := lexer{}
+	lex := lexer{strings: mode}
 	for i := 0; i < len(b); i++ {
 		top := lex.step(b[i])
 		if !top || lex.inLiteral() {
@@ -753,7 +766,7 @@ func isWordByte(c byte) bool {
 // splitTuplesStrict accepts only whitespace-separated tuples joined by commas,
 // followed by a semicolon and optional whitespace. Every trailing clause is
 // rejected because duplicating it per tuple is not proven semantics-preserving.
-func splitTuplesStrict(b []byte) ([]string, error) {
+func splitTuplesStrict(b []byte, mode analyze.StringMode) ([]string, error) {
 	skipSpace := func(i int) int {
 		for i < len(b) && isSpace(b[i]) {
 			i++
@@ -769,11 +782,14 @@ func splitTuplesStrict(b []byte) ([]string, error) {
 		}
 		start := i
 		depth := 0
-		lex := lexer{}
+		lex := lexer{strings: mode}
 		closed := false
 		for i < len(b) {
 			top := lex.step(b[i])
 			if top && !lex.inLiteral() {
+				if statementDependent(b, i) {
+					return nil, fmt.Errorf("value at byte %d may depend on statement boundaries", i)
+				}
 				switch b[i] {
 				case '(':
 					depth++
@@ -816,6 +832,25 @@ func splitTuplesStrict(b []byte) ([]string, error) {
 			return nil, fmt.Errorf("unsupported trailing clause or malformed tuple separator at byte %d", i)
 		}
 	}
+}
+
+// Splitting or merging can change identity functions and subquery results.
+// Only examine live tuple tokens, never quoted payloads or comments.
+func statementDependent(b []byte, i int) bool {
+	switch lower(b[i]) {
+	case '@':
+		return true // includes user variables and @@IDENTITY
+	case 'l', 's', 'c', 'r', 'i', 'f':
+		for _, word := range []string{
+			"last_insert_id", "last_insert_rowid", "lastval", "currval", "scope_identity",
+			"select", "row_count", "changes", "found_rows", "identity",
+		} {
+			if matchKeyword(b, i, word) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // FormatNote returns a short human description of a reshape result.

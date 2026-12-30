@@ -24,7 +24,12 @@ export default function SettingsView({ onProviderDraftChange }: { onProviderDraf
   const agent = agentConfigFromSettings(settings);
 
   return (
-    <div className="settingsv">
+    <div className="settingsv" onKeyDown={(event) => {
+      if (event.key === "Enter" && event.target instanceof HTMLInputElement && event.target.type === "number") {
+        event.preventDefault();
+        event.target.blur();
+      }
+    }}>
       {error}
       <fieldset className="settingsv__fields" disabled={Boolean(settingsError)}>
         <div className="settingsv__columns">

@@ -87,7 +87,7 @@ func TestDataToolsRefuseBothStagedAndSavedRevisions(t *testing.T) {
 		}
 		id := meta.FileID
 		prepareEditSessionForTest(t, s, id)
-		if _, err := s.StageEdit(id, 0, 1, "X"); err != nil {
+		if _, err := s.StageEdit(id, 0, 1, "X", editRevisionForTest(s, id)); err != nil {
 			t.Fatal(err)
 		}
 		for _, saved := range []bool{false, true} {

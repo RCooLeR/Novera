@@ -146,7 +146,7 @@ func TestCSVJSONLOrderedDuplicateHeaders(t *testing.T) {
 	var out bytes.Buffer
 	input := "z,a,z,z_2\n1,2,3,4\n"
 	_, err := ExportJSONL(t.Context(), strings.NewReader(input), &out, JSONLOptions{HasHeader: true, UniqueKeys: true, NumberKeys: true})
-	if err != nil || out.String() != "{\"z\":1,\"a\":2,\"z_2\":3,\"z_2_2\":4}\n" {
+	if err != nil || out.String() != "{\"z\":1,\"a\":2,\"z_3\":3,\"z_2\":4}\n" {
 		t.Fatalf("%s %v", out.String(), err)
 	}
 }

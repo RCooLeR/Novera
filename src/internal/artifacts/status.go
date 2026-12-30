@@ -1,10 +1,22 @@
 package artifacts
 
 import (
+	"errors"
 	"os"
 	"strings"
+	"time"
 
 	"novera/internal/paths"
+)
+
+var (
+	ErrStatusScanBusy   = errors.New("artifact status scan is already in progress")
+	ErrStatusScanBudget = errors.New("artifact status scan exceeded its safety budget; freshness is unknown")
+)
+
+const (
+	maxStatusProbes   = 2048
+	maxStatusScanTime = 500 * time.Millisecond
 )
 
 // Each read owns the decoded registry. Release the mutation lock before
@@ -12,7 +24,10 @@ import (
 func (s *Service) loadForStatus() ([]Artifact, *artifactStatus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	status := &artifactStatus{ws: s.ws, root: s.ws.Root(), files: make(map[string]fileStatus)}
+	status := &artifactStatus{
+		ws: s.ws, root: s.ws.Root(), files: make(map[string]fileStatus),
+		deadline: time.Now().Add(maxStatusScanTime), probesRemaining: maxStatusProbes,
+	}
 	list, err := s.load()
 	if err == nil && status.changed() {
 		err = ErrRegistryConcurrentChange
@@ -21,9 +36,11 @@ func (s *Service) loadForStatus() ([]Artifact, *artifactStatus, error) {
 }
 
 type artifactStatus struct {
-	ws    Workspace
-	root  string
-	files map[string]fileStatus
+	ws              Workspace
+	root            string
+	files           map[string]fileStatus
+	deadline        time.Time
+	probesRemaining int
 }
 
 type fileStatus struct {
@@ -33,10 +50,20 @@ type fileStatus struct {
 
 func (s *artifactStatus) changed() bool { return s.ws.Root() != s.root }
 
-func (s *artifactStatus) lookup(path string) fileStatus {
-	if cached, ok := s.files[path]; ok {
-		return cached
+func (s *artifactStatus) lookup(path string) (fileStatus, error) {
+	if time.Now().After(s.deadline) {
+		return fileStatus{}, ErrStatusScanBudget
 	}
+	if cached, ok := s.files[path]; ok {
+		return cached, nil
+	}
+	if s.probesRemaining <= 0 {
+		return fileStatus{}, ErrStatusScanBudget
+	}
+	if err := validateArtifactPath(path); err != nil {
+		return fileStatus{}, err
+	}
+	s.probesRemaining--
 	var result fileStatus
 	if abs, err := paths.Resolve(s.root, path); err == nil {
 		if info, err := os.Stat(abs); err == nil {
@@ -44,21 +71,30 @@ func (s *artifactStatus) lookup(path string) fileStatus {
 		}
 	}
 	s.files[path] = result
-	return result
+	if time.Now().After(s.deadline) {
+		return fileStatus{}, ErrStatusScanBudget
+	}
+	return result, nil
 }
 
 func (s *artifactStatus) inspect(a *Artifact) error {
 	if s.changed() {
 		return ErrRegistryConcurrentChange
 	}
-	output := s.lookup(a.Path)
+	output, err := s.lookup(a.Path)
+	if err != nil {
+		return err
+	}
 	a.Stale, a.Missing = false, !output.exists
 	if output.exists {
 		for _, source := range a.Sources {
 			if s.changed() {
 				return ErrRegistryConcurrentChange
 			}
-			input := s.lookup(strings.TrimSpace(source))
+			input, err := s.lookup(strings.TrimSpace(source))
+			if err != nil {
+				return err
+			}
 			if input.exists && input.modified > output.modified {
 				a.Stale = true
 				break

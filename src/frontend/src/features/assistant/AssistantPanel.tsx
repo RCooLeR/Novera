@@ -54,6 +54,11 @@ const ChatMessage = memo(function ChatMessage({ message }: { message: ChatMsg })
   return (
     <div className={`msg msg--${message.role} ${message.error ? "msg--error" : ""}`}>
       <span className="sr-only">{message.role === "user" ? "You" : "Novera"}</span>
+      {message.role === "assistant" && message.agentHistoryContext && <p className="msg__context" role="note">
+        {message.agentHistoryContext === "interrupted"
+          ? "Interrupted run: transcript status is uncertain. Review completed changes before continuing."
+          : "Stopped or rolled-back run: not included in later requests. Completed changes may remain."}
+      </p>}
       <div className="msg__body">
         {message.role === "assistant" ? <MessageBody content={message.streaming ? deferredPreview : preview} /> : message.content}
         {message.streaming && <span className="msg__cursor">▍</span>}

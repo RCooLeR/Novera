@@ -38,7 +38,7 @@ func (change *encodingChange) validate(e *entry, owners int) error {
 func (t *Transition) openDocument(path string) (*document.FileDocument, error) {
 	e := t.entry
 	if t.encoding == nil {
-		return document.OpenFileForViewer(path, e.doc.Metadata().EncodingOverride, e.identity)
+		return document.OpenFileForViewer(path, e.doc.Metadata().PersistentViewerEncoding(), e.identity)
 	}
 	if err := e.doc.ValidateUnchanged(); err != nil {
 		return nil, err

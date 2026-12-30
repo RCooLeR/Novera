@@ -12,6 +12,10 @@ import (
 )
 
 func TestSearchContinuationPreservesChunkEdges(t *testing.T) {
+	small := searchpkg.Progress{BytesProcessed: 256 << 10, BytesTotal: 8 << 20, OverlapBytes: 4005}
+	if got := searchContinuation(small.BytesTotal, small, true, true, 10); got != small.BytesTotal-small.BytesProcessed+4005 {
+		t.Fatalf("backward search failed to advance using the proven overlap: %d", got)
+	}
 	const chunk int64 = 4 << 20
 	progress := searchpkg.Progress{BytesProcessed: chunk, BytesTotal: 3 * chunk}
 	for _, tc := range []struct {
@@ -141,7 +145,28 @@ func TestSearchRejectsOversizedQueryBeforeFileLookup(t *testing.T) {
 	}
 }
 
-func TestFindNextRejectsUnsupportedPlainSearchSemantics(t *testing.T) {
+func TestFoldedFindQuotesPunctuationAndKeepsSourceWidth(t *testing.T) {
+	const source = "éaK É.K é.K"
+	s, meta, _ := openPrimaryWindowFixture(t, []byte(source))
+	req, err := s.BeginSearchRequest(meta.FileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.SearchAllRequest(req, "é.k", false, false, true, 5)
+	if err != nil || len(result.Hits) != 2 || result.Hits[0].Offset != int64(len("éaK ")) || result.Hits[0].Length != 4 || result.Hits[1].Length != 6 {
+		t.Fatalf("quoted folded search: %+v, %v", result, err)
+	}
+	req, err = s.BeginSearchRequest(meta.FileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hit, err := s.FindPrevRequest(req, "é.k", meta.Size, false, false, true)
+	if err != nil || !hit.Found || hit.Offset != result.Hits[1].Offset || hit.Length != 6 {
+		t.Fatalf("previous: %+v, %v", hit, err)
+	}
+}
+
+func TestFindNextPlainSearchSemanticsByEncoding(t *testing.T) {
 	utf8Path := writeTempFile(t, "unicode.txt", []byte("CAFÉ café"))
 	service := NewFileService()
 	utf8Meta, err := service.OpenFile(utf8Path)
@@ -153,8 +178,8 @@ func TestFindNextRejectsUnsupportedPlainSearchSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !hit.Unsupported {
-		t.Fatalf("non-ASCII case-insensitive search = %+v, want unsupported", hit)
+	if hit.Unsupported || !hit.Found || hit.Offset != 3 || hit.Length != 2 {
+		t.Fatalf("non-ASCII case-insensitive search = %+v, want first É", hit)
 	}
 
 	utf16, err := encodingx.EncodeString("UTF-16LE", "hello world")

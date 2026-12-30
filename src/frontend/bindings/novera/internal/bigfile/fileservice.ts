@@ -21,6 +21,16 @@ import * as manualedit$0 from "./manualedit/models.js";
 import * as $models from "./models.js";
 
 /**
+ * AttachRenderer is called before opening any views in a new main renderer.
+ * Repeated initialization by that renderer must not drop its own owners.
+ */
+export function AttachRenderer(rendererID: string): $CancellablePromise<$models.RetainedEdit[]> {
+    return $Call.ByID(62166758, rendererID).then(($result: any) => {
+        return $$createType1($result);
+    });
+}
+
+/**
  * BeginSearchRequest reserves one bounded, server-owned cancellation identity.
  * The reservation expires after searchTimeout even if the frontend abandons it.
  * Call exactly one *Request method or CancelSearch for each returned ID.
@@ -74,7 +84,7 @@ export function CloseFile(fileID: string): $CancellablePromise<void> {
  */
 export function CsvAddColumnViaDialog(fileID: string, sourceGeneration: number, delimiter: string, columnCount: number, value: string): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(1110146483, fileID, sourceGeneration, delimiter, columnCount, value).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -84,7 +94,7 @@ export function CsvAddColumnViaDialog(fileID: string, sourceGeneration: number, 
  */
 export function CsvDedupeViaDialog(fileID: string, sourceGeneration: number, delimiter: string, hasHeader: boolean, keyColumn: number): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(1348673393, fileID, sourceGeneration, delimiter, hasHeader, keyColumn).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -93,7 +103,7 @@ export function CsvDedupeViaDialog(fileID: string, sourceGeneration: number, del
  */
 export function CsvExportJSONLViaDialog(fileID: string, sourceGeneration: number, delimiter: string, hasHeader: boolean, numberKeys: boolean): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(724714548, fileID, sourceGeneration, delimiter, hasHeader, numberKeys).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -103,7 +113,7 @@ export function CsvExportJSONLViaDialog(fileID: string, sourceGeneration: number
  */
 export function CsvExportSQLiteViaDialog(fileID: string, sourceGeneration: number, delimiter: string, hasHeader: boolean, tableName: string, typedCells: boolean): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(1436630870, fileID, sourceGeneration, delimiter, hasHeader, tableName, typedCells).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -113,7 +123,7 @@ export function CsvExportSQLiteViaDialog(fileID: string, sourceGeneration: numbe
  */
 export function CsvExportXLSXViaDialog(fileID: string, sourceGeneration: number, delimiter: string, hasHeader: boolean, sheetName: string, typedCells: boolean): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(2750541179, fileID, sourceGeneration, delimiter, hasHeader, sheetName, typedCells).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -123,7 +133,7 @@ export function CsvExportXLSXViaDialog(fileID: string, sourceGeneration: number,
  */
 export function CsvFilterViaDialog(fileID: string, sourceGeneration: number, delimiter: string, hasHeader: boolean, column: number, op: string, value: string, negate: boolean): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(2426919946, fileID, sourceGeneration, delimiter, hasHeader, column, op, value, negate).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -133,7 +143,7 @@ export function CsvFilterViaDialog(fileID: string, sourceGeneration: number, del
  */
 export function CsvInspect(fileID: string): $CancellablePromise<$models.CsvInspectResult> {
     return $Call.ByID(792128788, fileID).then(($result: any) => {
-        return $$createType1($result);
+        return $$createType3($result);
     });
 }
 
@@ -142,13 +152,13 @@ export function CsvInspect(fileID: string): $CancellablePromise<$models.CsvInspe
  */
 export function CsvMarkdownPreview(fileID: string, delimiter: string, hasHeader: boolean, maxRows: number): $CancellablePromise<$models.CsvTextPreviewResult> {
     return $Call.ByID(403569035, fileID, delimiter, hasHeader, maxRows).then(($result: any) => {
-        return $$createType2($result);
+        return $$createType4($result);
     });
 }
 
 export function CsvPreview(fileID: string, delimiter: string, hasHeader: boolean, maxRows: number): $CancellablePromise<$models.CsvPreviewResult> {
     return $Call.ByID(1308065476, fileID, delimiter, hasHeader, maxRows).then(($result: any) => {
-        return $$createType3($result);
+        return $$createType5($result);
     });
 }
 
@@ -158,7 +168,7 @@ export function CsvPreview(fileID: string, delimiter: string, hasHeader: boolean
  */
 export function CsvProfile(fileID: string, delimiter: string, hasHeader: boolean): $CancellablePromise<$models.CsvProfileResult> {
     return $Call.ByID(3488062821, fileID, delimiter, hasHeader).then(($result: any) => {
-        return $$createType4($result);
+        return $$createType6($result);
     });
 }
 
@@ -168,7 +178,7 @@ export function CsvProfile(fileID: string, delimiter: string, hasHeader: boolean
  */
 export function CsvProjectViaDialog(fileID: string, sourceGeneration: number, delimiter: string, keepIndices: number[]): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(165873055, fileID, sourceGeneration, delimiter, keepIndices).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -178,7 +188,7 @@ export function CsvProjectViaDialog(fileID: string, sourceGeneration: number, de
  */
 export function CsvRedactViaDialog(fileID: string, sourceGeneration: number, delimiter: string, hasHeader: boolean, columns: $models.CsvRedactColumn[], replacement: string): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(3188274975, fileID, sourceGeneration, delimiter, hasHeader, columns, replacement).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -188,13 +198,13 @@ export function CsvRedactViaDialog(fileID: string, sourceGeneration: number, del
  */
 export function CsvSampleViaDialog(fileID: string, sourceGeneration: number, delimiter: string, hasHeader: boolean, everyN: number): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(3744408314, fileID, sourceGeneration, delimiter, hasHeader, everyN).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
 export function CsvSchema(fileID: string, delimiter: string, hasHeader: boolean): $CancellablePromise<$models.CsvSchemaResult> {
     return $Call.ByID(3148189243, fileID, delimiter, hasHeader).then(($result: any) => {
-        return $$createType5($result);
+        return $$createType7($result);
     });
 }
 
@@ -203,7 +213,7 @@ export function CsvSchema(fileID: string, delimiter: string, hasHeader: boolean)
  */
 export function CsvToSQLConfigPreview(fileID: string, cfg: $models.CsvSqlConfig): $CancellablePromise<$models.CsvTextPreviewResult> {
     return $Call.ByID(710905099, fileID, cfg).then(($result: any) => {
-        return $$createType2($result);
+        return $$createType4($result);
     });
 }
 
@@ -213,7 +223,7 @@ export function CsvToSQLConfigPreview(fileID: string, cfg: $models.CsvSqlConfig)
  */
 export function CsvToSQLConfigViaDialog(fileID: string, sourceGeneration: number, cfg: $models.CsvSqlConfig): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(3756880875, fileID, sourceGeneration, cfg).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -222,7 +232,7 @@ export function CsvToSQLConfigViaDialog(fileID: string, sourceGeneration: number
  */
 export function CsvToSQLPreview(fileID: string, delimiter: string, tableName: string, hasHeader: boolean, includeCreate: boolean): $CancellablePromise<$models.CsvTextPreviewResult> {
     return $Call.ByID(3439646149, fileID, delimiter, tableName, hasHeader, includeCreate).then(($result: any) => {
-        return $$createType2($result);
+        return $$createType4($result);
     });
 }
 
@@ -231,16 +241,16 @@ export function CsvToSQLPreview(fileID: string, delimiter: string, tableName: st
  */
 export function CsvToSQLViaDialog(fileID: string, sourceGeneration: number, delimiter: string, tableName: string, hasHeader: boolean, includeCreate: boolean): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(428322317, fileID, sourceGeneration, delimiter, tableName, hasHeader, includeCreate).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
 /**
  * DiscardEdits drops all staged edits.
  */
-export function DiscardEdits(fileID: string): $CancellablePromise<$models.StagingState> {
-    return $Call.ByID(3793258711, fileID).then(($result: any) => {
-        return $$createType6($result);
+export function DiscardEdits(fileID: string, revision: string): $CancellablePromise<$models.StagingState> {
+    return $Call.ByID(3793258711, fileID, revision).then(($result: any) => {
+        return $$createType8($result);
     });
 }
 
@@ -259,19 +269,19 @@ export function FileSize(fileID: string): $CancellablePromise<number> {
  */
 export function FileState(fileID: string): $CancellablePromise<$models.FileStateResult> {
     return $Call.ByID(907552787, fileID).then(($result: any) => {
-        return $$createType7($result);
+        return $$createType9($result);
     });
 }
 
 export function FindNextRequest(requestID: string, query: string, fromByte: number, regex: boolean, caseSensitive: boolean, wholeWord: boolean): $CancellablePromise<$models.SearchHit> {
     return $Call.ByID(1229834119, requestID, query, fromByte, regex, caseSensitive, wholeWord).then(($result: any) => {
-        return $$createType8($result);
+        return $$createType10($result);
     });
 }
 
 export function FindPrevRequest(requestID: string, query: string, beforeByte: number, regex: boolean, caseSensitive: boolean, wholeWord: boolean): $CancellablePromise<$models.SearchHit> {
     return $Call.ByID(289346419, requestID, query, beforeByte, regex, caseSensitive, wholeWord).then(($result: any) => {
-        return $$createType8($result);
+        return $$createType10($result);
     });
 }
 
@@ -283,7 +293,7 @@ export function FindPrevRequest(requestID: string, query: string, beforeByte: nu
  */
 export function GetCsvGrid(fileID: string, delimiter: string, startByte: number, maxBytes: number): $CancellablePromise<$models.CsvGridResult> {
     return $Call.ByID(885416396, fileID, delimiter, startByte, maxBytes).then(($result: any) => {
-        return $$createType9($result);
+        return $$createType11($result);
     });
 }
 
@@ -293,7 +303,7 @@ export function GetCsvGrid(fileID: string, delimiter: string, startByte: number,
  */
 export function GetDiffWindow(fileID: string, startByte: number, maxBytes: number): $CancellablePromise<$models.DiffWindow> {
     return $Call.ByID(2293174843, fileID, startByte, maxBytes).then(($result: any) => {
-        return $$createType10($result);
+        return $$createType12($result);
     });
 }
 
@@ -304,7 +314,7 @@ export function GetDiffWindow(fileID: string, startByte: number, maxBytes: numbe
  */
 export function GetEditWindow(fileID: string, startByte: number, maxBytes: number): $CancellablePromise<$models.Window> {
     return $Call.ByID(2343628796, fileID, startByte, maxBytes).then(($result: any) => {
-        return $$createType11($result);
+        return $$createType13($result);
     });
 }
 
@@ -315,7 +325,7 @@ export function GetEditWindow(fileID: string, startByte: number, maxBytes: numbe
  */
 export function GetHexWindow(fileID: string, startByte: number, maxBytes: number): $CancellablePromise<$models.HexWindow> {
     return $Call.ByID(914678545, fileID, startByte, maxBytes).then(($result: any) => {
-        return $$createType12($result);
+        return $$createType14($result);
     });
 }
 
@@ -325,7 +335,7 @@ export function GetHexWindow(fileID: string, startByte: number, maxBytes: number
  */
 export function GetJobSnapshot(): $CancellablePromise<$models.JobSnapshot> {
     return $Call.ByID(1174467871).then(($result: any) => {
-        return $$createType13($result);
+        return $$createType15($result);
     });
 }
 
@@ -335,7 +345,7 @@ export function GetJobSnapshot(): $CancellablePromise<$models.JobSnapshot> {
  */
 export function GetMatchWindow(fileID: string, hitOffset: number, hitLength: number, maxBytes: number): $CancellablePromise<$models.MatchWindow> {
     return $Call.ByID(2704531653, fileID, hitOffset, hitLength, maxBytes).then(($result: any) => {
-        return $$createType14($result);
+        return $$createType16($result);
     });
 }
 
@@ -344,7 +354,7 @@ export function GetMatchWindow(fileID: string, hitOffset: number, hitLength: num
  */
 export function GetNextWindow(fileID: string, fromByte: number, maxBytes: number): $CancellablePromise<$models.Window> {
     return $Call.ByID(3363176709, fileID, fromByte, maxBytes).then(($result: any) => {
-        return $$createType11($result);
+        return $$createType13($result);
     });
 }
 
@@ -354,7 +364,7 @@ export function GetNextWindow(fileID: string, fromByte: number, maxBytes: number
  */
 export function GetPrevWindow(fileID: string, currentStart: number, maxBytes: number): $CancellablePromise<$models.Window> {
     return $Call.ByID(1960744817, fileID, currentStart, maxBytes).then(($result: any) => {
-        return $$createType11($result);
+        return $$createType13($result);
     });
 }
 
@@ -365,7 +375,7 @@ export function GetPrevWindow(fileID: string, currentStart: number, maxBytes: nu
  */
 export function GetStagedEditRecovery(fileID: string, revision: string, index: number, offset: number): $CancellablePromise<manualedit$0.StagedEditRecoveryPage> {
     return $Call.ByID(976968841, fileID, revision, index, offset).then(($result: any) => {
-        return $$createType15($result);
+        return $$createType17($result);
     });
 }
 
@@ -374,7 +384,7 @@ export function GetStagedEditRecovery(fileID: string, revision: string, index: n
  */
 export function GetStagedEdits(fileID: string): $CancellablePromise<$models.StagedEdit[]> {
     return $Call.ByID(1432012583, fileID).then(($result: any) => {
-        return $$createType17($result);
+        return $$createType19($result);
     });
 }
 
@@ -383,7 +393,7 @@ export function GetStagedEdits(fileID: string): $CancellablePromise<$models.Stag
  */
 export function GetStagingState(fileID: string): $CancellablePromise<$models.StagingState> {
     return $Call.ByID(2175041062, fileID).then(($result: any) => {
-        return $$createType6($result);
+        return $$createType8($result);
     });
 }
 
@@ -394,7 +404,7 @@ export function GetStagingState(fileID: string): $CancellablePromise<$models.Sta
  */
 export function GetTailWindow(fileID: string, maxBytes: number): $CancellablePromise<$models.Window> {
     return $Call.ByID(4038850250, fileID, maxBytes).then(($result: any) => {
-        return $$createType11($result);
+        return $$createType13($result);
     });
 }
 
@@ -404,7 +414,7 @@ export function GetTailWindow(fileID: string, maxBytes: number): $CancellablePro
  */
 export function GetWindow(fileID: string, startByte: number, maxBytes: number): $CancellablePromise<$models.Window> {
     return $Call.ByID(2814923928, fileID, startByte, maxBytes).then(($result: any) => {
-        return $$createType11($result);
+        return $$createType13($result);
     });
 }
 
@@ -414,8 +424,16 @@ export function GetWindow(fileID: string, startByte: number, maxBytes: number): 
  */
 export function HarvestMatchesViaDialog(fileID: string, pattern: string, caseInsensitive: boolean): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(4019629850, fileID, pattern, caseInsensitive).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
+}
+
+/**
+ * MapOriginalOffset translates the visible source anchor into the edited
+ * coordinate space of the same prepared revision.
+ */
+export function MapOriginalOffset(fileID: string, originalByte: number, revision: string): $CancellablePromise<number> {
+    return $Call.ByID(4063989850, fileID, originalByte, revision);
 }
 
 /**
@@ -425,7 +443,7 @@ export function HarvestMatchesViaDialog(fileID: string, pattern: string, caseIns
  */
 export function OpenFile(path: string): $CancellablePromise<$models.FileMeta> {
     return $Call.ByID(382069238, path).then(($result: any) => {
-        return $$createType18($result);
+        return $$createType20($result);
     });
 }
 
@@ -435,7 +453,7 @@ export function OpenFile(path: string): $CancellablePromise<$models.FileMeta> {
  */
 export function OpenViaDialog(): $CancellablePromise<$models.FileMeta> {
     return $Call.ByID(2517771520).then(($result: any) => {
-        return $$createType18($result);
+        return $$createType20($result);
     });
 }
 
@@ -446,7 +464,7 @@ export function OpenViaDialog(): $CancellablePromise<$models.FileMeta> {
  */
 export function PrepareEditSession(fileID: string): $CancellablePromise<$models.StagingState> {
     return $Call.ByID(4079740945, fileID).then(($result: any) => {
-        return $$createType6($result);
+        return $$createType8($result);
     });
 }
 
@@ -458,7 +476,7 @@ export function PrepareEditSession(fileID: string): $CancellablePromise<$models.
  */
 export function RefreshFile(fileID: string): $CancellablePromise<$models.FileMeta> {
     return $Call.ByID(1000304125, fileID).then(($result: any) => {
-        return $$createType18($result);
+        return $$createType20($result);
     });
 }
 
@@ -468,7 +486,7 @@ export function RefreshFile(fileID: string): $CancellablePromise<$models.FileMet
  */
 export function ReleaseCleanEditSession(fileID: string): $CancellablePromise<$models.StagingState> {
     return $Call.ByID(4030164182, fileID).then(($result: any) => {
-        return $$createType6($result);
+        return $$createType8($result);
     });
 }
 
@@ -479,7 +497,16 @@ export function ReleaseCleanEditSession(fileID: string): $CancellablePromise<$mo
  */
 export function ResolveLine(fileID: string, line: number): $CancellablePromise<$models.LineResolution> {
     return $Call.ByID(4183015142, fileID, line).then(($result: any) => {
-        return $$createType19($result);
+        return $$createType21($result);
+    });
+}
+
+/**
+ * RetainedEdits never opens a path or consults the original document.
+ */
+export function RetainedEdits(): $CancellablePromise<$models.RetainedEdit[]> {
+    return $Call.ByID(1540344673).then(($result: any) => {
+        return $$createType1($result);
     });
 }
 
@@ -489,7 +516,7 @@ export function ResolveLine(fileID: string, line: number): $CancellablePromise<$
  */
 export function SaveCopyViaDialog(fileID: string): $CancellablePromise<$models.SaveResult> {
     return $Call.ByID(1169867108, fileID).then(($result: any) => {
-        return $$createType20($result);
+        return $$createType22($result);
     });
 }
 
@@ -499,13 +526,13 @@ export function SaveCopyViaDialog(fileID: string): $CancellablePromise<$models.S
  */
 export function SavePatch(fileID: string): $CancellablePromise<$models.SaveResult> {
     return $Call.ByID(1419832985, fileID).then(($result: any) => {
-        return $$createType20($result);
+        return $$createType22($result);
     });
 }
 
 export function SearchAllRequest(requestID: string, query: string, regex: boolean, caseSensitive: boolean, wholeWord: boolean, maxHits: number): $CancellablePromise<$models.SearchAllResult> {
     return $Call.ByID(1561391520, requestID, query, regex, caseSensitive, wholeWord, maxHits).then(($result: any) => {
-        return $$createType21($result);
+        return $$createType23($result);
     });
 }
 
@@ -515,7 +542,7 @@ export function SearchAllRequest(requestID: string, query: string, regex: boolea
  */
 export function SetViewerEncoding(fileID: string, generation: number, encoding: string): $CancellablePromise<$models.FileMeta> {
     return $Call.ByID(3394669795, fileID, generation, encoding).then(($result: any) => {
-        return $$createType18($result);
+        return $$createType20($result);
     });
 }
 
@@ -526,7 +553,7 @@ export function SetViewerEncoding(fileID: string, generation: number, encoding: 
  */
 export function SqlAnalyze(fileID: string): $CancellablePromise<$models.SqlSummaryResult> {
     return $Call.ByID(1563764376, fileID).then(($result: any) => {
-        return $$createType22($result);
+        return $$createType24($result);
     });
 }
 
@@ -536,7 +563,7 @@ export function SqlAnalyze(fileID: string): $CancellablePromise<$models.SqlSumma
  */
 export function SqlApplyPresetViaDialog(fileID: string, name: string, a1: string, a2: string, a3: string, a4: string): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(1655907585, fileID, name, a1, a2, a3, a4).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -546,7 +573,7 @@ export function SqlApplyPresetViaDialog(fileID: string, name: string, a1: string
  */
 export function SqlExtractDataViaDialog(fileID: string, tableName: string): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(2269513535, fileID, tableName).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -556,7 +583,7 @@ export function SqlExtractDataViaDialog(fileID: string, tableName: string): $Can
  */
 export function SqlExtractSchemaViaDialog(fileID: string, tableName: string): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(1617829806, fileID, tableName).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -567,7 +594,7 @@ export function SqlExtractSchemaViaDialog(fileID: string, tableName: string): $C
  */
 export function SqlExtractTableViaDialog(fileID: string, tableName: string): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(3125375737, fileID, tableName).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -577,7 +604,7 @@ export function SqlExtractTableViaDialog(fileID: string, tableName: string): $Ca
  */
 export function SqlLint(fileID: string): $CancellablePromise<$models.SqlLintResult> {
     return $Call.ByID(3422427641, fileID).then(($result: any) => {
-        return $$createType23($result);
+        return $$createType25($result);
     });
 }
 
@@ -587,7 +614,7 @@ export function SqlLint(fileID: string): $CancellablePromise<$models.SqlLintResu
  */
 export function SqlListPresets(): $CancellablePromise<string[]> {
     return $Call.ByID(69917632).then(($result: any) => {
-        return $$createType24($result);
+        return $$createType26($result);
     });
 }
 
@@ -598,7 +625,7 @@ export function SqlListPresets(): $CancellablePromise<string[]> {
  */
 export function SqlReplaceViaDialog(fileID: string, find: string, replaceWith: string, regex: boolean, caseInsensitive: boolean, wholeWord: boolean): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(1077960636, fileID, find, replaceWith, regex, caseInsensitive, wholeWord).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -609,17 +636,17 @@ export function SqlReplaceViaDialog(fileID: string, find: string, replaceWith: s
  */
 export function SqlReshapeInsertsViaDialog(fileID: string, mode: string, batchSize: number): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(3588725676, fileID, mode, batchSize).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
 /**
  * SqlSampleFixtureViaDialog writes a small "dev fixture" dump: each table's DDL
- * plus only its first rowsPerTable INSERT rows. Samples contain real data.
+ * plus only its first rowsPerTable INSERT or REPLACE rows. Samples contain real data.
  */
 export function SqlSampleFixtureViaDialog(fileID: string, rowsPerTable: number): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(3698625949, fileID, rowsPerTable).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -630,7 +657,7 @@ export function SqlSampleFixtureViaDialog(fileID: string, rowsPerTable: number):
  */
 export function SqlSchemaDiff(fileIDA: string, fileIDB: string): $CancellablePromise<$models.SqlSchemaDiffResult> {
     return $Call.ByID(3883908852, fileIDA, fileIDB).then(($result: any) => {
-        return $$createType25($result);
+        return $$createType27($result);
     });
 }
 
@@ -639,7 +666,7 @@ export function SqlSchemaDiff(fileIDA: string, fileIDB: string): $CancellablePro
  */
 export function SqlSplitByTableViaDialog(fileID: string): $CancellablePromise<$models.TransformResult> {
     return $Call.ByID(3832893453, fileID).then(($result: any) => {
-        return $$createType0($result);
+        return $$createType2($result);
     });
 }
 
@@ -648,36 +675,38 @@ export function SqlSplitByTableViaDialog(fileID: string): $CancellablePromise<$m
  * It trims the common prefix/suffix so only the genuinely changed bytes are
  * staged, keeping the diff granular and in-place patches minimal.
  */
-export function StageEdit(fileID: string, startByte: number, origLen: number, newText: string): $CancellablePromise<$models.StagingState> {
-    return $Call.ByID(756414490, fileID, startByte, origLen, newText).then(($result: any) => {
-        return $$createType6($result);
+export function StageEdit(fileID: string, startByte: number, origLen: number, newText: string, revision: string): $CancellablePromise<$models.StagingState> {
+    return $Call.ByID(756414490, fileID, startByte, origLen, newText, revision).then(($result: any) => {
+        return $$createType8($result);
     });
 }
 
 // Private type creation functions
-const $$createType0 = $models.TransformResult.createFrom;
-const $$createType1 = $models.CsvInspectResult.createFrom;
-const $$createType2 = $models.CsvTextPreviewResult.createFrom;
-const $$createType3 = $models.CsvPreviewResult.createFrom;
-const $$createType4 = $models.CsvProfileResult.createFrom;
-const $$createType5 = $models.CsvSchemaResult.createFrom;
-const $$createType6 = $models.StagingState.createFrom;
-const $$createType7 = $models.FileStateResult.createFrom;
-const $$createType8 = $models.SearchHit.createFrom;
-const $$createType9 = $models.CsvGridResult.createFrom;
-const $$createType10 = $models.DiffWindow.createFrom;
-const $$createType11 = $models.Window.createFrom;
-const $$createType12 = $models.HexWindow.createFrom;
-const $$createType13 = $models.JobSnapshot.createFrom;
-const $$createType14 = $models.MatchWindow.createFrom;
-const $$createType15 = manualedit$0.StagedEditRecoveryPage.createFrom;
-const $$createType16 = $models.StagedEdit.createFrom;
-const $$createType17 = $Create.Array($$createType16);
-const $$createType18 = $models.FileMeta.createFrom;
-const $$createType19 = $models.LineResolution.createFrom;
-const $$createType20 = $models.SaveResult.createFrom;
-const $$createType21 = $models.SearchAllResult.createFrom;
-const $$createType22 = $models.SqlSummaryResult.createFrom;
-const $$createType23 = $models.SqlLintResult.createFrom;
-const $$createType24 = $Create.Array($Create.Any);
-const $$createType25 = $models.SqlSchemaDiffResult.createFrom;
+const $$createType0 = $models.RetainedEdit.createFrom;
+const $$createType1 = $Create.Array($$createType0);
+const $$createType2 = $models.TransformResult.createFrom;
+const $$createType3 = $models.CsvInspectResult.createFrom;
+const $$createType4 = $models.CsvTextPreviewResult.createFrom;
+const $$createType5 = $models.CsvPreviewResult.createFrom;
+const $$createType6 = $models.CsvProfileResult.createFrom;
+const $$createType7 = $models.CsvSchemaResult.createFrom;
+const $$createType8 = $models.StagingState.createFrom;
+const $$createType9 = $models.FileStateResult.createFrom;
+const $$createType10 = $models.SearchHit.createFrom;
+const $$createType11 = $models.CsvGridResult.createFrom;
+const $$createType12 = $models.DiffWindow.createFrom;
+const $$createType13 = $models.Window.createFrom;
+const $$createType14 = $models.HexWindow.createFrom;
+const $$createType15 = $models.JobSnapshot.createFrom;
+const $$createType16 = $models.MatchWindow.createFrom;
+const $$createType17 = manualedit$0.StagedEditRecoveryPage.createFrom;
+const $$createType18 = $models.StagedEdit.createFrom;
+const $$createType19 = $Create.Array($$createType18);
+const $$createType20 = $models.FileMeta.createFrom;
+const $$createType21 = $models.LineResolution.createFrom;
+const $$createType22 = $models.SaveResult.createFrom;
+const $$createType23 = $models.SearchAllResult.createFrom;
+const $$createType24 = $models.SqlSummaryResult.createFrom;
+const $$createType25 = $models.SqlLintResult.createFrom;
+const $$createType26 = $Create.Array($Create.Any);
+const $$createType27 = $models.SqlSchemaDiffResult.createFrom;

@@ -176,6 +176,28 @@ func decodeSQLBackslashEscape(b byte) byte {
 	}
 }
 
+func startsNoBackslashMode(b byte, reader *bufio.Reader) bool {
+	if b != 'N' && b != 'n' {
+		return false
+	}
+	const tail = "O_BACKSLASH_ESCAPES"
+	next, _ := reader.Peek(len(tail))
+	return bytes.EqualFold(next, []byte(tail))
+}
+
+// Without a dump banner, either MySQL escapes or literal backslashes can
+// be in effect. Both interpretations collapse doubled single quotes.
+func ambiguousLiteralMatch(raw, decoded, find []byte, opts BatchOptions) bool {
+	if hasSQLPlainMatch(decoded, find, opts) {
+		return true
+	}
+	standard := raw[1 : len(raw)-1]
+	if bytes.Contains(standard, []byte("''")) {
+		standard = bytes.ReplaceAll(standard, []byte("''"), []byte("'"))
+	}
+	return hasSQLPlainMatch(standard, find, opts)
+}
+
 func appendSQLSingleQuotedLiteral(dst []byte, value []byte, mysql bool) ([]byte, error) {
 	if len(value) > MaxSQLSerializedOutputLiteralBytes {
 		return nil, fmt.Errorf("%w: rewritten SQL literal exceeds %d bytes", ErrSQLReplaceResourceLimit, MaxSQLSerializedOutputLiteralBytes)

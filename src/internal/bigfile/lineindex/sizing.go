@@ -6,6 +6,19 @@ const (
 	maxPriorityIndexEntries       = 4096
 )
 
+// Keep some of the same fixed anchor budget for line starts spaced by
+// bytes. Long records then need far less scanning between stride anchors.
+func byteStrideForSize(size int64) int64 {
+	const budget = MaxIndexEntries * 9 / 10
+	return max(512<<10, 1+(size-1)/budget)
+}
+
+func NewForSize(size int64) *Index {
+	idx := New(EveryLinesForSize(size))
+	idx.byteStride = byteStrideForSize(size)
+	return idx
+}
+
 // EveryLinesForSize returns a sparse-index stride sized to keep anchor counts
 // predictable for huge short-line files while preserving the historical default
 // for ordinary files.
@@ -14,8 +27,8 @@ func EveryLinesForSize(sizeBytes int64) int64 {
 		return defaultEveryLines
 	}
 	// A file made entirely of one-byte LF records is the actual worst case.
-	// Leave room for the mandatory line-one anchor.
-	anchorBudget := int64(MaxIndexEntries - 1)
+	// Reserve space for the mandatory first line and every byte anchor.
+	anchorBudget := int64(MaxIndexEntries-1) - sizeBytes/byteStrideForSize(sizeBytes)
 	minEvery := sizeBytes / anchorBudget
 	if sizeBytes%anchorBudget != 0 {
 		minEvery++

@@ -8,7 +8,70 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestArtifactPathsAndRegistrySizeBoundUntrustedWork(t *testing.T) {
+	for _, a := range []Artifact{
+		{ID: "deep", Path: strings.Repeat("a/", maxArtifactPathComponents) + "output"},
+		{ID: "long", Path: strings.Repeat("x", maxArtifactPathBytes+1)},
+		{ID: "source", Path: "output", Sources: []string{strings.Repeat("a/", maxArtifactPathComponents) + "source"}},
+	} {
+		data, err := json.Marshal([]Artifact{a})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseRegistry(data); err == nil {
+			t.Fatal("unbounded artifact path was accepted")
+		}
+	}
+	list := make([]Artifact, maxRegistryArtifacts+1)
+	for i := range list {
+		list[i] = Artifact{ID: strconv.Itoa(i), Path: "output"}
+	}
+	data, err := json.Marshal(list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseRegistry(data); err == nil {
+		t.Fatal("oversized artifact list was accepted")
+	}
+}
+
+func TestArtifactStatusBudgetPreservesUnknownState(t *testing.T) {
+	s := New(fakeWS{root: t.TempDir()})
+	_, status, err := s.loadForStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	status.probesRemaining = 1
+	if _, err := status.lookup("first"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := status.lookup("first"); err != nil {
+		t.Fatal("cached path spent another probe:", err)
+	}
+	a := Artifact{Path: "second"}
+	if err := status.inspect(&a); !errors.Is(err, ErrStatusScanBudget) || a.Missing || a.Stale {
+		t.Fatalf("budget exhaustion fabricated freshness: %+v %v", a, err)
+	}
+	status.probesRemaining = 1
+	status.deadline = time.Now().Add(-time.Second)
+	if _, err := status.lookup("third"); !errors.Is(err, ErrStatusScanBudget) {
+		t.Fatalf("expired status scan: %v", err)
+	}
+	if len(status.files) != 1 {
+		t.Fatal("expired scan performed another probe")
+	}
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	if _, err := s.ListArtifacts(); !errors.Is(err, ErrStatusScanBusy) {
+		t.Fatalf("overlapping scan = %v", err)
+	}
+	if _, err := s.GetArtifact("anything"); !errors.Is(err, ErrStatusScanBusy) {
+		t.Fatalf("overlapping artifact lookup = %v", err)
+	}
+}
 
 func TestRegistryAggregateSourceLimit(t *testing.T) {
 	var list []Artifact

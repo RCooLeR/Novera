@@ -24,6 +24,21 @@ func TestCompiledMatchWindowKeepsFoldWidthAndCeiling(t *testing.T) {
 	}
 }
 
+func TestBoundedPatternsUseParsedSyntax(t *testing.T) {
+	for _, pattern := range []string{`\101`, `\(?<=x`} {
+		re, analysis, err := CompileBounded([]byte(pattern), false, 32)
+		if err != nil {
+			t.Fatalf("%q: %v", pattern, err)
+		}
+		if width, err := CompiledMatchWindow(re, 32); err != nil || int64(width) != analysis.MaxMatchBytes {
+			t.Fatalf("%q: inconsistent width %d, %v", pattern, width, err)
+		}
+	}
+	if _, err := CompiledMatchWindow(regexp.MustCompile("a?"), 32); err == nil {
+		t.Fatal("accepted an externally compiled empty match")
+	}
+}
+
 func TestAnalyzeRejectsLookbehind(t *testing.T) {
 	_, err := Analyze([]byte(`(?<=foo)bar`), false, 1024)
 	if err == nil {

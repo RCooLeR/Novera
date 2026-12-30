@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -24,6 +26,15 @@ func (s *Service) runCommand(parent context.Context, command string, timeout tim
 // inside it verbatim, including nested quotes and trailing backslashes.
 func windowsCommandLine(command string) string {
 	return `cmd.exe /d /s /c "` + command + `"`
+}
+
+// cmd.exe silently falls back to the Windows directory for UNC working
+// directories. Only offer a command when the shell can use the reviewed root.
+func checkCommandDirectory(root string) error {
+	if runtime.GOOS == "windows" && (!filepath.IsAbs(root) || len(filepath.VolumeName(root)) != 2 || root[1] != ':') {
+		return errors.New("Windows Agent commands require a folder on a drive letter. Network and WSL share paths cannot be used with cmd.exe")
+	}
+	return nil
 }
 
 func (s *Service) runCommandAt(parent context.Context, root string, generation uint64, command string, timeout time.Duration) (string, error) {

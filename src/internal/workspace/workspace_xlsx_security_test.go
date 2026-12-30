@@ -161,7 +161,10 @@ func TestXLSXSharedStringIndicesAreValidated(t *testing.T) {
 			if tc.index < 0 || tc.index >= 2 {
 				// The dependency treats invalid indices as empty cells.
 				// They must never panic or return data from another shared string.
-				if err != nil || (tc.row == 1 && len(header) != 0) || (tc.row == 2 && len(row) != 0) {
+				// A subsequent valid data row now widens an empty header with a
+				// generated name; it must not recover any shared-string value.
+				invalidHeader := tc.row == 1 && (len(header) != 1 || header[0] != "Column 1")
+				if err != nil || invalidHeader || (tc.row == 2 && len(row) != 0) {
 					t.Fatalf("invalid shared string index %d: header=%v row=%v err=%v", tc.index, header, row, err)
 				}
 				return

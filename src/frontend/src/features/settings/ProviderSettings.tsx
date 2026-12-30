@@ -62,13 +62,15 @@ export default function ProviderSettings({ llm, onDraftChange }: {
   const ownsKey = Boolean(llm.apiKeyRef) || keyStatus === "verified" || keyStatus === "quarantined";
   const protectedKey = ownsKey && !sameLLMCredentialScope(llm, candidate);
   const unavailableKey = keyStatus === "unavailable";
+  const unavailableKeySwitchMessage = "Credential storage is unavailable. Restore access and retry loading settings before changing the provider or base URL. The saved key remains attached to its original destination.";
   const busy = llmConfigSaving || assistantBusy;
   const savedBaseURL = normalizedLLMBaseURL(llm.baseURL);
   const savedEndpointValid = validLLMBaseURL(savedBaseURL);
   const unsupportedURLFields = /[?#]/.test(draft.baseURL) || normalizedLLMBaseURL(draft.baseURL) !== draft.baseURL.trim();
   const saveBlock = dirty
-    ? (unsupportedURLFields ? "Remove credentials, query strings and fragments from the base URL." : null) ??
-      llmConfigError(candidate) ?? (protectedKey ? REMOVE_KEY_BEFORE_SWITCH : null) ??
+    ? (hasTypedKey ? "Save or clear the API key entry before saving AI settings." : null) ??
+      (unsupportedURLFields ? "Remove credentials, query strings and fragments from the base URL." : null) ??
+      llmConfigError(candidate) ?? (protectedKey ? unavailableKey ? unavailableKeySwitchMessage : REMOVE_KEY_BEFORE_SWITCH : null) ??
       (endpointChanged && hasConversation ? "Clear conversations in all tasks before changing the provider or base URL." : null)
     : null;
   const canUseModels = savedEndpointValid && !endpointChanged;
@@ -112,7 +114,7 @@ export default function ProviderSettings({ llm, onDraftChange }: {
     const value = keyInput.current?.value;
     if (!canWriteKey || !value?.trim()) return;
     setKeyError("");
-    if (await setApiKey(value)) clearKeyInput();
+    if (await setApiKey(value.trim())) clearKeyInput();
     else setKeyError(useStore.getState().status?.message || "Could not save the API key.");
   };
 
@@ -241,9 +243,11 @@ export default function ProviderSettings({ llm, onDraftChange }: {
         </label>
         {endpointChanged && <p className="settingsv__note">Save the new destination before loading models or adding its API key.</p>}
         {keyStatusMessage && <p className="settingsv__note" role="status">{keyStatusMessage}</p>}
+        {unavailableKey && ownsKey && <p className="settingsv__note" role="note">{unavailableKeySwitchMessage} No key was deleted or detached.</p>}
         {keyError && !confirmRemoveKey && <p className="settingsv__error" role="alert">{keyError}</p>}
         <div className="settingsv__actions">
           <button type="submit" className="btn" disabled={!canWriteKey || !hasTypedKey}>Save API key</button>
+          {hasTypedKey && <button type="button" className="btn" disabled={busy} onClick={clearKeyInput}>Clear API key entry</button>}
           {ownsKey && !unavailableKey && (
             <button type="button" className="btn btn--danger" disabled={busy} onClick={() => setConfirmRemoveKey(true)}>
               Remove stored key

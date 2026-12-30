@@ -5,6 +5,18 @@ import (
 	"testing"
 )
 
+func TestInspectReaderKeepsDecimalCommas(t *testing.T) {
+	for _, sep := range []rune{';', '\t'} {
+		for _, header := range []string{"", "lat" + string(sep) + "lon\n"} {
+			sample := header + strings.Repeat("52,52"+string(sep)+"-13,40\n", 400)
+			got, err := InspectReader(strings.NewReader(sample), InspectOptions{MaxRows: 1000})
+			if err != nil || got.Delimiter != sep || got.Columns != 2 || got.HasHeader != (header != "") {
+				t.Fatalf("separator %q, header %q: %+v, %v", sep, header, got, err)
+			}
+		}
+	}
+}
+
 func TestInspectReaderKeepsAmbiguousFirstRecordsAsData(t *testing.T) {
 	for _, sample := range []string{
 		"1,Alice,555-1234\n2,Bob,555-9876\n3,Chris,555-4321\n",

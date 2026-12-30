@@ -3,6 +3,7 @@ import { DiffEditor, Editor } from "@monaco-editor/react";
 import type { BeforeMount, OnMount } from "@monaco-editor/react";
 import { monaco } from "./monaco";
 import { useStore, type Tab } from "../../state/store";
+import { installEditorSaveAction } from "./editorSaveAction";
 import { setActiveEditor } from "./editorBridge";
 import { editorModelPath, isTextEditorTab, type EditorModelEntry, type EditorModels } from "./editorModels";
 import ConfirmModal from "../../components/ConfirmModal";
@@ -35,6 +36,7 @@ export default function EditorPane({ tab, workspaceInstanceId, models }: {
   models: EditorModels;
 }) {
   const theme = `novera-${useResolvedTheme()}`;
+  const recreateMissingTab = useStore((s) => s.recreateMissingTab);
   const overwriteStaleTab = useStore((s) => s.overwriteStaleTab);
   const reloadTab = useStore((s) => s.reloadTab);
   const requestSaveCopy = useStore((s) => s.requestSaveCopy);
@@ -45,6 +47,7 @@ export default function EditorPane({ tab, workspaceInstanceId, models }: {
   const clearReveal = useStore((s) => s.clearReveal);
   const editorRef = useRef<EditorInstance | null>(null);
   const applyingStoreText = useRef(false);
+  const saveAction = useRef<{ dispose: () => void } | null>(null);
   const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
   const [conflictAction, setConflictAction] = useState<"reload" | "overwrite" | null>(null);
   const modelPath = editorModelPath(workspaceInstanceId, tab);
@@ -58,7 +61,13 @@ export default function EditorPane({ tab, workspaceInstanceId, models }: {
       const mixed = sourceEnding === "Mixed EOL" || sourceEnding === "CR";
       if (!mixed) setModelLineEnding(entry.model, (sourceEnding ?? savedEnding) === "CRLF" ? "CRLF" : "LF");
       if (entry.content !== content) {
-        if (editor.getOption(monaco.editor.EditorOption.readOnly)) editor.setValue(content);
+        if (entry.sourceVersion !== tab.sourceVersion || editor.getOption(monaco.editor.EditorOption.readOnly)) {
+          // Clean external snapshots replace the undo baseline. Keeping every
+          // previous version of a growing file would retain unbounded text.
+          const view = editor.saveViewState();
+          editor.setValue(content);
+          if (view) editor.restoreViewState(view);
+        }
         else {
           editor.pushUndoStop();
           editor.executeEdits("novera", [{ range: entry.model.getFullModelRange(), text: content, forceMoveMarkers: true }]);
@@ -67,6 +76,7 @@ export default function EditorPane({ tab, workspaceInstanceId, models }: {
         entry.content = content;
         entry.ending = sourceEnding;
       }
+      entry.sourceVersion = tab.sourceVersion;
     } finally {
       applyingStoreText.current = false;
     }
@@ -82,6 +92,8 @@ export default function EditorPane({ tab, workspaceInstanceId, models }: {
       const entry = models.get(modelPath);
       const editor = editorRef.current;
       if (entry && editor?.getModel() === entry.model) entry.viewState = editor.saveViewState();
+      saveAction.current?.dispose();
+      saveAction.current = null;
       setActiveEditor(null);
       editorRef.current = null;
     },
@@ -135,7 +147,7 @@ export default function EditorPane({ tab, workspaceInstanceId, models }: {
     if (models.has(modelPath)) return;
     const current = currentTab(useStore.getState()) ?? tab;
     const model = monaco.editor.createModel(current.content, current.language, monaco.Uri.parse(modelPath));
-    models.set(modelPath, { model, viewState: null, content: current.content, ending: lineEnding(current.content) });
+    models.set(modelPath, { model, viewState: null, content: current.content, sourceVersion: current.sourceVersion, ending: lineEnding(current.content) });
   };
 
   const onMount: OnMount = (editor) => {
@@ -152,12 +164,8 @@ export default function EditorPane({ tab, workspaceInstanceId, models }: {
 
     editorRef.current = editor;
     setActiveEditor({ editor, workspaceInstanceId, tabInstanceId: tab.instanceId });
-    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
-      const state = useStore.getState();
-      if (state.activePath !== tab.path || !currentTab(state) || state.workspaceTransitioning) return;
-      if (tab.recovery) state.requestSaveCopy("as", tab.path);
-      else void state.saveTab(tab.path);
-    });
+    saveAction.current?.dispose();
+    saveAction.current = installEditorSaveAction(editor, workspaceInstanceId, tab.instanceId, tab.path);
     const pr = state.pendingReveal;
     if (pr?.path === tab.path) {
       applyReveal(editor, pr.line, pr.column);
@@ -181,7 +189,10 @@ export default function EditorPane({ tab, workspaceInstanceId, models }: {
       )}
       {tab.staleOnDisk && (
         <div className="disk-banner">
-          <span>The disk version changed or is unavailable. Your editor version is preserved.</span>
+          <span>{tab.missingOnDisk ? "The file was removed. Your editor version is unsaved until it is recreated or saved elsewhere." : "The disk version changed or is unavailable. Your editor version is preserved."}</span>
+          {tab.missingOnDisk && <button className="btn" disabled={workspaceTransitioning} onClick={() => void recreateMissingTab(tab.path)}>
+            Recreate file
+          </button>}
           <button className="btn" onClick={() => void openDiskDiff(tab.path)} disabled={workspaceTransitioning || !tab.staleRevision}>
             Compare…
           </button>
@@ -230,9 +241,9 @@ export default function EditorPane({ tab, workspaceInstanceId, models }: {
             const entry = models.get(modelPath);
             if (applyingStoreText.current || !entry || !current) return;
             entry.content = value ?? "";
-            entry.ending = entry.model.getEOL() === "\r\n" ? "CRLF" : "LF";
+            entry.ending = entry.model.getLineCount() > 1 ? (entry.model.getEOL() === "\r\n" ? "CRLF" : "LF") : null;
             if (needsEndingChoice || state.workspaceTransitioning || current.sourceVersion !== tab.sourceVersion) return;
-            state.updateContent(tab.path, entry.content);
+            state.updateContent(tab.path, entry.content, entry.ending);
           }}
           onMount={onMount}
           options={{

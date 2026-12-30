@@ -25,7 +25,7 @@ func NewTableReader(r io.Reader, delimiter rune) (*TableReader, error) {
 	if err := skipInputBOM(br); err != nil {
 		return nil, err
 	}
-	reader, err := newBoundedCSVReader(context.Background(), br, csvReaderConfig{Delimiter: delimiter, StrictLines: true})
+	reader, err := newBoundedCSVReader(context.Background(), br, csvReaderConfig{Delimiter: delimiter, StrictLines: true, PreserveQuotedCRLF: true})
 	if err != nil {
 		return nil, err
 	}

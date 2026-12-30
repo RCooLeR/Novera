@@ -16,6 +16,7 @@ export interface DbSlice extends DbQuerySlice {
   dbTablesError: string;
   dbTablesLoading: boolean; // tables for the active connection are being fetched
   dbSql: Record<string, string>;
+  dbGeneratedSql: Record<string, string>;
   dbHistory: Record<string, string[]>;
   // actions — database
   loadDbProfiles: () => Promise<void>;
@@ -44,6 +45,7 @@ export const createDbSlice: StateCreator<State, [], [], DbSlice> = (set, get, st
   dbTablesError: "",
   dbTablesLoading: false,
   dbSql: {},
+  dbGeneratedSql: {},
   dbHistory: {},
 
   loadDbProfiles: async () => {
@@ -111,11 +113,13 @@ export const createDbSlice: StateCreator<State, [], [], DbSlice> = (set, get, st
         const st = get();
         const tabs = st.tabs.filter((t) => t.path !== `db:${id}`);
         const { [id]: _removed, ...dbSql } = st.dbSql;
+        const { [id]: _preview, ...dbGeneratedSql } = st.dbGeneratedSql;
         const { [id]: _query, ...dbQueries } = st.dbQueries;
         const { [id]: _history, ...dbHistory } = st.dbHistory;
         set({
           tabs,
           dbSql,
+          dbGeneratedSql,
           dbHistory,
           dbQueries,
           dbTablesError: st.activeDbId === id ? "" : st.dbTablesError,
@@ -191,7 +195,10 @@ export const createDbSlice: StateCreator<State, [], [], DbSlice> = (set, get, st
       if (draft?.trim() && draft !== sql) {
         get().patchDbQuery(id, { preview: sql });
       } else {
-        get().setDbSql(id, sql);
+        set((st) => ({
+          dbSql: { ...st.dbSql, [id]: sql },
+          dbGeneratedSql: { ...st.dbGeneratedSql, [id]: sql },
+        }));
         get().patchDbQuery(id, { preview: "" });
       }
     } catch (e) {

@@ -26,7 +26,7 @@ func TestSaveCopyUsesExactCopyOnlyPublicationAndPreservesStaging(t *testing.T) {
 	defer func() { _ = svc.CloseFile(meta.FileID) }()
 
 	prepareEditSessionForTest(t, svc, meta.FileID)
-	if _, err := svc.StageEdit(meta.FileID, 6, 5, "delta"); err != nil {
+	if _, err := svc.StageEdit(meta.FileID, 6, 5, "delta", editRevisionForTest(svc, meta.FileID)); err != nil {
 		t.Fatal(err)
 	}
 	result, err := svc.saveCopy(meta.FileID, outputPath)
@@ -62,11 +62,11 @@ func TestSaveCopyImmediatelyAfterInsertBeforeStagedText(t *testing.T) {
 		t.Fatal(err)
 	}
 	prepareEditSessionForTest(t, svc, meta.FileID)
-	if _, err := svc.StageEdit(meta.FileID, 0, 2, "aXb"); err != nil {
+	if _, err := svc.StageEdit(meta.FileID, 0, 2, "aXb", editRevisionForTest(svc, meta.FileID)); err != nil {
 		t.Fatal(err)
 	}
 	const want = "aYXb"
-	if _, err := svc.StageEdit(meta.FileID, 0, 3, want); err != nil {
+	if _, err := svc.StageEdit(meta.FileID, 0, 3, want, editRevisionForTest(svc, meta.FileID)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.saveCopy(meta.FileID, output); err != nil {
@@ -90,7 +90,7 @@ func TestSaveCopyRejectsSourceAliasWithoutMutation(t *testing.T) {
 	defer func() { _ = svc.CloseFile(meta.FileID) }()
 
 	prepareEditSessionForTest(t, svc, meta.FileID)
-	if _, err := svc.StageEdit(meta.FileID, 6, 5, "delta"); err != nil {
+	if _, err := svc.StageEdit(meta.FileID, 6, 5, "delta", editRevisionForTest(svc, meta.FileID)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.saveCopy(meta.FileID, sourcePath); !errors.Is(err, ErrOutputAliasesSource) {
@@ -156,7 +156,7 @@ func TestEditRPCsRejectReadOnlyFormats(t *testing.T) {
 			if _, err := service.PrepareEditSession(meta.FileID); !errors.Is(err, ErrFileNotEditable) {
 				t.Fatalf("PrepareEditSession error = %v, want ErrFileNotEditable", err)
 			}
-			if _, err := service.StageEdit(meta.FileID, 0, 1, "x"); !errors.Is(err, ErrFileNotEditable) {
+			if _, err := service.StageEdit(meta.FileID, 0, 1, "x", editRevisionForTest(service, meta.FileID)); !errors.Is(err, ErrFileNotEditable) {
 				t.Fatalf("StageEdit error = %v, want ErrFileNotEditable", err)
 			}
 		})
@@ -194,7 +194,7 @@ func TestEditRPCsRejectUnsupportedBytesBeyondMetadataSample(t *testing.T) {
 				t.Fatalf("GetDiffWindow error = %v, want ErrFileNotEditable", err)
 			}
 			prepareEditSessionForTest(t, service, meta.FileID)
-			if _, err := service.StageEdit(meta.FileID, lateOffset, int64(len(test.suffix)), strings.Repeat("x", len(test.suffix))); !errors.Is(err, ErrFileNotEditable) {
+			if _, err := service.StageEdit(meta.FileID, lateOffset, int64(len(test.suffix)), strings.Repeat("x", len(test.suffix)), editRevisionForTest(service, meta.FileID)); !errors.Is(err, ErrFileNotEditable) {
 				t.Fatalf("StageEdit error = %v, want ErrFileNotEditable", err)
 			}
 			got, err := os.ReadFile(path)

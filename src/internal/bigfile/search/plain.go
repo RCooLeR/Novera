@@ -31,6 +31,7 @@ type Progress struct {
 	BytesProcessed int64
 	BytesTotal     int64
 	Matches        int64
+	OverlapBytes   int64 // Right context needed to resume a backward regexp search.
 }
 
 // ReaderAtSize is the file interface needed for chunked search.
@@ -98,6 +99,26 @@ func CollectPlain(ctx context.Context, r ReaderAtSize, pattern []byte, opts Plai
 	return results, nil
 }
 
+const defaultPlainChunk = 32 << 20
+const firstFindChunk = 256 << 10
+
+// Start interactive finds with a small read. Bulk scans and explicit chunk
+// sizes keep their original throughput and boundary behavior.
+func plainReadSize(opts PlainOptions, patternBytes int) (size int, grow bool) {
+	size = opts.ChunkSize
+	if size == 0 {
+		size = defaultPlainChunk
+		if opts.MaxHits == 1 {
+			size = max(firstFindChunk, patternBytes)
+			grow = true
+		}
+	}
+	if opts.WholeWord {
+		size = max(size, patternBytes+utf8.UTFMax)
+	}
+	return size, grow
+}
+
 // FindPlain scans a file-like object in chunks and emits matches.
 // It handles matches crossing chunk boundaries by carrying len(pattern)-1 bytes.
 func FindPlain(ctx context.Context, r ReaderAtSize, pattern []byte, opts PlainOptions, emit func(Match) error) error {
@@ -110,12 +131,7 @@ func FindPlain(ctx context.Context, r ReaderAtSize, pattern []byte, opts PlainOp
 	if err := validatePlainAlignment(pattern, opts); err != nil {
 		return err
 	}
-	if opts.ChunkSize == 0 {
-		opts.ChunkSize = 32 * 1024 * 1024
-	}
-	if opts.WholeWord && opts.ChunkSize < len(pattern)+utf8.UTFMax {
-		opts.ChunkSize = len(pattern) + utf8.UTFMax
-	}
+	chunk, grow := plainReadSize(opts, len(pattern))
 
 	size := r.Size()
 	if size < 0 {
@@ -136,7 +152,7 @@ func FindPlain(ctx context.Context, r ReaderAtSize, pattern []byte, opts PlainOp
 		keepSize = len(pattern) + 2*utf8.UTFMax
 	}
 	// Retain only the suffix needed by the next read, in the same buffer.
-	window := make([]byte, 0, min(size, int64(opts.ChunkSize+keepSize)))
+	var window []byte
 	needle := pattern
 	if opts.CaseInsensitive {
 		needle = asciifold.Fold(pattern)
@@ -156,13 +172,18 @@ func FindPlain(ctx context.Context, r ReaderAtSize, pattern []byte, opts PlainOp
 		default:
 		}
 
-		want := opts.ChunkSize
+		want := chunk
 		if remaining := size - off; remaining < int64(want) {
 			want = int(remaining)
 		}
 
 		windowStart := off - int64(len(window))
 		carry := len(window)
+		if cap(window) < carry+want {
+			buf := make([]byte, min(size-off+int64(carry), int64(chunk+keepSize)))
+			copy(buf, window)
+			window = buf
+		}
 		window = window[:carry+want]
 		n, err := r.ReadAt(window[carry:], off)
 		if err != nil && !errors.Is(err, io.EOF) {
@@ -231,6 +252,9 @@ func FindPlain(ctx context.Context, r ReaderAtSize, pattern []byte, opts PlainOp
 		if reachedMaxHits {
 			return nil
 		}
+		if grow {
+			chunk = min(2*chunk, defaultPlainChunk)
+		}
 	}
 
 	return nil
@@ -248,12 +272,7 @@ func FindPlainBackward(ctx context.Context, r ReaderAtSize, pattern []byte, opts
 	if err := validatePlainAlignment(pattern, opts); err != nil {
 		return err
 	}
-	if opts.ChunkSize == 0 {
-		opts.ChunkSize = 32 * 1024 * 1024
-	}
-	if opts.WholeWord && opts.ChunkSize < len(pattern)+utf8.UTFMax {
-		opts.ChunkSize = len(pattern) + utf8.UTFMax
-	}
+	chunk, grow := plainReadSize(opts, len(pattern))
 
 	size := r.Size()
 	if size < 0 {
@@ -273,7 +292,7 @@ func FindPlainBackward(ctx context.Context, r ReaderAtSize, pattern []byte, opts
 	if opts.CaseInsensitive {
 		needle = asciifold.Fold(pattern)
 	}
-	buf := make([]byte, opts.ChunkSize+2*keepSize)
+	var buf []byte
 	var processed int64
 	hits := 0
 	for end > 0 {
@@ -283,7 +302,7 @@ func FindPlainBackward(ctx context.Context, r ReaderAtSize, pattern []byte, opts
 		default:
 		}
 
-		chunkStart := end - int64(opts.ChunkSize)
+		chunkStart := end - int64(chunk)
 		if chunkStart < 0 {
 			chunkStart = 0
 		}
@@ -291,10 +310,7 @@ func FindPlainBackward(ctx context.Context, r ReaderAtSize, pattern []byte, opts
 		if readStart < 0 {
 			readStart = 0
 		}
-		readEnd := end + int64(keepSize)
-		if readEnd > size {
-			readEnd = size
-		}
+		readEnd := end + min(int64(keepSize), size-end)
 
 		want := int(readEnd - readStart)
 		if want > len(buf) {
@@ -352,6 +368,9 @@ func FindPlainBackward(ctx context.Context, r ReaderAtSize, pattern []byte, opts
 		}
 
 		end = chunkStart
+		if grow {
+			chunk = min(2*chunk, defaultPlainChunk)
+		}
 	}
 
 	return nil

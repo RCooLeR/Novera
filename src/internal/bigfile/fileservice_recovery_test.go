@@ -108,7 +108,7 @@ func TestSavePatchIsDisabledAndPreservesSourceStagingAndRecoveryEvidence(t *test
 
 	replacement := []byte("TRUSTED-current-data\n")
 	prepareEditSessionForTest(t, svc, meta.FileID)
-	state, err := svc.StageEdit(meta.FileID, 0, int64(len(original)), string(replacement))
+	state, err := svc.StageEdit(meta.FileID, 0, int64(len(original)), string(replacement), editRevisionForTest(svc, meta.FileID))
 	if err != nil {
 		t.Fatalf("StageEdit: %v", err)
 	}
@@ -163,7 +163,7 @@ func TestRefreshFileRefusesToDiscardStagedEdits(t *testing.T) {
 	defer func() { _ = svc.CloseFile(meta.FileID) }()
 
 	prepareEditSessionForTest(t, svc, meta.FileID)
-	if _, err := svc.StageEdit(meta.FileID, 0, 5, "ALPHA"); err != nil {
+	if _, err := svc.StageEdit(meta.FileID, 0, 5, "ALPHA", editRevisionForTest(svc, meta.FileID)); err != nil {
 		t.Fatal(err)
 	}
 	request, err := svc.BeginSearchRequest(meta.FileID)

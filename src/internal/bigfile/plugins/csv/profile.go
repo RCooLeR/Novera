@@ -220,7 +220,7 @@ func ProfileColumns(ctx context.Context, r io.Reader, opts SchemaOptions) (Profi
 			NonNull:        a.nonNull,
 			Null:           a.null,
 			Distinct:       len(a.counts),
-			DistinctCapped: a.capped,
+			DistinctCapped: a.capped || report.TruncatedSample,
 			Min:            a.min,
 			Max:            a.max,
 			Top:            top,

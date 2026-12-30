@@ -35,6 +35,10 @@ func (s *Service) ListTables(ctx context.Context, id string) ([]Table, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.listTables(ctx, p)
+}
+
+func (s *Service) listTables(ctx context.Context, p Profile) ([]Table, error) {
 	conn, err := s.open(p)
 	if err != nil {
 		return nil, cleanDBErr(err)
@@ -185,6 +189,11 @@ func (s *Service) Query(ctx context.Context, id, query string, limit int) (Query
 	if err != nil {
 		return QueryResult{}, err
 	}
+	return s.query(ctx, p, query, limit)
+}
+
+func (s *Service) query(ctx context.Context, p Profile, query string, limit int) (QueryResult, error) {
+	parent := ctx
 	safe, err := sqlguard.NormalizeReadOnly(query, sqlguard.Options{Kind: p.Kind, AllowWith: true})
 	if err != nil {
 		return QueryResult{}, err
@@ -208,12 +217,12 @@ func (s *Service) Query(ctx context.Context, id, query string, limit int) (Query
 	result, err := querySQLiteReadOnly(ctx, conn, p.File, safe, limit)
 	if err != nil {
 		if ctx.Err() != nil {
-			return QueryResult{}, ctx.Err()
+			return QueryResult{}, databaseOperationTimeout(parent, ctx, "Query", queryTimeout)
 		}
 		return QueryResult{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return QueryResult{}, err
+		return QueryResult{}, databaseOperationTimeout(parent, ctx, "Query", queryTimeout)
 	}
 	result.RowCount = len(result.Rows)
 	result.ElapsedMs = time.Since(start).Milliseconds()

@@ -105,6 +105,7 @@ func (s *Service) writeFileInWorkspace(root string, generation uint64, rel, cont
 	if err != nil {
 		return WriteResult{}, err
 	}
+	var original []byte
 	if expectedRevision == "" {
 		if _, statErr := os.Lstat(abs); statErr == nil {
 			return WriteResult{}, ErrStale
@@ -120,7 +121,11 @@ func (s *Service) writeFileInWorkspace(root string, generation uint64, rel, cont
 		// attempting a create. It is never permission to overwrite a file that
 		// appeared in the meantime; explicit conflict resolution must first read
 		// that file and submit its exact current revision.
-		current := revisionOfFile(abs)
+		original, _, err = readRegularFileBounded(abs, maxEditorBytes)
+		if err != nil {
+			return WriteResult{}, err
+		}
+		current := revisionOfBytes(original)
 		if current != expectedRevision {
 			return WriteResult{}, ErrStale
 		}
@@ -134,7 +139,7 @@ func (s *Service) writeFileInWorkspace(root string, generation uint64, rel, cont
 		}
 		return WriteResult{}, statErr
 	}
-	data, err := encodeText(content, encoding)
+	data, err := encodeTextPreserving(content, encoding, original)
 	if err != nil {
 		return WriteResult{}, err
 	}
@@ -159,10 +164,11 @@ func (s *Service) writeFileInWorkspace(root string, generation uint64, rel, cont
 			}
 		}
 	}
-	if err := s.writeAtomic(abs, data, publish); err != nil {
+	var warning string
+	if err := s.writeAtomic(abs, data, publish, func(message string) { warning = message }); err != nil {
 		return WriteResult{}, err
 	}
-	return WriteResult{Path: rel, Revision: revisionOfBytes(data)}, nil
+	return WriteResult{Path: rel, Revision: revisionOfBytes(data), Warning: warning}, nil
 }
 
 // ReadRawBounded returns exact bytes only when the target is a regular file no
@@ -287,7 +293,7 @@ func assertContainedReal(root, abs string) error {
 	return nil
 }
 
-func (s *Service) writeAtomic(abs string, data []byte, publish func(string, string) error) (err error) {
+func (s *Service) writeAtomic(abs string, data []byte, publish func(string, string) error, warnings ...func(string)) (err error) {
 	if s.selfWrite != nil {
 		s.selfWrite.Suppress(abs)
 		if tracker, ok := s.selfWrite.(interface{ FinishWrite(string, string) }); ok {
@@ -325,7 +331,24 @@ func (s *Service) writeAtomic(abs string, data []byte, publish func(string, stri
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return publish(tmpName, abs)
+	err = publish(tmpName, abs)
+	var warning *savedWithBackupWarning
+	if errors.As(err, &warning) {
+		if len(warnings) > 0 && warnings[0] != nil {
+			warnings[0](warning.Error())
+		}
+		return nil
+	}
+	return err
+}
+
+// A committed replacement is successful even when deleting its private backup
+// fails. Keep that warning separate from an unsuccessful save, including for
+// watcher acknowledgement and callers that do not expose a warning field.
+type savedWithBackupWarning struct{ path string }
+
+func (e *savedWithBackupWarning) Error() string {
+	return fmt.Sprintf("File saved. The original backup could not be removed and remains at %q", e.path)
 }
 
 func revisionOfBytes(data []byte) string {

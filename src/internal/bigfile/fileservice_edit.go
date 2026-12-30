@@ -35,6 +35,7 @@ const maxPreparedEditSessions = 4
 var (
 	ErrInPlaceSaveDisabled     = errors.New("in-place save is disabled; use Save as copy")
 	ErrEditPreparationRequired = errors.New("large-file editing must be prepared before staging changes")
+	ErrStagedVersionChanged    = errors.New("the staged version changed. Reload the edit window before continuing")
 	ErrPreparedEditLimit       = errors.New("prepared edit session limit reached")
 	ErrEditSessionDirty        = errors.New("cannot release an edit session with staged changes")
 	ErrEditRequestTooLarge     = errors.New("edit request exceeds the bounded bridge limit")
@@ -248,13 +249,18 @@ func (s *FileService) SaveCopyViaDialog(fileID string) (SaveResult, error) {
 	if strings.TrimSpace(dst) == "" {
 		return SaveResult{}, nil // cancelled
 	}
+	approval.destination, err = s.reviewOutputDestination(dst)
+	if err != nil {
+		return SaveResult{}, err
+	}
 	return s.saveCopyApproved(fileID, dst, approval)
 }
 
 type saveCopyApproval struct {
-	generation uint64
-	edit       *manualedit.Session
-	revision   uint64
+	generation  uint64
+	edit        *manualedit.Session
+	revision    uint64
+	destination *outputDestination
 }
 
 func captureSaveCopyApproval(file *session.File) (saveCopyApproval, error) {
@@ -286,14 +292,15 @@ const editWindowBytes = 1 << 20 // 1 MiB editable window budget
 
 // StagingState summarizes pending edits and which save modes are available.
 type StagingState struct {
-	EditCount        int   `json:"editCount"`
-	SavedCopy        bool  `json:"savedCopy"`
-	ResumeByte       int64 `json:"resumeByte"`
-	OriginalSize     int64 `json:"originalSize"`
-	EditedSize       int64 `json:"editedSize"`
-	NetDelta         int64 `json:"netDelta"`
-	LengthPreserving bool  `json:"lengthPreserving"`
-	InPlaceEligible  bool  `json:"inPlaceEligible"`
+	Revision         string `json:"revision"`
+	EditCount        int    `json:"editCount"`
+	SavedCopy        bool   `json:"savedCopy"`
+	ResumeByte       int64  `json:"resumeByte"`
+	OriginalSize     int64  `json:"originalSize"`
+	EditedSize       int64  `json:"editedSize"`
+	NetDelta         int64  `json:"netDelta"`
+	LengthPreserving bool   `json:"lengthPreserving"`
+	InPlaceEligible  bool   `json:"inPlaceEligible"`
 }
 
 // SaveResult describes a completed save.
@@ -315,7 +322,7 @@ func editableEncoding(encoding, lineEnding string) bool {
 // StageEdit reconciles the window [startByte, startByte+origLen) with newText.
 // It trims the common prefix/suffix so only the genuinely changed bytes are
 // staged, keeping the diff granular and in-place patches minimal.
-func (s *FileService) StageEdit(fileID string, startByte int64, origLen int64, newText string) (StagingState, error) {
+func (s *FileService) StageEdit(fileID string, startByte int64, origLen int64, newText, revision string) (StagingState, error) {
 	if err := validateStageEditRequest(startByte, origLen, newText); err != nil {
 		return StagingState{}, err
 	}
@@ -338,6 +345,9 @@ func (s *FileService) StageEdit(fileID string, startByte int64, origLen int64, n
 	if !sess.MatchesSourceGeneration(f.Path, f.Generation) {
 		return StagingState{}, manualedit.ErrSessionGenerationChanged
 	}
+	if revision == "" || revision != sess.RevisionToken() {
+		return StagingState{}, ErrStagedVersionChanged
+	}
 	if endByte > sess.Size() {
 		return StagingState{}, errors.New("edit range is outside the staged document")
 	}
@@ -354,7 +364,7 @@ func (s *FileService) StageEdit(fileID string, startByte int64, origLen int64, n
 	newBytes := []byte(newText)
 
 	// Trim the common prefix and suffix so only genuinely changed bytes become
-	// part of the bounded undo history.
+	// part of the current staged replacement.
 	pre := 0
 	for pre < len(oldBytes) && pre < len(newBytes) && oldBytes[pre] == newBytes[pre] {
 		pre++
@@ -379,21 +389,24 @@ func (s *FileService) StageEdit(fileID string, startByte int64, origLen int64, n
 	if editEnd == editStart && len(editText) == 0 {
 		return stagingState(f), nil
 	}
-	if err := sess.ApplyEdit(manualedit.Edit{Start: editStart, End: editEnd, Text: editText}); err != nil {
+	if err := sess.ApplyStagedEdit(manualedit.Edit{Start: editStart, End: editEnd, Text: editText}); err != nil {
 		return StagingState{}, err
 	}
 	return stagingState(f), nil
 }
 
 // DiscardEdits drops all staged edits.
-func (s *FileService) DiscardEdits(fileID string) (StagingState, error) {
+func (s *FileService) DiscardEdits(fileID, revision string) (StagingState, error) {
 	// GetEdit serializes discard with StageEdit for this file alone. Do not
 	// make unrelated tabs wait behind a save or preparation on this session.
-	f, ok := s.reg.GetEdit(fileID)
+	f, ok := s.reg.GetRecovery(fileID)
 	if !ok {
 		return StagingState{}, fmt.Errorf("unknown file id %q", fileID)
 	}
 	defer f.Release()
+	if revision != f.Edit.RevisionToken() {
+		return StagingState{}, ErrStagedVersionChanged
+	}
 	if f.Edit != nil {
 		if err := f.Edit.DiscardEdits(); err != nil {
 			return StagingState{}, err
@@ -401,7 +414,12 @@ func (s *FileService) DiscardEdits(fileID string) (StagingState, error) {
 	}
 	f.ResetEdits()
 	s.releasePreparedEdit(fileID)
-	return stagingState(f), nil
+	state := stagingState(f)
+	f.Release()
+	if h := s.reg.CloseDiscarded(fileID); h != nil {
+		return state, h.Finish()
+	}
+	return state, nil
 }
 
 // GetStagingState reports current pending-edit status.
@@ -435,6 +453,23 @@ func (s *FileService) saveCopyApproved(fileID string, dstPath string, approval s
 		return SaveResult{}, fmt.Errorf("unknown file id %q", fileID)
 	}
 	defer f.Release()
+	sourceInfo, err := f.Doc.OpenedFileInfo()
+	if err != nil {
+		return SaveResult{}, err
+	}
+	if err := rejectServiceOutputAlias(f.Path, sourceInfo, dstPath); err != nil {
+		return SaveResult{}, err
+	}
+	if approval.destination == nil {
+		var err error
+		approval.destination, err = s.reviewOutputDestination(dstPath)
+		if err != nil {
+			return SaveResult{}, err
+		}
+	}
+	if err := approval.destination.validate(); err != nil {
+		return SaveResult{}, err
+	}
 	if !approval.matches(f) {
 		return SaveResult{}, ErrSaveCopyStateChanged
 	}
@@ -448,6 +483,7 @@ func (s *FileService) saveCopyApproved(fileID string, dstPath string, approval s
 	bytesWritten, err := s.runServiceJob(jobSpec{
 		Title: "Save edited copy", Kind: jobKindTransform, FileID: fileID, Total: total,
 	}, func(ctx context.Context, report func(int64, int64, string)) (int64, error) {
+		ctx = withOutputDestination(ctx, approval.destination)
 		report(0, total, "verifying source")
 		if err := f.Edit.ValidateSourceContext(ctx, func(completed, _ int64) {
 			report(completed, total, "verifying prepared source")
@@ -518,13 +554,14 @@ func (s *FileService) SavePatch(fileID string) (SaveResult, error) {
 func stagingState(f *session.File) StagingState {
 	if f.Edit == nil || !f.Edit.HasEdits() {
 		size := f.Doc.Size()
-		return StagingState{OriginalSize: size, EditedSize: size}
+		return StagingState{Revision: f.Edit.RevisionToken(), OriginalSize: size, EditedSize: size}
 	}
 	orig := f.Edit.OriginalSize()
 	edited := f.Edit.Size()
 	net := edited - orig
 	lengthPreserving := net == 0
 	return StagingState{
+		Revision:         f.Edit.RevisionToken(),
 		EditCount:        f.Edit.EditCount(),
 		SavedCopy:        f.Edit.SavedCopy(),
 		ResumeByte:       f.Edit.ResumeByte(),

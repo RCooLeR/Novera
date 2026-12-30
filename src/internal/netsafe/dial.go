@@ -49,6 +49,7 @@ var blockedAddressPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("2001:db8::/32"),
 	netip.MustParsePrefix("fc00::/7"),
 	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("fec0::/10"),
 	netip.MustParsePrefix("ff00::/8"),
 }
 
@@ -109,6 +110,11 @@ func PolicyDialContext(resolver IPResolver, dial DialContextFunc) DialContextFun
 		loopbackOnly := isExplicitLoopbackHost(host)
 		vetted := make([]netip.Addr, 0, len(ips))
 		for _, ip := range ips {
+			// Prefix checks require an address without a zone. Never accept
+			// scoped literals or resolver answers, even on mapped addresses.
+			if ip.Zone() != "" {
+				return nil, errors.New("IPv6 zones are not supported")
+			}
 			addr := ip.Unmap()
 			if !addr.IsValid() {
 				return nil, fmt.Errorf("resolve %q: invalid address", host)
@@ -163,7 +169,7 @@ func validateDialAddress(host string, addr netip.Addr, loopbackOnly bool) error 
 }
 
 func isBlockedAddress(addr netip.Addr) bool {
-	if !addr.IsValid() || !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+	if !addr.IsValid() || addr.Zone() != "" || !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
 		return true
 	}
 	for _, prefix := range blockedAddressPrefixes {

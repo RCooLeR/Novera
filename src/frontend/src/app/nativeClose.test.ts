@@ -23,7 +23,7 @@ describe("native close handshake", () => {
 
     expect(outcome).toBe("blocked");
     expect(decisions).toEqual([{ nonce, hasUnsavedResources: true }]);
-    expect(setStatus).toHaveBeenCalledWith(expect.stringContaining("unsaved changes"), "error");
+    expect(setStatus).not.toHaveBeenCalled();
   });
 
   it("authorizes only by returning the exact nonce with a current clean decision", async () => {

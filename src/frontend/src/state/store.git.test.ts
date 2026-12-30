@@ -82,6 +82,9 @@ function installWorkspace(workspaceInstanceId = 501, status = gitStatus("initial
     isOpen: true,
     gitStatus: status,
     gitBusy: false,
+    gitReviewRequired: false,
+    tabs: [],
+    activePath: null,
     status: null,
   });
 }
@@ -97,6 +100,9 @@ afterEach(() => {
     isOpen: false,
     gitStatus: null,
     gitBusy: false,
+    gitReviewRequired: false,
+    tabs: [],
+    activePath: null,
     status: null,
   });
   for (const mock of Object.values(mocks)) mock.mockReset();
@@ -263,6 +269,150 @@ describe("serialized Git operations", () => {
       message: "Git status refresh failed: status unavailable",
       kind: "error",
     });
+    expect(useStore.getState().gitBusy).toBe(false);
+  });
+});
+
+describe("staged review identity", () => {
+  it("invalidates displayed staged content on a focus refresh without discarding the commit message", async () => {
+    const initial = stagedStatus("initial", "notes.txt", "blob-1");
+    const restaged = stagedStatus("initial", "notes.txt", "blob-2");
+    installWorkspace(501, initial);
+    mocks.status.mockResolvedValue(initial);
+    mocks.diff.mockResolvedValue({ oldText: "before", newText: "version 1", binary: false, message: "" });
+    await useStore.getState().openDiff("notes.txt", "", true);
+    await useStore.getState().openDiff("notes.txt");
+    const state = useStore.getState();
+    state.setGitCommitDraft(state.root, "Keep my message");
+    mocks.status.mockResolvedValue(restaged);
+    await state.loadGitStatus();
+    expect(useStore.getState().tabs.map((tab) => tab.path)).toEqual(["diff:u:notes.txt"]);
+    expect(useStore.getState().gitReviewRequired).toBe(true);
+    expect(useStore.getState().gitCommitDrafts[state.root]).toBe("Keep my message");
+    await expect(state.commit("Keep my message", "")).resolves.toBe(false);
+    expect(mocks.commit).not.toHaveBeenCalled();
+    // Repeated identical refreshes cannot silently acknowledge the changed index.
+    await state.loadGitStatus();
+    expect(useStore.getState().gitReviewRequired).toBe(true);
+    state.acknowledgeGitReview(501, initial);
+    expect(useStore.getState().gitReviewRequired).toBe(true);
+    state.acknowledgeGitReview(999, restaged);
+    expect(useStore.getState().gitReviewRequired).toBe(true);
+    state.acknowledgeGitReview(501, restaged);
+    expect(useStore.getState().gitReviewRequired).toBe(false);
+    mocks.commit.mockResolvedValue({ committed: true, hash: "new", status: gitStatus("new") });
+    mocks.status.mockResolvedValueOnce(restaged).mockResolvedValueOnce(gitStatus("new"));
+    await expect(state.commit("Keep my message", "")).resolves.toBe(true);
+    expect(mocks.commit).toHaveBeenCalledWith("Keep my message", "", "blob-2");
+  });
+
+  it("keeps matching staged diffs and allows intentional staging without a stale preview", async () => {
+    const initial = stagedStatus("initial");
+    installWorkspace(501, initial);
+    mocks.status.mockResolvedValue(initial);
+    mocks.diff.mockResolvedValue({ oldText: "before", newText: "after", binary: false, message: "" });
+    await useStore.getState().openDiff("notes.txt", "", true);
+    await useStore.getState().loadGitStatus();
+    expect(useStore.getState().tabs).toHaveLength(1);
+    expect(useStore.getState().gitReviewRequired).toBe(false);
+    useStore.setState({ tabs: [], activePath: null });
+    const staged = stagedStatus("initial", "next.txt");
+    mocks.stage.mockResolvedValue(staged);
+    mocks.status.mockResolvedValue(staged);
+    await useStore.getState().stageFile("next.txt");
+    expect(useStore.getState().gitReviewRequired).toBe(false);
+  });
+
+  it("drops a pending staged diff when the same path is restaged while it is read", async () => {
+    const initial = stagedStatus("initial", "notes.txt", "blob-1");
+    const restaged = stagedStatus("initial", "notes.txt", "blob-2");
+    installWorkspace(501, initial);
+    const read = deferred<{ oldText: string; newText: string; binary: boolean; message: string }>();
+    mocks.status.mockResolvedValueOnce(initial).mockResolvedValueOnce(restaged);
+    mocks.diff.mockReturnValueOnce(read.promise);
+    const opening = useStore.getState().openDiff("notes.txt", "", true);
+    await vi.waitFor(() => expect(mocks.diff).toHaveBeenCalled());
+    read.resolve({ oldText: "before", newText: "outdated bytes", binary: false, message: "" });
+    await opening;
+    expect(useStore.getState().tabs).toHaveLength(0);
+    expect(useStore.getState().gitStatus?.reviewToken).toBe("blob-2");
+    expect(useStore.getState().gitReviewRequired).toBe(true);
+    mocks.status.mockResolvedValue(restaged);
+    mocks.diff.mockResolvedValue({ oldText: "before", newText: "current bytes", binary: false, message: "" });
+    await useStore.getState().openDiff("notes.txt", "", true);
+    expect(useStore.getState().tabs[0].diffNew).toBe("current bytes");
+    expect(useStore.getState().gitReviewRequired).toBe(false);
+  });
+
+  it.each(["head", "branch"] as const)("invalidates staged review after a %s change even if the token is unchanged", async (field) => {
+    const initial = stagedStatus("initial");
+    installWorkspace(501, initial);
+    mocks.status.mockResolvedValue({ ...initial, [field]: "changed" });
+    await useStore.getState().loadGitStatus();
+    expect(useStore.getState().gitReviewRequired).toBe(true);
+    useStore.getState().acknowledgeGitReview(501, initial);
+    expect(useStore.getState().gitReviewRequired).toBe(true);
+    await expect(useStore.getState().commit("subject", "")).resolves.toBe(false);
+    expect(mocks.commit).not.toHaveBeenCalled();
+  });
+
+  it("requires renewed review after a failed refresh recovers", async () => {
+    const initial = stagedStatus("initial");
+    installWorkspace(501, initial);
+    mocks.status.mockRejectedValueOnce(new Error("status failed"));
+    await useStore.getState().loadGitStatus();
+    mocks.status.mockResolvedValue(initial);
+    await useStore.getState().loadGitStatus();
+    expect(useStore.getState().gitReviewRequired).toBe(true);
+  });
+});
+
+it("refuses conflicted Stage and Stage All in renderer store actions", async () => {
+  const status = gitStatus("initial");
+  status.unstaged = [{ path: "conflict.txt", oldPath: "", index: "U", worktree: "U", summary: "conflicted", staged: false }];
+  installWorkspace(501, status);
+  await useStore.getState().stageFile("conflict.txt");
+  await useStore.getState().stageAll();
+  expect(mocks.stage).not.toHaveBeenCalled();
+  expect(mocks.stageAll).not.toHaveBeenCalled();
+  expect(useStore.getState().status?.message).toContain("Terminal");
+});
+
+describe("background Git status refresh", () => {
+  it("keeps controls available and cannot clear a queued mutation's busy guard", async () => {
+    installWorkspace(901, stagedStatus("reviewed"));
+    const read = deferred<GitStatus>();
+    const mutation = deferred<GitStatus>();
+    mocks.status.mockReturnValueOnce(read.promise).mockResolvedValueOnce(gitStatus("after-stage"));
+    mocks.stage.mockReturnValueOnce(mutation.promise);
+    const refreshing = useStore.getState().loadGitStatus(true);
+    await vi.waitFor(() => expect(mocks.status).toHaveBeenCalledOnce());
+    expect(useStore.getState().gitBusy).toBe(false);
+    await useStore.getState().loadGitStatus(true);
+    expect(mocks.status).toHaveBeenCalledOnce();
+    const staging = useStore.getState().stageFile("notes.txt");
+    expect(useStore.getState().gitBusy).toBe(true);
+    read.resolve(stagedStatus("obsolete-background"));
+    await refreshing;
+    await vi.waitFor(() => expect(mocks.stage).toHaveBeenCalledWith("notes.txt"));
+    expect(useStore.getState().gitBusy).toBe(true);
+    expect(useStore.getState().gitStatus?.head).toBe("reviewed");
+    mutation.resolve(gitStatus("stage-return"));
+    await staging;
+    expect(useStore.getState().gitBusy).toBe(false);
+    expect(useStore.getState().gitStatus?.head).toBe("after-stage");
+  });
+
+  it("rejects late background status from a replaced workspace", async () => {
+    installWorkspace(902);
+    const read = deferred<GitStatus>();
+    mocks.status.mockReturnValueOnce(read.promise);
+    const refreshing = useStore.getState().loadGitStatus(true);
+    await vi.waitFor(() => expect(mocks.status).toHaveBeenCalledOnce());
+    installWorkspace(903, gitStatus("replacement"));
+    read.resolve(stagedStatus("late"));
+    await refreshing;
+    expect(useStore.getState().gitStatus?.head).toBe("replacement");
     expect(useStore.getState().gitBusy).toBe(false);
   });
 });

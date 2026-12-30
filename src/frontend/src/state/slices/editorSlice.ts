@@ -1,11 +1,15 @@
 import type { StateCreator } from "zustand";
 import { Workspace, BigFile, errMessage } from "../../api/services";
+import { readEditorFile } from "../../lib/workspace/readEditorFile";
 import { languageForPath, isTabular } from "../../lib/workspace/lang";
 import {
   nextCloseAttemptToken,
   nextTabInstanceId,
   workspaceFileStateGeneration,
   recordFileStateMutation,
+  recordFileContentMutation,
+  workspacePathStateGeneration,
+  pathStructureChangedSince,
   pathChangedSince,
   enqueueTabSave,
   hasActiveFileMutation,
@@ -13,17 +17,21 @@ import {
 import { dirOf, isUnsavedResourceTab } from "../reconcile";
 import type { Tab, State } from "../storeTypes";
 
-const fileReloads = new Map<string, { generation: number; completion: Promise<void> }>();
+const fileReloads = new Map<string, { generation: number; removed: boolean; completion: Promise<void> }>();
 
 async function reloadObservedFile(
   path: string,
   requestedTab: Tab,
   workspaceInstanceId: number,
   generation: number,
+  pathGeneration: number,
+  removed: boolean,
+  allowSettledSnapshot: () => boolean,
   set: (update: (state: State) => Partial<State>) => void,
 ) {
   const update = (apply: (tab: Tab) => Tab) => set((state) => {
-    if (state.workspaceInstanceId !== workspaceInstanceId || state.workspaceTransitioning || pathChangedSince(generation, path)) return {};
+    if (state.workspaceInstanceId !== workspaceInstanceId || state.workspaceTransitioning ||
+      pathStructureChangedSince(pathGeneration, path) || (!allowSettledSnapshot() && pathChangedSince(generation, path))) return {};
     const current = state.tabs.find((tab) => tab.path === path && tab.instanceId === requestedTab.instanceId);
     if (!current || current.revision !== requestedTab.revision || current.saveRequestToken !== requestedTab.saveRequestToken ||
       current.sourceVersion !== requestedTab.sourceVersion) return {};
@@ -31,17 +39,17 @@ async function reloadObservedFile(
     return next === current ? {} : { tabs: state.tabs.map((tab) => tab === current ? next : tab) };
   });
 
-  if (requestedTab.kind === "table") {
+  if (requestedTab.kind === "table" || requestedTab.forceLargeFileViewer) {
     update((tab) => ({ ...tab, sourceVersion: (tab.sourceVersion ?? 0) + 1 }));
     return;
   }
   try {
-    const file = await Workspace.ReadFile(path);
+    const file = await readEditorFile(path, requestedTab.encoding);
     update((tab) => {
       if (file.revision === tab.revision) {
-        return tab.staleOnDisk ? { ...tab, staleOnDisk: false, staleRevision: undefined } : tab;
+        return tab.staleOnDisk ? { ...tab, staleOnDisk: false, staleRevision: undefined, missingOnDisk: false } : tab;
       }
-      if (isUnsavedResourceTab(tab)) return { ...tab, staleOnDisk: true, staleRevision: file.revision };
+      if (isUnsavedResourceTab(tab)) return { ...tab, staleOnDisk: true, staleRevision: file.revision, missingOnDisk: false };
       return {
         ...tab,
         content: file.content,
@@ -52,11 +60,12 @@ async function reloadObservedFile(
         encoding: file.encoding,
         staleOnDisk: false,
         staleRevision: undefined,
+        missingOnDisk: false,
         sourceVersion: (tab.sourceVersion ?? 0) + 1,
       };
     });
   } catch {
-    update((tab) => ({ ...tab, staleOnDisk: true, staleRevision: undefined }));
+    update((tab) => ({ ...tab, staleOnDisk: true, staleRevision: undefined, missingOnDisk: removed || tab.missingOnDisk }));
   }
 }
 
@@ -76,11 +85,11 @@ export interface EditorSlice {
   requestCloseTab: (path: string) => void;
   setLargeFileState: (
     path: string,
-    state: { sessionId?: string; dirty?: boolean },
+    state: { sessionId?: string; revision?: string; dirty?: boolean },
   ) => void;
   confirmCloseTab: (save: boolean) => Promise<void>;
   cancelCloseTab: () => void;
-  reloadIfChanged: (path: string) => Promise<void>;
+  reloadIfChanged: (path: string, removed?: boolean) => Promise<void>;
   openTableInViewer: (path: string) => void;
   reopenWithEncoding: (path: string, encoding: string) => Promise<void>;
   reloadTab: (path: string) => Promise<void>;
@@ -166,7 +175,7 @@ export const createEditorSlice: StateCreator<State, [], [], EditorSlice> = (set,
     }
   },
 
-  reloadIfChanged: async (path: string) => {
+  reloadIfChanged: async (path: string, removed = false) => {
     const requestState = get();
     if (requestState.workspaceTransitioning) return;
     const requestTab = requestState.tabs.find(
@@ -174,26 +183,40 @@ export const createEditorSlice: StateCreator<State, [], [], EditorSlice> = (set,
     );
     if (!requestTab) return;
     const workspaceInstanceId = requestState.workspaceInstanceId;
-    const generation = recordFileStateMutation(path);
+    const generation = removed ? recordFileStateMutation(path) : recordFileContentMutation(path);
     const key = `${workspaceInstanceId}:${requestTab.instanceId}:${path}`;
     const existing = fileReloads.get(key);
     if (existing) {
       existing.generation = generation;
+      existing.removed = removed;
       return existing.completion;
     }
 
-    // Share one read between a burst of watcher events. An event during a read
-    // invalidates its result immediately and requests one more read afterward.
-    const reload = { generation, completion: Promise.resolve() };
+    // Coalesce bursts and settle short races, but never starve a continuously
+    // changing file. Completed snapshots remain protected by revisioned saves.
+    const reload = { generation, removed, completion: Promise.resolve() };
     reload.completion = Promise.resolve().then(async () => {
       try {
         let observedGeneration: number;
+        let retries = 0;
+        const startedAt = Date.now();
+        let reportedBusyFile = false;
         do {
           observedGeneration = reload.generation;
           const current = get();
           const tab = current.tabs.find((item) => item.path === path && item.instanceId === requestTab.instanceId);
           if (!tab || current.workspaceInstanceId !== workspaceInstanceId || current.workspaceTransitioning) return;
-          await reloadObservedFile(path, tab, workspaceInstanceId, observedGeneration, set);
+          const allowSettledSnapshot = () => retries >= 2 || Date.now() - startedAt >= 1000;
+          await reloadObservedFile(path, tab, workspaceInstanceId, observedGeneration,
+            workspacePathStateGeneration, reload.removed, allowSettledSnapshot, set);
+          if (observedGeneration !== reload.generation) {
+            if (allowSettledSnapshot() && !reportedBusyFile && get().workspaceInstanceId === workspaceInstanceId) {
+              get().setStatus("This file keeps changing. Showing completed reads; saves still check the disk revision.", "info");
+              reportedBusyFile = true;
+            }
+            await new Promise<void>((resolve) => setTimeout(resolve, Math.min(1000, 250 * 2 ** Math.min(retries, 2))));
+            retries++;
+          }
         } while (observedGeneration !== reload.generation);
         if (get().workspaceInstanceId === workspaceInstanceId) void get().loadChildren(dirOf(path));
       } finally {
@@ -209,7 +232,7 @@ export const createEditorSlice: StateCreator<State, [], [], EditorSlice> = (set,
     const tab = requested.tabs.find((item) => item.path === path);
     if (!tab || tab.kind !== "file" || tab.recovery || tab.binary || tab.tooLarge || requested.workspaceTransitioning) return;
     try {
-      const disk = await Workspace.ReadFile(path);
+      const disk = await readEditorFile(path, tab.encoding);
       const state = get();
       const current = state.tabs.find((item) => item.instanceId === tab.instanceId && item.path === path);
       if (state.workspaceInstanceId !== requested.workspaceInstanceId || state.workspaceTransitioning || !current) return;
@@ -242,7 +265,7 @@ export const createEditorSlice: StateCreator<State, [], [], EditorSlice> = (set,
       // Replace this grid only. Its cleanup releases the matching table reader.
       const viewer: Tab = {
         ...tab, instanceId: nextTabInstanceId(), kind: "file", rel: undefined,
-        language: languageForPath(path), tooLarge: true,
+        language: languageForPath(path), tooLarge: true, forceLargeFileViewer: true,
       };
       return { tabs: state.tabs.map((item) => item === tab ? viewer : item) };
     });
@@ -296,7 +319,7 @@ export const createEditorSlice: StateCreator<State, [], [], EditorSlice> = (set,
     const requestedSavedContent = requestTab.savedContent;
     const fileGeneration = workspaceFileStateGeneration;
     try {
-      const fc = await Workspace.ReadFile(path);
+      const fc = await readEditorFile(path, requestTab.encoding);
       let applied = false;
       let changedDuringReload = false;
       set((st) => {
@@ -316,10 +339,11 @@ export const createEditorSlice: StateCreator<State, [], [], EditorSlice> = (set,
               savedContent: fc.content,
               revision: fc.revision,
               binary: fc.binary,
-              tooLarge: fc.tooLarge,
+              tooLarge: t.forceLargeFileViewer || fc.tooLarge,
               encoding: fc.encoding,
               staleOnDisk: false,
               staleRevision: undefined,
+              missingOnDisk: false,
               sourceVersion: (t.sourceVersion ?? 0) + 1,
             };
           }),
@@ -366,11 +390,15 @@ export const createEditorSlice: StateCreator<State, [], [], EditorSlice> = (set,
 
   setLargeFileState: (path, state) => {
     set((current) => ({
+      retainedEdits: state.sessionId
+        ? current.retainedEdits.filter((edit) => edit.fileId !== state.sessionId)
+        : current.retainedEdits,
       tabs: current.tabs.map((tab) =>
-        tab.path === path && tab.kind === "file" && (tab.tooLarge || tab.binary)
+        tab.path === path && tab.kind === "file" && (tab.tooLarge || tab.binary || tab.forceLargeFileViewer)
           ? {
               ...tab,
               largeFileSessionId: state.sessionId ?? tab.largeFileSessionId,
+              largeFileRevision: state.revision ?? tab.largeFileRevision,
               largeFileDirty: state.dirty ?? tab.largeFileDirty,
             }
           : tab,
@@ -388,7 +416,7 @@ export const createEditorSlice: StateCreator<State, [], [], EditorSlice> = (set,
         get().setStatus("Save a copy of the staged large-file edits from the editor, then close the tab.", "error");
         return;
       }
-      if (!requestedTab.largeFileSessionId) {
+      if (!requestedTab.largeFileSessionId || !requestedTab.largeFileRevision) {
         const message = "The large-file session is unavailable. The staged edits were not discarded.";
         set({ pendingTabCloseError: message });
         get().setStatus(message, "error");
@@ -396,7 +424,7 @@ export const createEditorSlice: StateCreator<State, [], [], EditorSlice> = (set,
       }
       set({ pendingTabCloseSaving: true, pendingTabCloseError: null });
       try {
-        await BigFile.DiscardEdits(requestedTab.largeFileSessionId);
+        await BigFile.DiscardEdits(requestedTab.largeFileSessionId, requestedTab.largeFileRevision);
       } catch (error) {
         const current = get();
         if (current.pendingTabClose === path && current.pendingTabCloseAttemptToken === attemptToken) {
@@ -413,7 +441,7 @@ export const createEditorSlice: StateCreator<State, [], [], EditorSlice> = (set,
       set((state) => ({
         tabs: state.tabs.map((tab) =>
           tab.instanceId === requestedTab.instanceId &&
-          tab.largeFileSessionId === requestedTab.largeFileSessionId
+          tab.largeFileSessionId === requestedTab.largeFileSessionId && tab.largeFileRevision === requestedTab.largeFileRevision
             ? { ...tab, largeFileDirty: false }
             : tab,
         ),

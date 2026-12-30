@@ -40,7 +40,11 @@ files remain at the repository root. See the
   once, signs and verifies the app, signs and verifies the generated uninstaller
   during NSIS compilation, then signs and verifies the outer installer. It
   requires SignTool, NSIS 3.08 or later, `SIGN_THUMBPRINT`, and `TIMESTAMP_SERVER`
-  for the approved signing environment. Set `NOVERA_BUILD_VERSION`,
+  for the approved signing environment. The gated Windows job reads those
+  two configuration variables and checks each target's executable and
+  installer for the expected signer and a timestamp. It does not provision
+  a certificate. Keep publication disabled until the approved signing host
+  and certificate are available. Set `NOVERA_BUILD_VERSION`,
   `NOVERA_BUILD_COMMIT`, `NOVERA_BUILD_DATE` and `NOVERA_BUILD_CHANNEL` to the
   release identity in a clean checkout of the tag commit. Verify the installed
   app and uninstaller again in the test VM.
@@ -63,6 +67,12 @@ files remain at the repository root. See the
 
 ## Supply-chain evidence
 
+- [ ] Open **Help → About Novera → Third-party notices** offline. Check that
+  `THIRD-PARTY-NOTICES.txt` and `THIRD-PARTY-INVENTORY.json` in each package
+  match the renderer output. On Windows run
+  `node src/frontend/scripts/check-third-party-notices.mjs bin/Novera.exe`.
+  Verify the separate rights and notices for the Quarry port, Codicon font,
+  installer components and WebView2 bootstrapper with the owner.
 - [ ] Each shipped artifact has SHA-256 checksums, runtime and renderer
   dependency inventory in CycloneDX or SPDX, and GitHub/SLSA provenance bound
   to that artifact. Verify the SBOM entries against the built binaries and

@@ -1,0 +1,22 @@
+import { expect, it, vi } from "vitest";
+import type { OnMount } from "@monaco-editor/react";
+import type { State, Tab } from "../../state/storeTypes";
+import { installEditorSaveAction } from "./editorSaveAction";
+const data = vi.hoisted(() => ({ state: {} as State }));
+vi.mock("../../state/store", () => ({ useStore: { getState: () => data.state } }));
+vi.mock("./monaco", () => ({ monaco: { KeyMod: { CtrlCmd: 1 }, KeyCode: { KeyS: 2 } } }));
+it("reads the current recovery state and refuses stale tab/workspace identities", () => {
+  const save = vi.fn(); const copy = vi.fn();
+  const tab = { kind: "file", instanceId: 7, path: "notes.txt" } as Tab;
+  data.state = { workspaceInstanceId: 3, activePath: tab.path, tabs: [tab], saveTab: save, requestSaveCopy: copy } as unknown as State;
+  const addAction = vi.fn((_action: { run: () => void }) => ({ dispose: vi.fn() }));
+  installEditorSaveAction({ addAction } as unknown as Parameters<OnMount>[0], 3, 7, tab.path);
+  const run = addAction.mock.calls[0][0].run;
+  run(); expect(save).toHaveBeenCalledOnce();
+  data.state.tabs = [{ ...tab, recovery: { originalPath: tab.path, revision: "old" } }];
+  run(); expect(copy).toHaveBeenCalledWith("as", tab.path);
+  data.state.tabs = [{ ...tab, instanceId: 8 }];
+  run(); expect(save).toHaveBeenCalledOnce(); expect(copy).toHaveBeenCalledOnce();
+  data.state.tabs = [tab]; data.state.workspaceInstanceId = 4;
+  run(); expect(save).toHaveBeenCalledOnce();
+});

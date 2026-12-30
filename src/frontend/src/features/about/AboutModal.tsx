@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useStore } from "../../state/store";
 import { errMessage, Shell } from "../../api/services";
 import { buildIdentityText, type BuildIdentity } from "./aboutBuildIdentity";
+import { loadThirdPartyNotices } from "./loadThirdPartyNotices";
 import { useDialogFocus } from "../../hooks/useDialogFocus";
 
 const REPO_URL = "https://github.com/RCooLeR/Novera";
@@ -13,6 +14,13 @@ export default function AboutModal() {
   const close = useStore((s) => s.closeAbout);
   const [build, setBuild] = useState<BuildIdentity | null>(null);
   const [error, setError] = useState("");
+  const [buildFailed, setBuildFailed] = useState(false);
+  const [showNotices, setShowNotices] = useState(false);
+  const [notices, setNotices] = useState<string | null>(null);
+  const [noticesError, setNoticesError] = useState(false);
+  const noticesHeading = useRef<HTMLHeadingElement>(null);
+  const noticesButton = useRef<HTMLButtonElement>(null);
+  const noticesWereOpen = useRef(false);
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useDialogFocus(open, close, closeRef);
 
@@ -21,17 +29,41 @@ export default function AboutModal() {
     let current = true;
     setBuild(null);
     setError("");
+    setBuildFailed(false);
     void Shell.BuildInfo()
       .then((info) => {
         if (current) setBuild(info);
       })
       .catch((cause: unknown) => {
-        if (current) setError(`Build metadata unavailable: ${errMessage(cause)}`);
+        if (current) {
+          setBuildFailed(true);
+          setError(`Build metadata unavailable: ${errMessage(cause)}`);
+        }
       });
     return () => {
       current = false;
     };
   }, [open]);
+
+  useEffect(() => {
+    if (!open) { noticesWereOpen.current = false; setShowNotices(false); return; }
+    if (!showNotices) {
+      if (noticesWereOpen.current) noticesButton.current?.focus();
+      noticesWereOpen.current = false;
+      return;
+    }
+    noticesWereOpen.current = true;
+    noticesHeading.current?.focus();
+    const controller = new AbortController();
+    setNoticesError(false);
+    setNotices(null);
+    void loadThirdPartyNotices(controller.signal).then((text) => {
+      if (!controller.signal.aborted) setNotices(text);
+    }).catch(() => {
+      if (!controller.signal.aborted) setNoticesError(true);
+    });
+    return () => controller.abort();
+  }, [open, showNotices]);
 
   if (!open) return null;
 
@@ -48,12 +80,19 @@ export default function AboutModal() {
     <div className="modal-overlay" onClick={close}>
       <div
         ref={dialogRef}
-        className="modal about"
+        className={`modal about${showNotices ? " about--notices" : ""}`}
         role="dialog"
         aria-modal="true"
-        aria-label="About Novera"
+        aria-label={showNotices ? "Third-party notices" : "About Novera"}
         onClick={(event) => event.stopPropagation()}
       >
+        {showNotices ? <section aria-label="Bundled dependency notices">
+          <h2 ref={noticesHeading} tabIndex={-1}>Third-party notices</h2>
+          <p className="about__meta">Bundled license texts, component versions and source locations. Available offline in this application.</p>
+          {noticesError ? <p role="alert">Could not load bundled notices. Go back and reopen this view to retry.</p>
+            : notices === null ? <p role="status">Loading bundled notices…</p>
+              : <pre className="about__notices" tabIndex={0} aria-label="Third-party license and notice texts">{notices}</pre>}
+        </section> : <>
         <div className="about__head">
           <img className="about__logo" src="/novera-logo.png" alt="" />
           <div>
@@ -71,7 +110,7 @@ export default function AboutModal() {
           Review AI suggestions before using them. Your model provider receives prompts, attachments and Agent tool results.
           Check release notes for updates. This build has no automatic updater.
         </p>
-        <p className="about__meta">{build ? buildIdentityText(build) : "Loading build identity…"}</p>
+        <p className="about__meta">{build ? buildIdentityText(build) : buildFailed ? "Build identity unavailable" : "Loading build identity…"}</p>
         {build && (
           <p className="about__meta">
             {build.goVersion} · Wails {build.wailsVersion} · React + TypeScript
@@ -82,12 +121,17 @@ export default function AboutModal() {
             {error}
           </div>
         )}
+        </>}
         <div className="modal__actions">
+          {showNotices ? <button className="btn" onClick={() => setShowNotices(false)}>Back to About</button>
+            : <button ref={noticesButton} className="btn" onClick={() => setShowNotices(true)}>Third-party notices</button>}
+          {!showNotices && <>
           <button className="btn" onClick={() => void openDocumentation("/releases")}>Releases</button>
           <button className="btn" onClick={() => void openDocumentation("/security/advisories/new")}>Report privately</button>
           <button className="btn" onClick={() => void openDocumentation()}>
             Documentation
           </button>
+          </>}
           <button ref={closeRef} className="btn btn--primary" onClick={close}>
             Close
           </button>

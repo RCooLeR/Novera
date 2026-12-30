@@ -23,6 +23,23 @@ func TestNormalizeReadOnlyAllowsSelect(t *testing.T) {
 	}
 }
 
+func TestBlockCommentsFollowTheSelectedDialect(t *testing.T) {
+	const prefix = "SELECT 1 /* old /* v1 */"
+	for _, kind := range []string{"sqlite", "mysql"} {
+		got, err := NormalizeReadOnly(prefix+"WHERE 1 = 0", Options{Kind: kind})
+		if err != nil || got != "SELECT 1  WHERE 1 = 0" {
+			t.Errorf("%s lost a filter after a comment: %q, %v", kind, got, err)
+		}
+		if _, err := NormalizeReadOnly(prefix+"; SELECT 2", Options{Kind: kind}); err == nil {
+			t.Errorf("%s hid a second statement after a comment", kind)
+		}
+	}
+	got, err := NormalizeReadOnly(prefix+"; SELECT 2 */WHERE 1 = 0", Options{Kind: "postgres"})
+	if err != nil || got != "SELECT 1  WHERE 1 = 0" {
+		t.Fatalf("nested PostgreSQL comment = %q, %v", got, err)
+	}
+}
+
 func TestNormalizeReadOnlyStripsComments(t *testing.T) {
 	out, err := NormalizeReadOnly("SELECT 1 /* keep me out */ -- trailing\n", Options{Kind: "postgres", AllowWith: true})
 	if err != nil {
