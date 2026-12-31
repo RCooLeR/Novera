@@ -84,7 +84,7 @@ changing folders or quitting. Closing the folder or app clears these tasks.
 ## Stack
 
 - Go 1.27.5
-- Wails v3.1.0
+- Wails v3.2.0
 - React 19 + TypeScript 6 + Vite 8
 - Monaco editor
 - xterm.js
@@ -100,7 +100,7 @@ changing folders or quitting. Closing the folder or app clears these tasks.
 - Wails v3 and Task CLIs:
 
 ```powershell
-go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+go install github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0
 go install github.com/go-task/task/v3/cmd/task@v3.54.0
 ```
 

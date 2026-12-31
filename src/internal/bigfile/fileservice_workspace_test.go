@@ -10,8 +10,15 @@ import (
 )
 
 func TestWorkspaceFileOpenContainsRendererPathsAndRetainsDialogConsent(t *testing.T) {
-	root := t.TempDir()
-	outside := filepath.Join(t.TempDir(), "outside.txt")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsideDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(outsideDir, "outside.txt")
 	inside := filepath.Join(root, "inside.txt")
 	for _, path := range []string{inside, outside} {
 		if err := os.WriteFile(path, []byte("synthetic\n"), 0o600); err != nil {
