@@ -19,7 +19,7 @@ env:
   GOTOOLCHAIN: local
   NODE_VERSION: "24.22.3"
   TASK_VERSION: "v3.54.0"
-  WAILS_VERSION: "v3.1.0"
+  WAILS_VERSION: "v3.2.0"
 
 jobs:
   goreleaser-check:

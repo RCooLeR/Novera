@@ -1,6 +1,6 @@
 # Wails runtime containment and upgrade policy
 
-Novera currently pins stable Wails `v3.1.0`. Runtime updates remain isolated
+Novera currently pins stable Wails `v3.2.0`. Runtime updates remain isolated
 security/compatibility migrations rather
 than routine version bumps. The Go module, frontend runtime, CLI, generated
 bindings, and build images must move together.

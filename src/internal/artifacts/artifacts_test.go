@@ -98,7 +98,10 @@ func TestCreateArtifactRejectsMissingFile(t *testing.T) {
 
 func TestOnlyNewRegistryDirectoriesGetIgnoreRules(t *testing.T) {
 	for _, existing := range []bool{false, true} {
-		root := t.TempDir()
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
 		dir := filepath.Join(root, ".novera")
 		path := filepath.Join(dir, ".gitignore")
 		expected := "*\n"
