@@ -382,7 +382,10 @@ func TestConcurrentArtifactCreatesRemainSerializable(t *testing.T) {
 }
 
 func TestFirstPrimaryPublishFailureDoesNotBlockRetry(t *testing.T) {
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(root, "report.txt"), []byte("report"), 0o600); err != nil {
 		t.Fatal(err)
 	}
